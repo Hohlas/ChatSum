@@ -10,8 +10,18 @@ every edit.
 
 ## Components
 
-- `main.py` — core: Telegram client, `scheduled_analysis_job` (scheduled slot),
-  `run_analysis` (one inbox command; returns True only if ALL `send_*` passed),
+Thin entry points over the `chatsum/` package. Module map: `app` (ChatSumBot:
+config, clients, handler wiring), `llm_service` (requests, key rotation, model
+config), `analysis` (`run_analysis` / `process_chat_command` /
+`scheduled_analysis_job`), `summary_core` + `summary_text`, `messages` +
+`message_ops`, `chunking`, `publish` + `publish_format`, `commands`, `topics`,
+`schedule`, `config_api`, `telegram_bootstrap`, `constants`; duty: `duty_core`,
+`duty_github`, `duty_liveness`, `duty_due`, `duty_inbox`, `duty_leader`.
+
+- `chatsum/llm_service.py` — LLM core (was `main.py`): requests
+  (`execute_gemini_request`, `_execute_single_key_request`) and the retry policy.
+  `scheduled_analysis_job` (scheduled slot) and `run_analysis` (one inbox command;
+  returns True only if ALL `send_*` passed) now live in `chatsum/analysis.py`.
    Gemini key rotation (`select_google_api_key_for_new_analysis`, round-robin;
    `rotate_*` on 503/quota — rotate also advances the persistent counter, so the
    next analysis starts past dead keys instead of re-walking them).
@@ -20,7 +30,7 @@ every edit.
    30s of sleeps was ~5 min of dead waiting per circle). Pause
    (`FULL_CIRCLE_FAIL_PAUSE_SEC=60`) happens ONLY after a fully lost circle
    (all keys refused), never per rotation. 503/UNAVAILABLE: ONE request on
-   the SAME key, then a 3-min pause (`SERVER_OVERLOAD_PAUSE_SEC=180`) and the
+   the SAME key, then a pause (`SERVER_OVERLOAD_PAUSE_SEC=60`) and the
    call fails outward — NO internal retry, NO key walk. The repeat is the outer
    loop (inbox «Попытка N/5» / due «провал N»), so one request per attempt.
    Why: (1) the storm is backend-wide — the next key hits the same wall;
@@ -36,7 +46,7 @@ every edit.
    (session 26) — each 503 burns the daily 20, and the outer inbox loop
    retries the command ×5, so one command could burn ~15 requests. Sustained
    503 also stops remaining chunks (`stop_due_to_overload`, mirror of the
-   quota stop), so a multi-chunk summary doesn't sleep 3 min per chunk.
+   quota stop), so a multi-chunk summary doesn't sleep the pause per chunk.
     500/502/504 stay on the old short-retry path (second-long blips).
     Timeouts and connection breaks ride the same short path (retries with
     10/20s pauses on the same key, then rotation) but with a long fuse:
@@ -58,9 +68,12 @@ every edit.
    **verbatim** Google error text (`format_server_overload_diagnostic`, `❌`
    prefix only); its response headers are dumped to the log
    (`_log_response_headers`) to look for an overload-end signal.
-- `run_once.py` — scheduler + duty wrapper. Imports `main.py`. Entry points:
-  `--due` (manual drain), `--watch` (duty loop). All times in slots are
-  **MSK = UTC+3** (`MSK` in `run_once.py`).
+- `run_once.py` — thin Actions entry: `parse_args` + `run()`; imports `main`
+  (`ChatSumBot.from_env()`). Duty logic lives in `chatsum/duty_*`: `duty_core`
+  (pure rules + `DutyState`), `duty_github` (Contents API, flags, state),
+  `duty_liveness`, `duty_due`, `duty_inbox`, `duty_leader` (leader/standby/watch
+  loops). Entry points: `--due` (manual drain), `--watch` (duty loop). All times
+  in slots are **MSK = UTC+3** (`MSK` in `chatsum/constants.py`).
 - `SCHEDULE.txt` (on `main`) — slots `chat_id|HH:MM|limit`, one per line.
   Leading `+` is stripped. Limit `10` = cheap probe, `1d` = full summary.
 - `.github/workflows/summarize.yml` — **только ручной запуск** (`workflow_dispatch`).
@@ -83,7 +96,7 @@ every edit.
   `GAP_WARN_SEC=604800` в env — сторож пропусков молчит: в ручном режиме пауза
   между прогонами норма, а не авария. Stdout unbuffered (`PYTHONUNBUFFERED=1`),
   чтобы веб-логи шли в реальном времени (сессия 27: лог отставал на ~5 мин).
-- `state` branch (GitHub Contents API, `STATE_DEFAULT` in `run_once.py`):
+- `state` branch (GitHub Contents API, `STATE_DEFAULT` in `chatsum/duty_github.py`):
   `state.json` {`completed`, `last_run_utc`, `google_key_cursor`,
   `inbox_attempts`, `due_fails`}, `leader.json`, `standby.json`,
   `work.json` {`run_id`, `last_work_utc`} (progress marker, §Duty protocol).
@@ -97,19 +110,20 @@ every edit.
 
 ## VPS mode (long-lived userbot, the original mode)
 
-Entry: `python3 main.py` → `main()` in `main.py` → Telethon client
-`run_until_disconnected()`. One process holds one Telegram session
+Entry: `python3 main.py` → `main()` in `main.py` (builds `ChatSumBot` from
+`chatsum/app.py`) → Telethon client `run_until_disconnected()`. One process holds one Telegram session
 (`session_name.session` file; `telegram_session.txt` holds the StringSession
 copy). Config is local `private.txt` (+ `PROMPT.txt`, `EXCLUDED_USERS.txt`,
 `PRIORITY_USERS.txt`, `SCHEDULE.txt` from the working tree).
 
 - Commands are **outgoing slash-commands from the owner's own account**
-  (handler on `events.NewMessage(outgoing=True, ...)` in `main.py`): `/sum` (`3h` / `45` / `600-800` / `2d-3d` / `1d+` — the
+  (handler on `events.NewMessage(outgoing=True, ...)` in `chatsum/commands.py`): `/sum` (`3h` / `45` / `600-800` / `2d-3d` / `1d+` — the
   `+` also posts the result back into the source chat), `/copy` (same ranges,
   no AI = no API cost), `/config` family (`/show_model`, `/set_model`,
   `/add_excluded`, `/reload_config`, …), `/sch HH:MM period` + `/sch_list` +
   `/unsch`, `/help`. Send `/sum …` in any chat, the userbot answers there.
-- Schedule: APScheduler `AsyncIOScheduler` in `main.py`; `reload_schedule()`
+- Schedule: APScheduler `AsyncIOScheduler` on `ChatSumBot` (created via
+  `chatsum/telegram_bootstrap.py`); `reload_schedule()` (`chatsum/schedule.py`)
   registers one `CronTrigger` per slot in MSK
   (`scheduled_analysis_job` → `run_analysis(…, scheduled=True)`).
 - No dedup layer: a trigger fires once by the clock. If the process is down
@@ -131,11 +145,11 @@ Between runs the bot is silent — that is the intended state (решение в
 дедлайна остались как были — они работают и внутри одного ручного рана
 (standby подхватывает, если лидер умер), и при случайном перекрытии ранов.
 
-## Leader iteration (the hot loop, `_run_leader_loop` in `run_once.py`)
+## Leader iteration (the hot loop, `_run_leader_loop` in `chatsum/duty_leader.py`)
 
 Each iteration, strictly in this order:
 
-1. **Inbox first** — `poll_inbox_first` in `run_once.py`: deep first pass
+1. **Inbox first** — `poll_inbox_first` in `chatsum/duty_inbox.py`: deep first pass
 with `offset_id` pagination (10×100) so commands buried under summaries
 during a gap are not skipped. Processing via `_process_batch` /
 `process_inbox_message`. Before starting an
@@ -165,17 +179,17 @@ a **superset** — never wipe чужой прогресс.
 
 ## Duty protocol (leader ↔ standby, all via Contents API files)
 
-- Claim: `leader_claim` — check-then-PUT, last-writer-wins
+- Claim: `leader_claim` (`chatsum/duty_github.py`) — check-then-PUT, last-writer-wins
   + one retry on sha race. New run claims `ready:false`, then `ready:true`
   only after Telegram connect succeeds (a run that can't reach Telegram
   must never look like a leader).
-- Newcomer vs live leader → `_run_standby_loop`: no
+- Newcomer vs live leader → `_run_standby_loop` (`chatsum/duty_leader.py`): no
   Telegram, only GETs the flag every 30s; single shared `standby.json`.
   Older standby yields to a newer one ("newer wins" — the promoter is
   normally ≤14 min old, so inherited reigns stay long).
-- `leader_should_yield`: yield only to a live + ready +
+- `leader_should_yield` (`chatsum/duty_core.py`): yield only to a live + ready +
   strictly newer leader; equal start time → bigger `run_id` wins.
-- `standby_should_promote`: missing flag, stale heartbeat,
+- `standby_should_promote` (`chatsum/duty_core.py`): missing flag, stale heartbeat,
   or `retiring` leader — confirmed over `PROMOTE_CONFIRM_READS` consecutive
   reads (no flapping on one slow GET). A leader near its deadline writes
   `retiring` + pushes → handoff is instant.
@@ -184,7 +198,7 @@ a **superset** — never wipe чужой прогресс.
   but the leader's own marker older than `WORK_STALE_SEC` → takeover after
   the same 2 confirming reads. No marker (old code) / foreign `run_id` /
   future stamp → never take over on that basis.
-- Deadline inheritance (`leader_watch_seconds`): a promoted standby leads
+- Deadline inheritance (`leader_watch_seconds`, `chatsum/duty_core.py`): a promoted standby leads
   for the REMAINDER of its own watch, never a fresh full watch — otherwise
   the new deadline outlives the job and the rotation dies by platform kill
   (observed 2026-10-05: two healthy leaders killed mid-loop). Remainder ≤0
@@ -194,14 +208,14 @@ a **superset** — never wipe чужой прогресс.
 
 ## State merge — the one invariant that matters
 
-`merge_states(local, remote)` is a **union**, never an
+`merge_states(local, remote)` (`chatsum/duty_core.py`) is a **union**, never an
 intersection: `completed` keeps the fresher date per key, counters take
 `max()` (incl. `google_key_cursor` — a local value must never roll the
 rotation back), `last_run_utc` takes max. `prune_state`
 drops counters older than 3 days. Consequence: under a single writer,
 pushed content is monotonically non-decreasing in keys.
 
-`push_state_best_effort`: GET → merge → PUT → on sha
+`push_state_best_effort` (`chatsum/duty_github.py`): GET → merge → PUT → on sha
 conflict one re-GET/merge/PUT. Then `_verify_push`:
 re-read the branch, confirm all local `completed` keys are present;
 on mismatch one more PUT + loud `🚨` log (tripwire, see Incidents §4).
@@ -210,29 +224,32 @@ A run never exits nonzero over state trouble — worst case the trailing
 Самодиагностика пропусков: новый лидер читает последний чужой heartbeat
 (лидер+standby, свой run_id исключён) ДО claim'а; тишина дольше `GAP_WARN_SEC`
 (дефолт 240с, env; временно снижен с 420, чтобы видеть частоту аварийных
-зазоров 5–7 мин) — варнинг с длительностью в General (`_notify_inbox`, topic 1).
+зазоров 5–7 мин) — варнинг с длительностью в General (`_notify_inbox` in `chatsum/duty_inbox.py`, topic 1).
 Маркер прогресса (`work.json` {run_id, last_work_utc}): heartbeat отвечает
 «процесс жив», маркер — «работа движется». Дёргается раз в итерацию лидера
-и между чанками (`PROGRESS_HOOK` из `create_summary`), публикуется ритмом
+и между чанками (`PROGRESS_HOOK` из `create_summary` в `chatsum/summary_core.py`), публикуется ритмом
 heartbeat (120с). Standby свергает живого по heartbeat лидера, если маркер
 его же run_id протух дольше `WORK_STALE_SEC` (2 подтверждающих чтения).
 Нет маркера (старый код) / чужой run_id — не свергаем.
 Маяк дежурства в General (сессия 20): одно сообщение, две строки —
 `heartbeat DD.MM HH:MM` + `next leader: DD.MM HH:MM`, всё МСК
-(`format_liveness_text`, pure; без конца вахты — одна строка).
+(`format_liveness_text` in `chatsum/duty_core.py`, pure; без конца вахты — одна строка).
 Новый лидер при заступлении подхватывает последний маяк поиском
-(`liveness_find`: max id среди своих сообщений с префиксом, глубина
+(`liveness_find` in `chatsum/duty_liveness.py`: max id среди своих сообщений с префиксом, глубина
 `LIVENESS_SCAN_LIMIT`) и правит его каждый `LIVENESS_EVERY`-й тик heartbeat;
 нечего подхватить / правка упала (удалён вручную) — один перепост.
-`msg_id` только in-memory (`_liveness_msg_id`; в `me` не кладём, иначе
+`msg_id` только in-memory (поле `DutyState.liveness_msg_id` в `chatsum/duty_core.py`; в `me` не кладём, иначе
 утечёт во флаг `leader.json`). Ожидаемый конец вахты считает лидерский цикл
-из своего дедлайна (стена = now + остаток; in-memory `_liveness_next_utc`) —
+из своего дедлайна (стена = now + остаток; in-memory `DutyState.liveness_next_utc`) —
 это ориентир передачи, не гарантия: в ручном режиме автоматического преемника
 нет, и маяк честно протухает до следующего запуска. Standby ничего не пишет (нет Telegram),
 на время дыры маяк честно протухает. Пин ставит владелец вручную.
 Для inbox безвреден (`parse` → None → `skip`).
 
 ## Load-bearing numbers (Actions mode only — VPS timing is just the APScheduler clock)
+
+Symbols live in `chatsum/duty_core.py` (pure rules/counters) and
+`chatsum/duty_leader.py` (loop timing) unless noted.
 
 | Symbol | Value | Meaning |
 |---|---|---|
@@ -274,7 +291,7 @@ heartbeat (120с). Standby свергает живого по heartbeat лиде
 6. **Одноразовый backoff + шторм смены ключа (2026-10-05→06):** правка
    `SCHEDULE.txt` `1d`→`1d+` меняет ключ задачи (суффикс входит в ключ) —
    новый ключ без метки догоняется тем же вечером, даже если слот утренний
-   (`compute_due`: опоздание любой длины догоняется). 4 «новых» слота +
+   (`compute_due` in `chatsum/duty_core.py`: опоздание любой длины догоняется). 4 «новых» слота +
    исчерпанная free-tier квота Gemini (429) дали 46 провалов одного слота
    за ночь тремя лидерами. Тогда `due_fails.first_utc` не обновлялся — скип 3ч
    срабатывал один раз, дальше повторы каждые ~8 мин до успеха. С тех пор
@@ -287,6 +304,8 @@ heartbeat (120с). Standby свергает живого по heartbeat лиде
 
 ## Do-not-touch / discipline
 
+- Runtime code is a package: thin `main.py`/`run_once.py` entries over
+  `chatsum/` (symbols are grep-able in the package, never cite line numbers).
 - Secrets: `private.txt`, `telegram_session.txt`, `*.session` — gitignored,
   live in GitHub Secrets + locally only. Never commit, never print.
 - `docs/CONTEXT_HANDOFF.md` = the *now* (live run ids, today's observations);
