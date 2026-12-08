@@ -17,6 +17,10 @@ from telegraph.utils import html_to_nodes
 # Тест живёт в tests/, а main.py/run_once.py — в корне репо.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Тесты пишут временные файлы в /tmp/opencode (save_state без makedirs);
+# на чистом раннере каталога нет — создаём заранее.
+os.makedirs('/tmp/opencode', exist_ok=True)
+
 # main.py на верхнем уровне создаёт TelegramClient, которому нужен
 # текущий event loop (Telethon). Обеспечиваем его до импорта.
 try:
@@ -29,6 +33,27 @@ except RuntimeError:
 
 import run_once  # noqa: E402
 import main as bot  # noqa: E402
+import chatsum.analysis as analysis_mod  # noqa: E402
+# Owning modules of the monkeypatch seams: internal callers resolve these
+# through their module, so tests patch the module that defines them.
+import chatsum.duty_core as duty_core  # noqa: E402
+import chatsum.duty_github as duty_github  # noqa: E402
+import chatsum.duty_liveness as duty_liveness  # noqa: E402
+import chatsum.duty_due as duty_due  # noqa: E402
+import chatsum.duty_leader as duty_leader  # noqa: E402
+
+# Step 4b/4c: all mutable state (LLM + runtime/config) lives on a ChatSumBot
+# instance; module-level pure helpers stay on `bot`.
+APP = bot.ChatSumBot.from_env()
+
+
+def _state_get(name):
+    # Every snapshotted name is instance state after step 4c (LLM + config).
+    return getattr(APP, name)
+
+
+def _state_set(name, value):
+    setattr(APP, name, value)
 
 FAILURES = []
 
@@ -85,7 +110,7 @@ def main():
         check('полночь: date_key = МСК-дата наступления (пред. сутки)',
               dk == '2026-10-01', f'occ={occ} dk={dk}')
     # Ключи заданий из SCHEDULE.txt
-    sched = bot.load_schedule(bot.SCHEDULE_FILE)
+    sched = bot.load_schedule(APP.SCHEDULE_FILE)
     keys = {run_once.task_key(e) for e in sched}
     check('SCHEDULE: ключи уникальны', len(keys) == len(sched), keys)
 
@@ -94,13 +119,13 @@ def main():
     if os.path.exists(path):
         os.remove(path)
     run_once.save_state(path, {'last_run_utc': None, 'completed': {'k': '2026-10-02'}})
-    s = run_once.load_state(path)
+    s = duty_core.load_state(path)
     check('state: roundtrip', s['completed'] == {'k': '2026-10-02'}, s)
 
     old = (datetime.now(run_once.MSK).date() - timedelta(days=4)).isoformat()
     today = datetime.now(run_once.MSK).date().isoformat()
     run_once.save_state(path, {'last_run_utc': None, 'completed': {'a': old, 'b': today}})
-    s2 = run_once.load_state(path)
+    s2 = duty_core.load_state(path)
     run_once.prune_state(s2)
     check('state: prune удаляет старые (3 суток)',
           'a' not in s2['completed'] and s2['completed'].get('b') == today,
@@ -108,7 +133,7 @@ def main():
 
     boundary = (datetime.now(run_once.MSK).date() - timedelta(days=3)).isoformat()
     run_once.save_state(path, {'last_run_utc': None, 'completed': {'edge': boundary}})
-    s3 = run_once.load_state(path)
+    s3 = duty_core.load_state(path)
     run_once.prune_state(s3)
     check('state: prune сохраняет ровно 3 суток (порог включён)',
           s3['completed'].get('edge') == boundary,
@@ -191,8 +216,9 @@ def main():
 
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILED: {FAILURES}")
-        sys.exit(1)
+        return 1
     print("\nALL TESTS PASSED")
+    return 0
 
 
 def test_parser():
@@ -613,8 +639,8 @@ def test_sched_flows():
     FakeMsg, client, fake = _make_inbox_fakes()
     fake.SCHEDULE_FILE = '/tmp/opencode/test_sched_flows.txt'
     pushes = []
-    saved_push = run_once.git_push_schedule
-    run_once.git_push_schedule = lambda msg: (pushes.append(msg), True)[1]
+    saved_push = duty_due.git_push_schedule
+    duty_due.git_push_schedule = lambda msg: (pushes.append(msg), True)[1]
     loop = asyncio.get_event_loop()
     try:
         def seed(rows):
@@ -749,7 +775,7 @@ def test_sched_flows():
               (failed, client.deleted))
 
         # git push провалился → откат файла + fail
-        run_once.git_push_schedule = lambda msg: False
+        duty_due.git_push_schedule = lambda msg: False
         n_before = len(bot.load_schedule(fake.SCHEDULE_FILE))
         client.msgs = [FakeMsg(58, '07:07 sum1d t.me/c/1892263845/50')]
         client.sent.clear()
@@ -761,52 +787,52 @@ def test_sched_flows():
               and len(bot.load_schedule(fake.SCHEDULE_FILE)) == n_before,
               (failed, client.deleted))
     finally:
-        run_once.git_push_schedule = saved_push
+        duty_due.git_push_schedule = saved_push
         if os.path.exists(fake.SCHEDULE_FILE):
             os.remove(fake.SCHEDULE_FILE)
 
 
 def test_key_cursor():
     """Курсор ключей: переживает перезапуск через state, мусор → 0."""
-    saved = (bot.google_analysis_counter, bot.current_google_key_index,
-             list(bot.GOOGLE_API_KEYS), bot.google_client)
+    saved = (APP.google_analysis_counter, APP.current_google_key_index,
+             list(APP.GOOGLE_API_KEYS), APP.google_client)
     try:
-        bot.GOOGLE_API_KEYS = ['a', 'b', 'c']
-        bot.google_analysis_counter = 7
+        APP.GOOGLE_API_KEYS = ['a', 'b', 'c']
+        APP.google_analysis_counter = 7
         st = {'completed': {}}
-        run_once.store_key_cursor(bot, st)
+        duty_github.store_key_cursor(APP, st)
         check('cursor: записан в state',
               st.get(run_once.KEY_CURSOR_STATE_FIELD) == 7, st)
-        bot.google_analysis_counter = 0
-        run_once.restore_key_cursor(bot, st)
-        check('cursor: восстановлен', bot.get_google_key_cursor() == 7,
-              bot.get_google_key_cursor())
+        APP.google_analysis_counter = 0
+        duty_github.restore_key_cursor(APP, st)
+        check('cursor: восстановлен', APP.get_google_key_cursor() == 7,
+              APP.get_google_key_cursor())
         # Продолжение ротации: 7 % 3 = 1 → ключ 2/3
-        bot.select_google_api_key_for_new_analysis()
+        APP.select_google_api_key_for_new_analysis()
         check('cursor: следующий выбор — ключ 2/3',
-              bot.current_google_key_index == 1, bot.current_google_key_index)
+              APP.current_google_key_index == 1, APP.current_google_key_index)
         # Мусор/отрицательное → 0, не падает
-        run_once.restore_key_cursor(bot, {'google_key_cursor': 'xx'})
-        check('cursor: мусор → 0', bot.get_google_key_cursor() == 0)
-        run_once.restore_key_cursor(bot, {'google_key_cursor': -5})
-        check('cursor: отрицательный → 0', bot.get_google_key_cursor() == 0)
+        duty_github.restore_key_cursor(APP, {'google_key_cursor': 'xx'})
+        check('cursor: мусор → 0', APP.get_google_key_cursor() == 0)
+        duty_github.restore_key_cursor(APP, {'google_key_cursor': -5})
+        check('cursor: отрицательный → 0', APP.get_google_key_cursor() == 0)
         # main без хелперов (старые фейки) — молча пропускаем
         class NoCursor:
             GOOGLE_API_KEYS = ['x']
-        run_once.restore_key_cursor(NoCursor(), {'google_key_cursor': 5})
+        duty_github.restore_key_cursor(NoCursor(), {'google_key_cursor': 5})
         check('cursor: main без хелперов не падает', True)
     finally:
-        (bot.google_analysis_counter, bot.current_google_key_index,
-         bot.GOOGLE_API_KEYS, bot.google_client) = saved
+        (APP.google_analysis_counter, APP.current_google_key_index,
+         APP.GOOGLE_API_KEYS, APP.google_client) = saved
 
 
 def test_503_holds_key():
     """503: один запрос, пауза 60с, выход наружу (внутреннего повтора нет,
     поэтому успех в тесте недостижим). Ключ не меняется. 429 — старый путь."""
-    saved = (bot.GOOGLE_API_KEYS, bot.current_google_key_index,
-             bot.google_analysis_counter, bot.google_client, bot.asyncio.sleep,
-             bot.LLM_PROVIDER)
-    saved_set_index = bot.set_google_api_key_index
+    saved = (APP.GOOGLE_API_KEYS, APP.current_google_key_index,
+             APP.google_analysis_counter, APP.google_client, bot.asyncio.sleep,
+             APP.LLM_PROVIDER)
+    saved_set_index = APP.set_google_api_key_index
     sleeps = []
     calls = {'n': 0}
 
@@ -823,43 +849,43 @@ def test_503_holds_key():
         chat = type('C', (), {'completions': FakeCompletions()})()
 
     def fake_set_index(idx):
-        bot.current_google_key_index = idx % len(bot.GOOGLE_API_KEYS)
+        APP.current_google_key_index = idx % len(APP.GOOGLE_API_KEYS)
 
     loop = asyncio.get_event_loop()
     try:
-        bot.LLM_PROVIDER = 'google'
-        bot.GOOGLE_API_KEYS = ['k1', 'k2', 'k3']
-        bot.current_google_key_index = 0
-        bot.google_analysis_counter = 0
+        APP.LLM_PROVIDER = 'google'
+        APP.GOOGLE_API_KEYS = ['k1', 'k2', 'k3']
+        APP.current_google_key_index = 0
+        APP.google_analysis_counter = 0
         bot.asyncio.sleep = fake_sleep
-        bot.google_client = FakeClient()
-        bot.set_google_api_key_index = fake_set_index
+        APP.google_client = FakeClient()
+        APP.set_google_api_key_index = fake_set_index
 
         # 503: один запрос, пауза 60, выход наружу — без повтора на ключе
         try:
             with _quiet():
-                loop.run_until_complete(bot.execute_gemini_request({}))
+                loop.run_until_complete(APP.execute_gemini_request({}))
             check('503: должен был raise', False)
         except Exception as e:
             check('503: raise после 1 запроса без обхода',
-                  '503' in str(e) and bot.current_google_key_index == 0
+                  '503' in str(e) and APP.current_google_key_index == 0
                   and calls['n'] == 1,
-                  (str(e)[:40], bot.current_google_key_index, calls))
+                  (str(e)[:40], APP.current_google_key_index, calls))
         check('503: пауза 60 с, повтора нет', sleeps == [60], sleeps)
     finally:
-        (bot.GOOGLE_API_KEYS, bot.current_google_key_index,
-         bot.google_analysis_counter, bot.google_client,
-         bot.asyncio.sleep, bot.LLM_PROVIDER) = saved
-        bot.set_google_api_key_index = saved_set_index
+        (APP.GOOGLE_API_KEYS, APP.current_google_key_index,
+         APP.google_analysis_counter, APP.google_client,
+         bot.asyncio.sleep, APP.LLM_PROVIDER) = saved
+        APP.set_google_api_key_index = saved_set_index
 
 
 def test_connection_error_retries():
     """Обрыв соединения: повторы 10/20с на том же ключе, затем смена ключа;
     разовый обрыв лечится повтором. Ловля по типу — текст беден."""
-    saved = (bot.GOOGLE_API_KEYS, bot.current_google_key_index,
-             bot.google_analysis_counter, bot.google_client, bot.asyncio.sleep,
-             bot.LLM_PROVIDER)
-    saved_set_index = bot.set_google_api_key_index
+    saved = (APP.GOOGLE_API_KEYS, APP.current_google_key_index,
+             APP.google_analysis_counter, APP.google_client, bot.asyncio.sleep,
+             APP.LLM_PROVIDER)
+    saved_set_index = APP.set_google_api_key_index
     sleeps = []
     calls = {'n': 0}
     mode = {'failures_left': 1}
@@ -880,26 +906,26 @@ def test_connection_error_retries():
         chat = type('C', (), {'completions': FakeCompletions()})()
 
     def fake_set_index(idx):
-        bot.current_google_key_index = idx % len(bot.GOOGLE_API_KEYS)
+        APP.current_google_key_index = idx % len(APP.GOOGLE_API_KEYS)
 
     loop = asyncio.get_event_loop()
     try:
-        bot.LLM_PROVIDER = 'google'
-        bot.GOOGLE_API_KEYS = ['k1', 'k2', 'k3']
-        bot.current_google_key_index = 0
-        bot.google_analysis_counter = 0
+        APP.LLM_PROVIDER = 'google'
+        APP.GOOGLE_API_KEYS = ['k1', 'k2', 'k3']
+        APP.current_google_key_index = 0
+        APP.google_analysis_counter = 0
         bot.asyncio.sleep = fake_sleep
-        bot.google_client = FakeClient()
-        bot.set_google_api_key_index = fake_set_index
+        APP.google_client = FakeClient()
+        APP.set_google_api_key_index = fake_set_index
 
         # Разовый обрыв: повтор через 10с лечит, ключ тот же
         with _quiet():
-            res = loop.run_until_complete(bot.execute_gemini_request({}))
+            res = loop.run_until_complete(APP.execute_gemini_request({}))
         check('обрыв: разовый лечится повтором',
               res == "OK" and calls['n'] == 2, (res, calls))
         check('обрыв: пауза 10с, ключ тот же',
-              sleeps == [10] and bot.current_google_key_index == 0,
-              (sleeps, bot.current_google_key_index))
+              sleeps == [10] and APP.current_google_key_index == 0,
+              (sleeps, APP.current_google_key_index))
 
         # Глухой обрыв: 3 попытки на ключ, смена ключа, в конце raise
         mode['failures_left'] = 10 ** 9
@@ -907,7 +933,7 @@ def test_connection_error_retries():
         del sleeps[:]
         try:
             with _quiet():
-                loop.run_until_complete(bot.execute_gemini_request({}))
+                loop.run_until_complete(APP.execute_gemini_request({}))
             check('обрыв: должен был raise', False)
         except Exception as e:
             check('обрыв: raise после круга',
@@ -915,22 +941,22 @@ def test_connection_error_retries():
                   (type(e).__name__, calls))
         check('обрыв: паузы 10/20 на ключ + смена ×2',
               sleeps == [10, 20, 10, 20, 10, 20]
-              and bot.current_google_key_index == 2,
-              (sleeps, bot.current_google_key_index))
+              and APP.current_google_key_index == 2,
+              (sleeps, APP.current_google_key_index))
     finally:
-        (bot.GOOGLE_API_KEYS, bot.current_google_key_index,
-         bot.google_analysis_counter, bot.google_client,
-         bot.asyncio.sleep, bot.LLM_PROVIDER) = saved
-        bot.set_google_api_key_index = saved_set_index
+        (APP.GOOGLE_API_KEYS, APP.current_google_key_index,
+         APP.google_analysis_counter, APP.google_client,
+         bot.asyncio.sleep, APP.LLM_PROVIDER) = saved
+        APP.set_google_api_key_index = saved_set_index
 
 
 def test_openrouter_nemotron_profile():
     """Nemotron-3-Ultra (:free): окно 1M, выход 65536, чанк 100K;
     503 на одиночном ключе — пауза 3 мин и выход, без ротации Google."""
-    saved_provider = bot.LLM_PROVIDER
-    saved_or_effort = bot.OPENROUTER_REASONING_EFFORT
-    saved_chunk = bot.OPENROUTER_CHUNK_MAX_CHARS
-    saved = (bot.openrouter_client, bot.asyncio.sleep)
+    saved_provider = APP.LLM_PROVIDER
+    saved_or_effort = APP.OPENROUTER_REASONING_EFFORT
+    saved_chunk = APP.OPENROUTER_CHUNK_MAX_CHARS
+    saved = (APP.openrouter_client, bot.asyncio.sleep)
     sleeps = []
     calls = {'n': 0}
 
@@ -950,12 +976,12 @@ def test_openrouter_nemotron_profile():
 
     loop = asyncio.get_event_loop()
     try:
-        bot.LLM_PROVIDER = 'openrouter'
-        bot.OPENROUTER_REASONING_EFFORT = 'low'
+        APP.LLM_PROVIDER = 'openrouter'
+        APP.OPENROUTER_REASONING_EFFORT = 'low'
         # Профиль, а не файл: значение из MODEL_CONFIG.txt важнее профиля
         # и ломало бы проверку чанка (как у соседних тестов).
-        bot.OPENROUTER_CHUNK_MAX_CHARS = ''
-        cfg = bot.get_model_generation_config(
+        APP.OPENROUTER_CHUNK_MAX_CHARS = ''
+        cfg = APP.get_model_generation_config(
             'nvidia/nemotron-3-ultra-550b-a55b:free', provider='openrouter')
         check('nemotron: окно 1M', cfg['context_limit_tokens'] == 1000000,
               cfg['context_limit_tokens'])
@@ -965,7 +991,7 @@ def test_openrouter_nemotron_profile():
               cfg['chunk_max_chars'])
         check('nemotron: effort low', cfg['reasoning_effort'] == 'low',
               cfg['reasoning_effort'])
-        cfg_paid = bot.get_model_generation_config(
+        cfg_paid = APP.get_model_generation_config(
             'nvidia/nemotron-3-ultra-550b-a55b', provider='openrouter')
         check('nemotron платный: окно 512K',
               cfg_paid['context_limit_tokens'] == 512000,
@@ -973,11 +999,11 @@ def test_openrouter_nemotron_profile():
         check('nemotron платный: выход 16384',
               cfg_paid['output_max_tokens'] == 16384,
               cfg_paid['output_max_tokens'])
-        bot.openrouter_client = FakeClient()
+        APP.openrouter_client = FakeClient()
         bot.asyncio.sleep = fake_sleep
         try:
             with _quiet():
-                loop.run_until_complete(bot.execute_gemini_request({}))
+                loop.run_until_complete(APP.execute_gemini_request({}))
             check('nemotron 503: должен был raise', False)
         except Exception as e:
             check('nemotron 503: raise после 1 запроса',
@@ -985,24 +1011,24 @@ def test_openrouter_nemotron_profile():
                   (str(e)[:40], calls))
         check('nemotron 503: пауза 60 с', sleeps == [60], sleeps)
     finally:
-        bot.LLM_PROVIDER = saved_provider
-        bot.OPENROUTER_REASONING_EFFORT = saved_or_effort
-        bot.OPENROUTER_CHUNK_MAX_CHARS = saved_chunk
-        (bot.openrouter_client, bot.asyncio.sleep) = saved
+        APP.LLM_PROVIDER = saved_provider
+        APP.OPENROUTER_REASONING_EFFORT = saved_or_effort
+        APP.OPENROUTER_CHUNK_MAX_CHARS = saved_chunk
+        (APP.openrouter_client, bot.asyncio.sleep) = saved
 
 
 def test_openrouter_free_profiles():
     """Nemotron 3 Super (:free): окно 262144, выход 235929, чанк 100K;
     Gemma 4 31B (:free): окно 262144, выход 32768, чанк 60K (выход tight).
     Значение OPENROUTER_CHUNK_MAX_CHARS из MODEL_CONFIG.txt важнее профиля."""
-    saved_provider = bot.LLM_PROVIDER
-    saved_effort = bot.OPENROUTER_REASONING_EFFORT
-    saved_chunk = bot.OPENROUTER_CHUNK_MAX_CHARS
+    saved_provider = APP.LLM_PROVIDER
+    saved_effort = APP.OPENROUTER_REASONING_EFFORT
+    saved_chunk = APP.OPENROUTER_CHUNK_MAX_CHARS
     try:
-        bot.LLM_PROVIDER = 'openrouter'
-        bot.OPENROUTER_REASONING_EFFORT = 'low'
-        bot.OPENROUTER_CHUNK_MAX_CHARS = ''
-        super120 = bot.get_model_generation_config(
+        APP.LLM_PROVIDER = 'openrouter'
+        APP.OPENROUTER_REASONING_EFFORT = 'low'
+        APP.OPENROUTER_CHUNK_MAX_CHARS = ''
+        super120 = APP.get_model_generation_config(
             'nvidia/nemotron-3-super-120b-a12b:free', provider='openrouter')
         check('super free: окно 262144',
               super120['context_limit_tokens'] == 262144,
@@ -1014,7 +1040,7 @@ def test_openrouter_free_profiles():
               super120['chunk_max_chars'])
         check('super free: effort low', super120['reasoning_effort'] == 'low',
               super120['reasoning_effort'])
-        gemma = bot.get_model_generation_config(
+        gemma = APP.get_model_generation_config(
             'google/gemma-4-31b-it:free', provider='openrouter')
         check('gemma free: окно 262144',
               gemma['context_limit_tokens'] == 262144,
@@ -1025,16 +1051,16 @@ def test_openrouter_free_profiles():
         check('gemma free: чанк 60K', gemma['chunk_max_chars'] == 60000,
               gemma['chunk_max_chars'])
         # Файл важнее профиля.
-        bot.OPENROUTER_CHUNK_MAX_CHARS = '100000'
-        gemma2 = bot.get_model_generation_config(
+        APP.OPENROUTER_CHUNK_MAX_CHARS = '100000'
+        gemma2 = APP.get_model_generation_config(
             'google/gemma-4-31b-it:free', provider='openrouter')
         check('gemma free: файл 100K бьёт профиль 60K',
               gemma2['chunk_max_chars'] == 100000,
               gemma2['chunk_max_chars'])
     finally:
-        bot.LLM_PROVIDER = saved_provider
-        bot.OPENROUTER_REASONING_EFFORT = saved_effort
-        bot.OPENROUTER_CHUNK_MAX_CHARS = saved_chunk
+        APP.LLM_PROVIDER = saved_provider
+        APP.OPENROUTER_REASONING_EFFORT = saved_effort
+        APP.OPENROUTER_CHUNK_MAX_CHARS = saved_chunk
 
 
 def test_empty_effort_key_resets_global():
@@ -1044,33 +1070,33 @@ def test_empty_effort_key_resets_global():
             'GEMINI_DEFAULT_MODEL', 'GEMINI_REASONING_EFFORT',
             'OPENROUTER_DEFAULT_MODEL', 'OPENROUTER_REASONING_EFFORT',
             'NVIDIA_DEFAULT_MODEL', 'NVIDIA_REASONING_EFFORT')
-    snap = {k: getattr(bot, k) for k in keys}
+    snap = {k: _state_get(k) for k in keys}
     try:
         with open(path, 'w', encoding='utf-8') as fh:
             fh.write('LLM_PROVIDER=openrouter\n'
                      'OPENROUTER_MODEL=nvidia/nemotron-3-super-120b-a12b:free\n'
                      'OPENROUTER_REASONING_EFFORT=medium\n')
         with _quiet():
-            bot.load_model_config(path)
+            APP.load_model_config(path)
         check('effort: medium читается',
-              bot.OPENROUTER_REASONING_EFFORT == 'medium',
-              bot.OPENROUTER_REASONING_EFFORT)
+              APP.OPENROUTER_REASONING_EFFORT == 'medium',
+              APP.OPENROUTER_REASONING_EFFORT)
         with open(path, 'w', encoding='utf-8') as fh:
             fh.write('LLM_PROVIDER=openrouter\n'
                      'OPENROUTER_MODEL=nvidia/nemotron-3-super-120b-a12b:free\n'
                      'OPENROUTER_REASONING_EFFORT=\n')
         with _quiet():
-            bot.load_model_config(path)
+            APP.load_model_config(path)
         check('effort: пустой KEY= сбрасывает в пусто',
-              bot.OPENROUTER_REASONING_EFFORT == '',
-              repr(bot.OPENROUTER_REASONING_EFFORT))
-        cfg = bot.get_model_generation_config(
+              APP.OPENROUTER_REASONING_EFFORT == '',
+              repr(APP.OPENROUTER_REASONING_EFFORT))
+        cfg = APP.get_model_generation_config(
             'nvidia/nemotron-3-super-120b-a12b:free', provider='openrouter')
         check('effort: пусто → параметр не шлём (None)',
               cfg['reasoning_effort'] is None, cfg['reasoning_effort'])
     finally:
         for k, v in snap.items():
-            setattr(bot, k, v)
+            _state_set(k, v)
         try:
             os.remove(path)
         except OSError:
@@ -1079,38 +1105,38 @@ def test_empty_effort_key_resets_global():
 
 def test_gemini_38_flash_profile():
     """gemini-3.8-flash: окно 1M, выход 65536 (официальные доки)."""
-    saved_provider = bot.LLM_PROVIDER
-    saved_chunk = bot.GEMINI_CHUNK_MAX_CHARS
+    saved_provider = APP.LLM_PROVIDER
+    saved_chunk = APP.GEMINI_CHUNK_MAX_CHARS
     try:
-        bot.LLM_PROVIDER = 'google'
-        cfg = bot.get_model_generation_config('gemini-3.8-flash')
+        APP.LLM_PROVIDER = 'google'
+        cfg = APP.get_model_generation_config('gemini-3.8-flash')
         check('3.8: окно 1M', cfg['context_limit_tokens'] == 1048576,
               cfg['context_limit_tokens'])
         check('3.8: выход 65536', cfg['output_max_tokens'] == 65536,
               cfg['output_max_tokens'])
         # Профиль даёт 100K, но значение из MODEL_CONFIG.txt важнее.
-        bot.GEMINI_CHUNK_MAX_CHARS = ''
-        cfg2 = bot.get_model_generation_config('gemini-3.8-flash')
+        APP.GEMINI_CHUNK_MAX_CHARS = ''
+        cfg2 = APP.get_model_generation_config('gemini-3.8-flash')
         check('3.8: чанк профиля 100K', cfg2['chunk_max_chars'] == 100000,
               cfg2['chunk_max_chars'])
     finally:
-        bot.LLM_PROVIDER = saved_provider
-        bot.GEMINI_CHUNK_MAX_CHARS = saved_chunk
+        APP.LLM_PROVIDER = saved_provider
+        APP.GEMINI_CHUNK_MAX_CHARS = saved_chunk
 
 
 def test_empty_model_response_is_error():
     """Пустой content (None) чанка — ошибка чанка (добой), а не успех;
     dedupe с None-текстом не падает."""
     from types import SimpleNamespace
-    saved_provider = bot.LLM_PROVIDER
-    saved_exec = bot.execute_gemini_request
-    saved_redrive = bot.CHUNK_REDRIVE_PAUSE_SEC
-    saved_delay = bot.CHUNK_DELAY_SECONDS
+    saved_provider = APP.LLM_PROVIDER
+    saved_exec = APP.execute_gemini_request
+    saved_redrive = APP.CHUNK_REDRIVE_PAUSE_SEC
+    saved_delay = APP.CHUNK_DELAY_SECONDS
     loop = asyncio.get_event_loop()
     try:
-        bot.LLM_PROVIDER = 'google'
-        bot.CHUNK_REDRIVE_PAUSE_SEC = 0
-        bot.CHUNK_DELAY_SECONDS = 0
+        APP.LLM_PROVIDER = 'google'
+        APP.CHUNK_REDRIVE_PAUSE_SEC = 0
+        APP.CHUNK_DELAY_SECONDS = 0
 
         class FakeResp:
             def __init__(self, text):
@@ -1130,14 +1156,14 @@ def test_empty_model_response_is_error():
                 return FakeResp('💡 **Два**\nтекст\n\n[U2](https://t.me/c/1/2): суть\n')
             return FakeResp('💡 **T**\nтекст\n\n[U](https://t.me/c/1/1): суть\n')
         empty_then_ok.n = 0
-        bot.execute_gemini_request = empty_then_ok
+        APP.execute_gemini_request = empty_then_ok
         chunks = [([{'message_id': 1, 'sender': 'U',
                      'date': '2026-10-09 10:00:00', 'text': 'hi'}], 1, 1),
                   ([{'message_id': 2, 'sender': 'U2',
                      'date': '2026-10-09 10:01:00', 'text': 'hi2'}], 2, 2)]
         with _quiet():
             combined, usage = loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='gemini-3.8-flash'))
+                APP.create_summary(chunks, '1', model='gemini-3.8-flash'))
         check('пустой ответ: добой досчитал чанк',
               '💡 **T**' in combined and '💡 **Два**' in combined
               and '❌' not in combined,
@@ -1145,10 +1171,10 @@ def test_empty_model_response_is_error():
 
         async def always_empty(params, **kw):
             return FakeResp(None)
-        bot.execute_gemini_request = always_empty
+        APP.execute_gemini_request = always_empty
         with _quiet():
             combined2, usage2 = loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='gemini-3.8-flash'))
+                APP.create_summary(chunks, '1', model='gemini-3.8-flash'))
         check('пустой ответ: неубиваемая пустота — ошибки чанков, не падение',
               combined2.count('Пустой ответ модели') == 2
               and len(usage2['errors']) == 2,
@@ -1159,10 +1185,10 @@ def test_empty_model_response_is_error():
             [(1, 1, None, False), (2, 2, '💡 **T**\n[X](https://t.me/c/1/2)', False)])
         check('dedupe: None-текст не роняет', len(out) == 2, out)
     finally:
-        bot.LLM_PROVIDER = saved_provider
-        bot.execute_gemini_request = saved_exec
-        bot.CHUNK_REDRIVE_PAUSE_SEC = saved_redrive
-        bot.CHUNK_DELAY_SECONDS = saved_delay
+        APP.LLM_PROVIDER = saved_provider
+        APP.execute_gemini_request = saved_exec
+        APP.CHUNK_REDRIVE_PAUSE_SEC = saved_redrive
+        APP.CHUNK_DELAY_SECONDS = saved_delay
 
 
 def test_none_choices_is_error():
@@ -1170,15 +1196,15 @@ def test_none_choices_is_error():
     ошибка чанка/запроса, а не TypeError. Регрессия живого случая
     Nemotron через OpenRouter."""
     from types import SimpleNamespace
-    saved_provider = bot.LLM_PROVIDER
-    saved_exec = bot.execute_gemini_request
-    saved_redrive = bot.CHUNK_REDRIVE_PAUSE_SEC
-    saved_delay = bot.CHUNK_DELAY_SECONDS
+    saved_provider = APP.LLM_PROVIDER
+    saved_exec = APP.execute_gemini_request
+    saved_redrive = APP.CHUNK_REDRIVE_PAUSE_SEC
+    saved_delay = APP.CHUNK_DELAY_SECONDS
     loop = asyncio.get_event_loop()
     try:
-        bot.LLM_PROVIDER = 'google'
-        bot.CHUNK_REDRIVE_PAUSE_SEC = 0
-        bot.CHUNK_DELAY_SECONDS = 0
+        APP.LLM_PROVIDER = 'google'
+        APP.CHUNK_REDRIVE_PAUSE_SEC = 0
+        APP.CHUNK_DELAY_SECONDS = 0
         check('helper: choices=None → None',
               bot._first_choice_text(SimpleNamespace(choices=None)) is None, '')
         check('helper: choices=[] → None',
@@ -1215,12 +1241,12 @@ def test_none_choices_is_error():
 
         async def no_choices(params, **kw):
             return NoChoicesResp()
-        bot.execute_gemini_request = no_choices
+        APP.execute_gemini_request = no_choices
         chunks = [([fake_msg(1, 'U1')], 1, 1),
                   ([fake_msg(2, 'U2')], 2, 2)]
         with _quiet():
             combined, usage = loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='gemini-3.8-flash'))
+                APP.create_summary(chunks, '1', model='gemini-3.8-flash'))
         check('choices=None: анализ не падает, оба чанка — ошибки',
               combined.count('Пустой ответ модели') == 2
               and len(usage['errors']) == 2,
@@ -1228,30 +1254,30 @@ def test_none_choices_is_error():
 
         with _quiet():
             single, _ = loop.run_until_complete(
-                bot.create_summary([chunks[0]], '1', model='gemini-3.8-flash'))
+                APP.create_summary([chunks[0]], '1', model='gemini-3.8-flash'))
         check('choices=None: одиночный путь — ошибка строкой, не падение',
               isinstance(single, str) and single.startswith('❌'),
               (single or '')[:120])
     finally:
-        bot.LLM_PROVIDER = saved_provider
-        bot.execute_gemini_request = saved_exec
-        bot.CHUNK_REDRIVE_PAUSE_SEC = saved_redrive
-        bot.CHUNK_DELAY_SECONDS = saved_delay
+        APP.LLM_PROVIDER = saved_provider
+        APP.execute_gemini_request = saved_exec
+        APP.CHUNK_REDRIVE_PAUSE_SEC = saved_redrive
+        APP.CHUNK_DELAY_SECONDS = saved_delay
 
 
 def test_raw_answer_dump_on_json():
     """JSON-ответ чанка сохраняется в html_reports/debug_raw_* для
     диагностики (шаг 1 лечения), анализ при этом не падает."""
     import glob
-    saved_provider = bot.LLM_PROVIDER
-    saved_exec = bot.execute_gemini_request
-    saved_redrive = bot.CHUNK_REDRIVE_PAUSE_SEC
-    saved_delay = bot.CHUNK_DELAY_SECONDS
+    saved_provider = APP.LLM_PROVIDER
+    saved_exec = APP.execute_gemini_request
+    saved_redrive = APP.CHUNK_REDRIVE_PAUSE_SEC
+    saved_delay = APP.CHUNK_DELAY_SECONDS
     loop = asyncio.get_event_loop()
     try:
-        bot.LLM_PROVIDER = 'google'
-        bot.CHUNK_REDRIVE_PAUSE_SEC = 0
-        bot.CHUNK_DELAY_SECONDS = 0
+        APP.LLM_PROVIDER = 'google'
+        APP.CHUNK_REDRIVE_PAUSE_SEC = 0
+        APP.CHUNK_DELAY_SECONDS = 0
         from types import SimpleNamespace
 
         class FakeResp:
@@ -1273,7 +1299,7 @@ def test_raw_answer_dump_on_json():
                 return FakeResp(raw_json)
             return FakeResp('💡 **T**\nтекст\n\n[U](https://t.me/c/1/1): суть\n')
         json_then_ok.n = 0
-        bot.execute_gemini_request = json_then_ok
+        APP.execute_gemini_request = json_then_ok
         chunks = [([{'message_id': 1, 'sender': 'U',
                      'date': '2026-10-09 10:00:00', 'text': 'hi'}], 1, 1),
                   ([{'message_id': 2, 'sender': 'U2',
@@ -1281,7 +1307,7 @@ def test_raw_answer_dump_on_json():
         before = set(glob.glob(os.path.join('html_reports', 'debug_raw_*.txt')))
         with _quiet():
             combined, usage = loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='gemini-3.8-flash'))
+                APP.create_summary(chunks, '1', model='gemini-3.8-flash'))
         dumps = sorted(set(glob.glob(
             os.path.join('html_reports', 'debug_raw_*.txt'))) - before)
         try:
@@ -1297,12 +1323,12 @@ def test_raw_answer_dump_on_json():
             # Пустота — не JSON: дамп не пишется, сразу ошибка чанка.
             async def always_none(params, **kw):
                 return FakeResp(None)
-            bot.execute_gemini_request = always_none
+            APP.execute_gemini_request = always_none
             before2 = set(glob.glob(
                 os.path.join('html_reports', 'debug_raw_*.txt')))
             with _quiet():
                 combined2, _ = loop.run_until_complete(
-                    bot.create_summary(chunks, '1', model='gemini-3.8-flash'))
+                    APP.create_summary(chunks, '1', model='gemini-3.8-flash'))
             dumps2 = sorted(set(glob.glob(
                 os.path.join('html_reports', 'debug_raw_*.txt'))) - before2)
             check('Пустой ответ: дамп не пишется, ошибки чанков без падения',
@@ -1315,10 +1341,10 @@ def test_raw_answer_dump_on_json():
                 except OSError:
                     pass
     finally:
-        bot.LLM_PROVIDER = saved_provider
-        bot.execute_gemini_request = saved_exec
-        bot.CHUNK_REDRIVE_PAUSE_SEC = saved_redrive
-        bot.CHUNK_DELAY_SECONDS = saved_delay
+        APP.LLM_PROVIDER = saved_provider
+        APP.execute_gemini_request = saved_exec
+        APP.CHUNK_REDRIVE_PAUSE_SEC = saved_redrive
+        APP.CHUNK_DELAY_SECONDS = saved_delay
 
 
 def test_refresh_runtime_files():
@@ -1365,7 +1391,7 @@ def test_refresh_runtime_files():
     fresh = {'SCHEDULE.txt': new_sched, 'MODEL_CONFIG.txt': new_model}
     with mock.patch('builtins.open', counting_open):
         with _quiet():
-            ok = run_once.refresh_runtime_files_best_effort(fake, fresh)
+            ok = duty_due.refresh_runtime_files_best_effort(fake, fresh)
     check('refresh: изменения применились',
           ok is True and applied.get('reloaded') is True
           and open(tmp_sched, encoding='utf-8').read() == new_sched
@@ -1380,14 +1406,14 @@ def test_refresh_runtime_files():
     writes.clear()
     with mock.patch('builtins.open', counting_open):
         with _quiet():
-            ok2 = run_once.refresh_runtime_files_best_effort(fake, fresh)
+            ok2 = duty_due.refresh_runtime_files_best_effort(fake, fresh)
     check('refresh: без изменений — тихо, файл не трогаем',
           ok2 is True and writes == [] and applied == {},
           (ok2, writes))
 
     # Fetch упал (None) — False, файлы целы.
     with _quiet():
-        ok3 = run_once.refresh_runtime_files_best_effort(
+        ok3 = duty_due.refresh_runtime_files_best_effort(
             fake, {'SCHEDULE.txt': None, 'MODEL_CONFIG.txt': None})
     check('refresh: сбой fetch — False, файлы целы',
           ok3 is False
@@ -1396,27 +1422,27 @@ def test_refresh_runtime_files():
 
     # Хук перед командой: зовёт общий refresh, исключение — False без падения.
     calls = []
-    saved = run_once.refresh_runtime_files_best_effort
+    saved = duty_due.refresh_runtime_files_best_effort
     try:
-        run_once.refresh_runtime_files_best_effort = lambda m, fresh=None: (
+        duty_due.refresh_runtime_files_best_effort = lambda m, fresh=None: (
             calls.append(1) or True)
         check('hook: зовёт refresh и возвращает True',
-              run_once.refresh_before_command(fake, 'Test') is True
+              duty_due.refresh_before_command(fake, 'Test') is True
               and calls == [1], calls)
 
         def boom(main, fresh=None):
             raise RuntimeError('net down')
-        run_once.refresh_runtime_files_best_effort = boom
+        duty_due.refresh_runtime_files_best_effort = boom
         with _quiet():
-            res = run_once.refresh_before_command(fake, 'Test')
+            res = duty_due.refresh_before_command(fake, 'Test')
         check('hook: исключение — False, не падает', res is False, res)
     finally:
-        run_once.refresh_runtime_files_best_effort = saved
+        duty_due.refresh_runtime_files_best_effort = saved
 
     # Сквозной тест на реальном main: смена провайдера применяется целиком.
-    real_file = bot.MODEL_CONFIG_FILE
-    real_sched = bot.SCHEDULE_FILE
-    snap = {k: getattr(bot, k) for k in (
+    real_file = APP.MODEL_CONFIG_FILE
+    real_sched = APP.SCHEDULE_FILE
+    snap = {k: _state_get(k) for k in (
         'LLM_PROVIDER', 'CURRENT_MODEL', 'USE_REASONING', 'USE_HTML_EXPORT',
         'GEMINI_DEFAULT_MODEL', 'GEMINI_TEMPERATURE', 'GEMINI_REASONING_EFFORT',
         'GEMINI_CHUNK_MAX_CHARS', 'OPENROUTER_DEFAULT_MODEL',
@@ -1424,29 +1450,29 @@ def test_refresh_runtime_files():
         'OPENROUTER_CHUNK_MAX_CHARS', 'NVIDIA_DEFAULT_MODEL',
         'NVIDIA_TEMPERATURE', 'NVIDIA_REASONING_EFFORT',
         'NVIDIA_CHUNK_MAX_CHARS')}
-    bot.MODEL_CONFIG_FILE = tmp_model
-    bot.SCHEDULE_FILE = tmp_sched
+    APP.MODEL_CONFIG_FILE = tmp_model
+    APP.SCHEDULE_FILE = tmp_sched
     try:
         with open(tmp_model, 'w', encoding='utf-8') as fh:
             fh.write('LLM_PROVIDER=google\nGEMINI_MODEL=gemini-3.8-flash\n')
         with _quiet():
-            bot.refresh_model_config()
+            APP.refresh_model_config()
         # В файле — старый google-текст, во fresh — новый: refresh должен
         # увидеть различие, записать и перечитать.
         with _quiet():
-            ok4 = run_once.refresh_runtime_files_best_effort(
-                bot, {'SCHEDULE.txt': 'x\n', 'MODEL_CONFIG.txt': new_model})
+            ok4 = duty_due.refresh_runtime_files_best_effort(
+                APP, {'SCHEDULE.txt': 'x\n', 'MODEL_CONFIG.txt': new_model})
         check('refresh: реальный main переключает провайдера целиком',
-              ok4 is True and bot.LLM_PROVIDER == 'openrouter'
-              and bot.CURRENT_MODEL == 'nvidia/nemotron-3-ultra-550b-a55b:free',
-              (ok4, bot.LLM_PROVIDER, bot.CURRENT_MODEL))
+              ok4 is True and APP.LLM_PROVIDER == 'openrouter'
+              and APP.CURRENT_MODEL == 'nvidia/nemotron-3-ultra-550b-a55b:free',
+              (ok4, APP.LLM_PROVIDER, APP.CURRENT_MODEL))
     finally:
-        bot.MODEL_CONFIG_FILE = real_file
-        bot.SCHEDULE_FILE = real_sched
+        APP.MODEL_CONFIG_FILE = real_file
+        APP.SCHEDULE_FILE = real_sched
         for k, v in snap.items():
-            setattr(bot, k, v)
+            _state_set(k, v)
         with _quiet():
-            bot.refresh_model_config()
+            APP.refresh_model_config()
     for p in (tmp_sched, tmp_model):
         try:
             os.remove(p)
@@ -1499,7 +1525,7 @@ def test_inbox_start_notice_shows_model():
     class FakeMain:
         RESULTS_DESTINATION = 'test-inbox'
         parse_chat_command_args = staticmethod(bot.parse_chat_command_args)
-        model_display_label = staticmethod(bot.model_display_label)
+        model_display_label = staticmethod(APP.model_display_label)
 
         def __init__(self, client):
             self.telegram_client = client
@@ -1518,7 +1544,7 @@ def test_inbox_start_notice_shows_model():
     check('inbox notice: стартовое сообщение отправлено', len(starts) == 1, client.sent)
     check('inbox notice: есть строка модели',
           bool(starts) and 'Модель ' in starts[0]
-          and bot.model_display_label() in starts[0],
+          and APP.model_display_label() in starts[0],
           starts)
 
     # Без хелпера подпись не роняет команду: уведомление с '?', задача выполнена.
@@ -1536,28 +1562,28 @@ def test_inbox_start_notice_shows_model():
 def test_rotate_advances_cursor():
     """Связка счётчика с ротацией: следующий анализ стартует со свежего
     ключа, а не возвращается на пропущенные (сессия 8)."""
-    saved = (bot.GOOGLE_API_KEYS, bot.current_google_key_index,
-             bot.google_analysis_counter, bot.google_client)
+    saved = (APP.GOOGLE_API_KEYS, APP.current_google_key_index,
+             APP.google_analysis_counter, APP.google_client)
     try:
-        bot.GOOGLE_API_KEYS = ['k1', 'k2', 'k3']
-        bot.google_analysis_counter = 0
+        APP.GOOGLE_API_KEYS = ['k1', 'k2', 'k3']
+        APP.google_analysis_counter = 0
         with _quiet():
-            bot.select_google_api_key_for_new_analysis()
+            APP.select_google_api_key_for_new_analysis()
         check('связка: select стартует с ключа 1/3',
-              bot.current_google_key_index == 0, bot.current_google_key_index)
+              APP.current_google_key_index == 0, APP.current_google_key_index)
         with _quiet():
-            bot.rotate_google_api_key('сухой ключ')
+            APP.rotate_google_api_key('сухой ключ')
         check('связка: rotate ушёл на ключ 2/3',
-              bot.current_google_key_index == 1, bot.current_google_key_index)
+              APP.current_google_key_index == 1, APP.current_google_key_index)
         check('связка: rotate двинул счётчик',
-              bot.get_google_key_cursor() == 2, bot.get_google_key_cursor())
+              APP.get_google_key_cursor() == 2, APP.get_google_key_cursor())
         with _quiet():
-            bot.select_google_api_key_for_new_analysis()
+            APP.select_google_api_key_for_new_analysis()
         check('связка: следующий select — ключ 3/3, не назад',
-              bot.current_google_key_index == 2, bot.current_google_key_index)
+              APP.current_google_key_index == 2, APP.current_google_key_index)
     finally:
-        (bot.GOOGLE_API_KEYS, bot.current_google_key_index,
-         bot.google_analysis_counter, bot.google_client) = saved
+        (APP.GOOGLE_API_KEYS, APP.current_google_key_index,
+         APP.google_analysis_counter, APP.google_client) = saved
 
 
 def test_llm_key_rotation():
@@ -1607,70 +1633,70 @@ def test_llm_key_rotation():
         async def create(self, **_params):
             calls['n'] += 1
             # первый ключ (индекс 0) сухой, второй отдаёт ответ
-            if bot.current_llm_key_index['tokenharbor'] == 0:
+            if APP.current_llm_key_index['tokenharbor'] == 0:
                 raise quota_err
             return {'ok': True}
 
-    saved = (dict(bot.LLM_API_KEYS), dict(bot.current_llm_key_index),
-             dict(bot.llm_key_cursor), bot.LLM_PROVIDER,
-             bot.get_active_llm_client, bot.tokenharbor_client)
+    saved = (dict(APP.LLM_API_KEYS), dict(APP.current_llm_key_index),
+             dict(APP.llm_key_cursor), APP.LLM_PROVIDER,
+             APP.get_active_llm_client, APP.tokenharbor_client)
     try:
-        bot.LLM_API_KEYS['tokenharbor'] = ['k1', 'k2']
-        bot.current_llm_key_index['tokenharbor'] = 0
-        bot.llm_key_cursor['tokenharbor'] = 0
-        bot.LLM_PROVIDER = 'tokenharbor'
-        bot.get_active_llm_client = lambda: _FakeClient()
+        APP.LLM_API_KEYS['tokenharbor'] = ['k1', 'k2']
+        APP.current_llm_key_index['tokenharbor'] = 0
+        APP.llm_key_cursor['tokenharbor'] = 0
+        APP.LLM_PROVIDER = 'tokenharbor'
+        APP.get_active_llm_client = lambda: _FakeClient()
         with _quiet():
             out = asyncio.get_event_loop().run_until_complete(
-                bot._execute_single_key_request({'model': 'deepseek-v4.1-flash:free'}))
+                APP._execute_single_key_request({'model': 'deepseek-v4.1-flash:free'}))
         check('llm-ротация: 429 на ключе 1 → успех на ключе 2',
               out == {'ok': True} and calls['n'] == 2, (out, calls['n']))
         check('llm-ротация: курсор и индекс сдвинуты',
-              bot.get_llm_key_cursor('tokenharbor') == 1
-              and bot.current_llm_key_index['tokenharbor'] == 1,
-              (bot.get_llm_key_cursor('tokenharbor'),
-               bot.current_llm_key_index['tokenharbor']))
+              APP.get_llm_key_cursor('tokenharbor') == 1
+              and APP.current_llm_key_index['tokenharbor'] == 1,
+              (APP.get_llm_key_cursor('tokenharbor'),
+               APP.current_llm_key_index['tokenharbor']))
 
         # 3. Один ключ: 429 уходит наружу без повторов (как раньше).
-        bot.LLM_API_KEYS['tokenharbor'] = ['only']
-        bot.current_llm_key_index['tokenharbor'] = 0
+        APP.LLM_API_KEYS['tokenharbor'] = ['only']
+        APP.current_llm_key_index['tokenharbor'] = 0
         calls['n'] = 0
         raised = False
         try:
             with _quiet():
                 asyncio.get_event_loop().run_until_complete(
-                    bot._execute_single_key_request({'model': 'x'}))
+                    APP._execute_single_key_request({'model': 'x'}))
         except RateLimitError:
             raised = True
         check('llm-ротация: один ключ — 429 наружу за 1 запрос',
               raised and calls['n'] == 1, (raised, calls['n']))
     finally:
-        (bot.LLM_API_KEYS, bot.current_llm_key_index, bot.llm_key_cursor,
-         bot.LLM_PROVIDER, bot.get_active_llm_client,
-         bot.tokenharbor_client) = saved
+        (APP.LLM_API_KEYS, APP.current_llm_key_index, APP.llm_key_cursor,
+         APP.LLM_PROVIDER, APP.get_active_llm_client,
+         APP.tokenharbor_client) = saved
 
     # 4. Курсор: set/get, перенос через state, merge берёт max.
-    saved2 = (dict(bot.LLM_API_KEYS), dict(bot.current_llm_key_index),
-              dict(bot.llm_key_cursor), bot.tokenharbor_client)
+    saved2 = (dict(APP.LLM_API_KEYS), dict(APP.current_llm_key_index),
+              dict(APP.llm_key_cursor), APP.tokenharbor_client)
     try:
-        bot.LLM_API_KEYS['tokenharbor'] = ['a', 'b', 'c']
-        bot.llm_key_cursor['tokenharbor'] = 0
-        bot.set_llm_key_cursor('tokenharbor', 7)
+        APP.LLM_API_KEYS['tokenharbor'] = ['a', 'b', 'c']
+        APP.llm_key_cursor['tokenharbor'] = 0
+        APP.set_llm_key_cursor('tokenharbor', 7)
         check('llm-курсор: set 7 при 3 ключах → индекс 1',
-              bot.get_llm_key_cursor('tokenharbor') == 7
-              and bot.current_llm_key_index['tokenharbor'] == 1,
-              (bot.get_llm_key_cursor('tokenharbor'),
-               bot.current_llm_key_index['tokenharbor']))
+              APP.get_llm_key_cursor('tokenharbor') == 7
+              and APP.current_llm_key_index['tokenharbor'] == 1,
+              (APP.get_llm_key_cursor('tokenharbor'),
+               APP.current_llm_key_index['tokenharbor']))
         st = {}
-        run_once.store_key_cursor(bot, st)
+        duty_github.store_key_cursor(APP, st)
         check('llm-курсор: записан в state',
               st.get(run_once.LLM_KEY_CURSOR_STATE_FIELD, {}).get('tokenharbor') == 7,
               st.get(run_once.LLM_KEY_CURSOR_STATE_FIELD))
-        bot.llm_key_cursor['tokenharbor'] = 0
-        run_once.restore_key_cursor(bot, st)
+        APP.llm_key_cursor['tokenharbor'] = 0
+        duty_github.restore_key_cursor(APP, st)
         check('llm-курсор: восстановлен',
-              bot.get_llm_key_cursor('tokenharbor') == 7,
-              bot.get_llm_key_cursor('tokenharbor'))
+              APP.get_llm_key_cursor('tokenharbor') == 7,
+              APP.get_llm_key_cursor('tokenharbor'))
         merged = run_once.merge_states(
             {'llm_key_cursor': {'tokenharbor': 3, 'openrouter': 5}},
             {'llm_key_cursor': {'tokenharbor': 9}})
@@ -1680,11 +1706,11 @@ def test_llm_key_rotation():
 
         class NoCursor:
             LLM_API_KEYS = {}
-        run_once.restore_key_cursor(NoCursor(), {'llm_key_cursor': {'x': 1}})
+        duty_github.restore_key_cursor(NoCursor(), {'llm_key_cursor': {'x': 1}})
         check('llm-курсор: main без хелперов не падает', True)
     finally:
-        (bot.LLM_API_KEYS, bot.current_llm_key_index, bot.llm_key_cursor,
-         bot.tokenharbor_client) = saved2
+        (APP.LLM_API_KEYS, APP.current_llm_key_index, APP.llm_key_cursor,
+         APP.tokenharbor_client) = saved2
 
 
 def test_duty_gap():
@@ -1702,21 +1728,21 @@ def test_duty_gap():
         gap, warn = run_once.duty_gap_info(bad, now)
         check(f'гэп: {bad} — молчим', (gap, warn) == (None, False), (gap, warn))
 
-    saved = (run_once.leader_read, run_once.standby_read)
+    saved = (duty_github.leader_read, duty_github.standby_read)
     try:
-        run_once.leader_read = lambda: (
+        duty_github.leader_read = lambda: (
             {'run_id': 'old/1', 'heartbeat_utc': '2026-10-04T17:50:00Z'}, 'a')
-        run_once.standby_read = lambda: (
+        duty_github.standby_read = lambda: (
             {'run_id': 'me/1', 'heartbeat_utc': '2026-10-04T17:59:00Z'}, 'b')
-        hb, run = run_once.prev_duty_heartbeat('me/1')
+        hb, run = duty_github.prev_duty_heartbeat('me/1')
         check('гэп: свой свежий standby дыру не маскирует',
               (hb, run) == ('2026-10-04T17:50:00Z', 'old/1'), (hb, run))
-        run_once.leader_read = lambda: (None, None)
-        hb, run = run_once.prev_duty_heartbeat('me/1')
+        duty_github.leader_read = lambda: (None, None)
+        hb, run = duty_github.prev_duty_heartbeat('me/1')
         check('гэп: остался только свой — базы нет',
               (hb, run) == (None, None), (hb, run))
     finally:
-        run_once.leader_read, run_once.standby_read = saved
+        duty_github.leader_read, duty_github.standby_read = saved
 
 
 def test_work_wedge():
@@ -1747,11 +1773,11 @@ def test_work_wedge():
     future = {'run_id': 'old/1', 'last_work_utc': '2026-10-05T08:05:00Z'}
     check('маркер: будущее — не завис',
           run_once.work_is_wedged(future, leader, now) is False)
-    run_once._last_work_utc = None
-    run_once.note_work_progress()
-    ts = run_once._parse_utc(run_once._last_work_utc)
+    ds = run_once.DutyState()
+    duty_github.note_work_progress(ds)
+    ts = run_once._parse_utc(ds.last_work_utc)
     check('маркер: note ставит свежую метку', ts is not None)
-    run_once._last_work_utc = None
+    ds.last_work_utc = None
 
 
 def test_leader_watch_inherit():
@@ -1854,62 +1880,64 @@ def test_liveness():
                          FakeMsg(7, 'heartbeat 05.10 09:00 (по москве)'),
                          FakeMsg(9, '📄 саммари'),
                          FakeMsg(12, 'heartbeat 05.10 10:00 (по москве)')])
-        run_once._liveness_msg_id = None
-        got = loop.run_until_complete(run_once.liveness_ensure(FakeMain(c1)))
+        ds = run_once.DutyState()
+        got = loop.run_until_complete(duty_liveness.liveness_ensure(FakeMain(c1), ds))
         check('маяк: подхват последнего маяка без поста',
               got == 12 and c1.sent == [], (got, c1.sent))
 
         # Нечего подхватить — постим новый
         c2 = FakeClient([FakeMsg(1, 'hello')])
-        run_once._liveness_msg_id = None
-        got = loop.run_until_complete(run_once.liveness_ensure(FakeMain(c2)))
+        ds = run_once.DutyState()
+        got = loop.run_until_complete(duty_liveness.liveness_ensure(FakeMain(c2), ds))
         check('маяк: без истории — пост нового',
               got == 101 and len(c2.sent) == 1, (got, c2.sent))
 
         # Тик правит in-memory id
-        run_once._liveness_msg_id = 12
-        run_once._liveness_next_utc = None
-        got = loop.run_until_complete(run_once.liveness_tick(FakeMain(c1)))
+        ds = run_once.DutyState()
+        ds.liveness_msg_id = 12
+        ds.liveness_next_utc = None
+        got = loop.run_until_complete(duty_liveness.liveness_tick(FakeMain(c1), ds))
         check('маяк: тик правит in-memory id',
               got == 12 and c1.edited and c1.edited[-1][0] == 12,
               (got, c1.edited))
 
         # Тик несёт строку next leader, если конец вахты известен
-        run_once._liveness_msg_id = 12
-        run_once._liveness_next_utc = '2026-10-05T12:13:00Z'
-        got = loop.run_until_complete(run_once.liveness_tick(FakeMain(c1)))
+        ds.liveness_msg_id = 12
+        ds.liveness_next_utc = '2026-10-05T12:13:00Z'
+        got = loop.run_until_complete(duty_liveness.liveness_tick(FakeMain(c1), ds))
         check('маяк: тик пишет next leader',
               got == 12 and c1.edited and c1.edited[-1][1].endswith(
                   '\nnext leader: 05.10 15:13'),
               (got, c1.edited[-1] if c1.edited else None))
-        run_once._liveness_next_utc = None
+        ds.liveness_next_utc = None
 
         # Правка упала (удалён вручную) — перепост + новый id запомнен
         c1.fail_edit = True
-        run_once._liveness_msg_id = 12
-        got = loop.run_until_complete(run_once.liveness_tick(FakeMain(c1)))
+        ds.liveness_msg_id = 12
+        got = loop.run_until_complete(duty_liveness.liveness_tick(FakeMain(c1), ds))
         check('маяк: снос лечится перепостом',
               got == 101 and len(c1.sent) == 1, (got, c1.sent))
-        check('маяк: новый id запомнен', run_once._liveness_msg_id == 101,
-              run_once._liveness_msg_id)
+        check('маяк: новый id запомнен', ds.liveness_msg_id == 101,
+              ds.liveness_msg_id)
 
         # Ритм: heartbeat-loop правит маяк каждый 5-й тик
-        saved = (run_once.LEADER_HEARTBEAT_SEC, run_once.leader_claim,
-                 run_once.push_state_best_effort, run_once.work_claim)
+        saved = (duty_leader.LEADER_HEARTBEAT_SEC, duty_github.leader_claim,
+                 duty_github.push_state_best_effort, duty_github.work_claim)
         try:
-            run_once.LEADER_HEARTBEAT_SEC = 0.05
-            run_once.leader_claim = lambda doc: True
-            run_once.push_state_best_effort = lambda path: True
-            run_once.work_claim = lambda doc: True
+            duty_leader.LEADER_HEARTBEAT_SEC = 0.05
+            duty_github.leader_claim = lambda doc: True
+            duty_github.push_state_best_effort = lambda path: True
+            duty_github.work_claim = lambda doc: True
             c3 = FakeClient([FakeMsg(5, 'heartbeat 05.10 08:00 (по москве)')])
-            run_once._liveness_msg_id = 5
+            ds = run_once.DutyState()
+            ds.liveness_msg_id = 5
             fm = FakeMain(c3)
 
             async def run_ticks():
                 me = {'run_id': 't', 'ready': True, 'heartbeat_utc': 'old',
                       'watch_started_utc': '2026-10-05T09:00:00Z'}
                 task = asyncio.create_task(
-                    run_once._heartbeat_loop(me, '/tmp/x.json', fm))
+                    run_once._heartbeat_loop(me, '/tmp/x.json', ds, fm))
                 await asyncio.sleep(0.4)  # ~8 тиков → правка на 5-м
                 task.cancel()
                 try:
@@ -1921,11 +1949,10 @@ def test_liveness():
             check('маяк: heartbeat-loop правит каждый 5-й тик',
                   len(c3.edited) >= 1 and c3.edited[0][0] == 5, c3.edited)
         finally:
-            (run_once.LEADER_HEARTBEAT_SEC, run_once.leader_claim,
-             run_once.push_state_best_effort, run_once.work_claim) = saved
+            (duty_leader.LEADER_HEARTBEAT_SEC, duty_github.leader_claim,
+             duty_github.push_state_best_effort, duty_github.work_claim) = saved
     finally:
-        run_once._liveness_msg_id = None
-        run_once._liveness_next_utc = None
+        pass  # состояние маяка теперь в DutyState, модульных глобалов нет
 
 
 def test_due_fail_renew():
@@ -2046,40 +2073,40 @@ def test_server_overload_diag():
 def test_model_display_label():
     """Подпись модели: effort показывается всегда, если задан (включая none)."""
     check('подпись: модель + effort',
-          bot.model_display_label('gemini-3.8-flash', 'medium') == 'gemini-3.8-flash medium',
-          bot.model_display_label('gemini-3.8-flash', 'medium'))
+          APP.model_display_label('gemini-3.8-flash', 'medium') == 'gemini-3.8-flash medium',
+          APP.model_display_label('gemini-3.8-flash', 'medium'))
     check('подпись: effort none → показывается явно',
-          bot.model_display_label('gemini-3.8-flash', 'none') == 'gemini-3.8-flash none',
-          bot.model_display_label('gemini-3.8-flash', 'none'))
+          APP.model_display_label('gemini-3.8-flash', 'none') == 'gemini-3.8-flash none',
+          APP.model_display_label('gemini-3.8-flash', 'none'))
     check('подпись: effort пусто → только модель',
-          bot.model_display_label('gemini-3.8-flash', '') == 'gemini-3.8-flash',
-          bot.model_display_label('gemini-3.8-flash', ''))
+          APP.model_display_label('gemini-3.8-flash', '') == 'gemini-3.8-flash',
+          APP.model_display_label('gemini-3.8-flash', ''))
     check('подпись: effort регистр/пробелы нормализуются',
-          bot.model_display_label('gemini-3.8-flash', ' HIGH ') == 'gemini-3.8-flash high',
-          bot.model_display_label('gemini-3.8-flash', ' HIGH '))
+          APP.model_display_label('gemini-3.8-flash', ' HIGH ') == 'gemini-3.8-flash high',
+          APP.model_display_label('gemini-3.8-flash', ' HIGH '))
     check('подпись: без модели — не падает',
-          bot.model_display_label('', 'medium') == 'medium',
-          repr(bot.model_display_label('', 'medium')))
+          APP.model_display_label('', 'medium') == 'medium',
+          repr(APP.model_display_label('', 'medium')))
 
 
 def test_reasoning_effort_config():
     """'none' уходит в запрос явно; пусто — параметр не шлём (дефолт модели)."""
-    saved = bot.GEMINI_REASONING_EFFORT
-    saved_provider = bot.LLM_PROVIDER
+    saved = APP.GEMINI_REASONING_EFFORT
+    saved_provider = APP.LLM_PROVIDER
     try:
-        bot.LLM_PROVIDER = 'google'
+        APP.LLM_PROVIDER = 'google'
         for effort in ('none', 'low', 'medium', 'high'):
-            bot.GEMINI_REASONING_EFFORT = effort
-            cfg = bot.get_model_generation_config('gemini-3.6-flash')
+            APP.GEMINI_REASONING_EFFORT = effort
+            cfg = APP.get_model_generation_config('gemini-3.6-flash')
             check(f'effort: {effort} передаётся как есть',
                   cfg['reasoning_effort'] == effort, cfg['reasoning_effort'])
-        bot.GEMINI_REASONING_EFFORT = ''
-        cfg = bot.get_model_generation_config('gemini-3.6-flash')
+        APP.GEMINI_REASONING_EFFORT = ''
+        cfg = APP.get_model_generation_config('gemini-3.6-flash')
         check('effort: пусто → None (параметр не шлём)',
               cfg['reasoning_effort'] is None, cfg['reasoning_effort'])
     finally:
-        bot.GEMINI_REASONING_EFFORT = saved
-        bot.LLM_PROVIDER = saved_provider
+        APP.GEMINI_REASONING_EFFORT = saved
+        APP.LLM_PROVIDER = saved_provider
 
 
 def test_api_error_diag():
@@ -2147,8 +2174,8 @@ def test_payment_required_402():
     check('402: пусто — не нехватка денег',
           bot.is_payment_required_error('') is False, '')
     check('402: пол усечения 2000',
-          bot.MIN_AFFORDABLE_OUTPUT_TOKENS == 2000,
-          bot.MIN_AFFORDABLE_OUTPUT_TOKENS)
+          APP.MIN_AFFORDABLE_OUTPUT_TOKENS == 2000,
+          APP.MIN_AFFORDABLE_OUTPUT_TOKENS)
 
     payload = {'error': {'code': 402, 'message': msg}}
     req = httpx.Request('POST', 'https://openrouter.ai/api/v1/chat/completions')
@@ -2173,14 +2200,14 @@ def test_payment_required_402():
                 raise err402
             return {'ok': True, 'cap': params.get('max_completion_tokens')}
 
-    saved = bot.get_active_llm_client
+    saved = APP.get_active_llm_client
     try:
         fake = _FakeClient()
-        bot.get_active_llm_client = lambda: fake
+        APP.get_active_llm_client = lambda: fake
         params = {'model': 'qwen/qwen3.8-flash', 'messages': [],
                   'max_completion_tokens': 65536}
         out = asyncio.get_event_loop().run_until_complete(
-            bot._execute_single_key_request(params))
+            APP._execute_single_key_request(params))
         check('402: повтор с урезанным потолком (90%)',
               len(fake.calls) == 2
               and fake.calls[1]['max_completion_tokens'] == 27666,
@@ -2191,18 +2218,18 @@ def test_payment_required_402():
 
         # Ужим ровно один раз: второй 402 уходит наружу, а не крутит цикл.
         fake2 = _FakeClient(always_fail=True)
-        bot.get_active_llm_client = lambda: fake2
+        APP.get_active_llm_client = lambda: fake2
         raised = False
         try:
             asyncio.get_event_loop().run_until_complete(
-                bot._execute_single_key_request(dict(params)))
+                APP._execute_single_key_request(dict(params)))
         except APIStatusError:
             raised = True
         check('402: второй 402 уходит наружу (без марафона)',
               raised and len(fake2.calls) == 2,
               (raised, len(fake2.calls)))
     finally:
-        bot.get_active_llm_client = saved
+        APP.get_active_llm_client = saved
 
 
 def test_flat_rotation():
@@ -2237,13 +2264,13 @@ def test_flat_rotation():
     check('плоская: обычное исключение — не квота',
           bot.is_quota_rate_limit(ValueError('x')) is False, '')
     check('плоская: пауза проигранного круга 60с',
-          bot.FULL_CIRCLE_FAIL_PAUSE_SEC == 60, bot.FULL_CIRCLE_FAIL_PAUSE_SEC)
+          APP.FULL_CIRCLE_FAIL_PAUSE_SEC == 60, APP.FULL_CIRCLE_FAIL_PAUSE_SEC)
     for raw, want in (('17h1m40.176678811s', '17h01m'), ('1m30s', '1m'),
                       ('45s', '45s'), ('24445s', '6h47m'), ('xx', 'xx')):
         check(f'плоская: retry {raw} → {want}',
               bot._short_retry_delay(raw) == want, bot._short_retry_delay(raw))
     check('503: пауза 60 с',
-          bot.SERVER_OVERLOAD_PAUSE_SEC == 60, bot.SERVER_OVERLOAD_PAUSE_SEC)
+          APP.SERVER_OVERLOAD_PAUSE_SEC == 60, APP.SERVER_OVERLOAD_PAUSE_SEC)
     for text in ('Error code: 503 - Service Unavailable',
                  'UNAVAILABLE: server overloaded',
                  'HTTP 503: upstream overloaded'):
@@ -2321,20 +2348,20 @@ def test_gateway_quota_429():
             calls['n'] += 1
             raise err429
 
-    saved = (bot.get_active_llm_client, dict(bot.LLM_API_KEYS))
+    saved = (APP.get_active_llm_client, dict(APP.LLM_API_KEYS))
     raised = False
     try:
-        bot.LLM_API_KEYS = {**bot.LLM_API_KEYS, bot.LLM_PROVIDER: ['only']}
-        bot.get_active_llm_client = lambda: _FakeClient()
+        APP.LLM_API_KEYS = {**APP.LLM_API_KEYS, APP.LLM_PROVIDER: ['only']}
+        APP.get_active_llm_client = lambda: _FakeClient()
         try:
             with _quiet():
                 asyncio.get_event_loop().run_until_complete(
-                    bot._execute_single_key_request(
+                    APP._execute_single_key_request(
                         {'model': 'deepseek-v4.1-flash:free'}))
         except Exception as e:
             raised = 'free_tier_limit_reached' in str(e)
     finally:
-        bot.get_active_llm_client, bot.LLM_API_KEYS = saved
+        APP.get_active_llm_client, APP.LLM_API_KEYS = saved
     check('шлюз: сухая квота — 1 запрос и наружу (без 10/20с-повторов)',
           raised and calls['n'] == 1, (raised, calls['n']))
 
@@ -2363,15 +2390,15 @@ def test_collect_order_and_parents():
          'message_id': 12, 'reply_to': None},
     ]
     with _quiet():
-        kept = bot.optimize_messages([dict(m) for m in noisy], '193')
+        kept = APP.optimize_messages([dict(m) for m in noisy], '193')
     kept_ids = sorted(m['message_id'] for m in kept)
     check('родитель по r не вылетает как шум', 10 in kept_ids, kept_ids)
     check('несвязанный шум вылетает', 12 not in kept_ids, kept_ids)
     # Родитель из списка исключённых остаётся, если на него есть «r»:
     # висячая ссылка оставляла цитату без источника. Без ответов
     # исключённый вылетает вместе с текстом (защита от кейса CALISTA).
-    saved = bot.EXCLUDED_USERS
-    bot.EXCLUDED_USERS = ['Spammer']
+    saved = APP.EXCLUDED_USERS
+    APP.EXCLUDED_USERS = ['Spammer']
     try:
         excl = [
             {'sender': 'Spammer', 'text': 'длинный пост с разбором по существу темы',
@@ -2382,7 +2409,7 @@ def test_collect_order_and_parents():
              'date': '2026-10-06 10:00:02', 'message_id': 22, 'reply_to': None},
         ]
         with _quiet():
-            kept2 = bot.optimize_messages([dict(m) for m in excl], '193')
+            kept2 = APP.optimize_messages([dict(m) for m in excl], '193')
         kept2_ids = sorted(m['message_id'] for m in kept2)
         check('родитель-исключённый с r остаётся', 20 in kept2_ids, kept2_ids)
         parent = next(m for m in kept2 if m['message_id'] == 20)
@@ -2392,9 +2419,9 @@ def test_collect_order_and_parents():
         check('ответ на исключённого остаётся', 21 in kept2_ids, kept2_ids)
         check('исключённый без ответов вылетает', 22 not in kept2_ids, kept2_ids)
         # Регистр не важен: в файле CAPS, в чате — как отдаст Telegram
-        bot.EXCLUDED_USERS = ['CALISTA']
+        APP.EXCLUDED_USERS = ['CALISTA']
         with _quiet():
-            kept3 = bot.optimize_messages(
+            kept3 = APP.optimize_messages(
                 [{'sender': 'Calista', 'text': 'развёрнутый пост по существу темы',
                   'date': '2026-10-06 10:00:00', 'message_id': 30, 'reply_to': None}],
                 '193')
@@ -2402,7 +2429,7 @@ def test_collect_order_and_parents():
               all(m['sender'] != 'Calista' for m in kept3),
               [m['sender'] for m in kept3])
     finally:
-        bot.EXCLUDED_USERS = saved
+        APP.EXCLUDED_USERS = saved
 
 
 def test_handoff():
@@ -2474,14 +2501,14 @@ def test_handoff():
     try:
         os.environ['GITHUB_RUN_ID'] = '123'
         os.environ['GITHUB_RUN_ATTEMPT'] = '2'
-        check('handoff: run_id из env', run_once.my_run_id() == '123/2', run_once.my_run_id())
+        check('handoff: run_id из env', duty_github.my_run_id() == '123/2', duty_github.my_run_id())
         del os.environ['GITHUB_RUN_ID']
         os.environ.pop('GITHUB_RUN_ATTEMPT', None)
-        rid = run_once.my_run_id()
+        rid = duty_github.my_run_id()
         check('handoff: локальный фолбэк', rid.startswith('local-'), rid)
         # Без токена — соло, сеть не трогаем
         os.environ.pop('GITHUB_TOKEN', None)
-        check('handoff: без токена выключен', run_once.handoff_enabled() is False)
+        check('handoff: без токена выключен', duty_github.handoff_enabled() is False)
     finally:
         for k, v in (('GITHUB_RUN_ID', saved[0]), ('GITHUB_RUN_ATTEMPT', saved[1])):
             if v is None:
@@ -2559,44 +2586,46 @@ def test_startup_election():
                 'watch_started_utc': started}
 
     loop = asyncio.get_event_loop()
-    saved = (run_once.STARTUP_BARRIER_SEC, run_once.leader_claim,
-             run_once.leader_read, run_once.prev_duty_heartbeat,
-             run_once.pull_state_best_effort, run_once.load_state,
-             run_once.restore_key_cursor,
-             run_once.refresh_runtime_files_best_effort,
-             run_once.note_work_progress, run_once.liveness_ensure)
+    saved = (duty_leader.STARTUP_BARRIER_SEC, duty_github.leader_claim,
+             duty_github.leader_read, duty_github.prev_duty_heartbeat,
+             duty_github.pull_state_best_effort, duty_core.load_state,
+             duty_github.restore_key_cursor,
+             duty_due.refresh_runtime_files_best_effort,
+             duty_github.note_work_progress, duty_liveness.liveness_ensure)
     try:
-        run_once.STARTUP_BARRIER_SEC = 0
-        run_once.leader_claim = lambda doc: True
-        run_once.prev_duty_heartbeat = lambda rid: (None, None)
-        run_once.pull_state_best_effort = lambda path: True
-        run_once.load_state = lambda path: {}
-        run_once.restore_key_cursor = lambda m, s: None
-        run_once.refresh_runtime_files_best_effort = lambda m, fresh=None: True
-        run_once.note_work_progress = lambda: None
+        duty_leader.STARTUP_BARRIER_SEC = 0
+        duty_github.leader_claim = lambda doc: True
+        duty_github.prev_duty_heartbeat = lambda rid: (None, None)
+        duty_github.pull_state_best_effort = lambda path: True
+        duty_core.load_state = lambda path: {}
+        duty_github.restore_key_cursor = lambda m, s: None
+        duty_due.refresh_runtime_files_best_effort = lambda m, fresh=None: True
+        duty_github.note_work_progress = lambda ds: None
 
-        async def fake_liveness(m, dest=None):
+        async def fake_liveness(m, ds, dest=None):
             return None
-        run_once.liveness_ensure = fake_liveness
+        duty_liveness.liveness_ensure = fake_liveness
 
         # Проигравший: конкурент новее уже на барьере — start не вызван
         tg1 = FakeTg()
-        run_once.leader_read = lambda: (
+        duty_github.leader_read = lambda: (
             live_doc('222/1', False, '2026-10-14T09:59:00Z'), 'sha')
         with _quiet():
             res = loop.run_until_complete(run_once._leader_startup(
                 FakeMain(tg1), object(), {}, '/tmp/x.json',
-                live_doc('111/1', False, '2026-10-14T09:58:00Z'), 0))
+                live_doc('111/1', False, '2026-10-14T09:58:00Z'), 0,
+                run_once.DutyState()))
         check('выборы: проигравший — standby без connect',
               res == 'standby' and tg1.starts == 0, (res, tg1.starts))
 
         # Победитель: конкурентов нет — один connect, итог leader
         tg2 = FakeTg()
-        run_once.leader_read = lambda: (None, None)
+        duty_github.leader_read = lambda: (None, None)
         with _quiet():
             res = loop.run_until_complete(run_once._leader_startup(
                 FakeMain(tg2), object(), {}, '/tmp/x.json',
-                live_doc('333/1', False, '2026-10-14T09:58:00Z'), 0))
+                live_doc('333/1', False, '2026-10-14T09:58:00Z'), 0,
+                run_once.DutyState()))
         check('выборы: победитель — leader с одним connect',
               res == 'leader' and tg2.starts == 1, (res, tg2.starts))
 
@@ -2604,27 +2633,28 @@ def test_startup_election():
         tg3 = FakeTg()
         reads = iter([(None, None),
                       (live_doc('999/1', True, '2026-10-14T09:59:30Z'), 'sha')])
-        run_once.leader_read = lambda: next(reads)
+        duty_github.leader_read = lambda: next(reads)
         with _quiet():
             res = loop.run_until_complete(run_once._leader_startup(
                 FakeMain(tg3), object(), {}, '/tmp/x.json',
-                live_doc('111/1', False, '2026-10-14T09:58:00Z'), 0))
+                live_doc('111/1', False, '2026-10-14T09:58:00Z'), 0,
+                run_once.DutyState()))
         check('выборы: проигрыш после connect — standby + disconnect',
               res == 'standby' and tg3.starts == 1 and tg3.disconnects == 1,
               (res, tg3.starts, tg3.disconnects))
 
         # Ручной прогон при живом лидере отклоняется без connect
         tg4 = FakeTg()
-        saved2 = (run_once.state_path, run_once.handoff_enabled,
-                  run_once.leader_read)
+        saved2 = (duty_github.state_path, duty_github.handoff_enabled,
+                  duty_github.leader_read)
         saved_env = (os.getenv('GITHUB_RUN_ID'),
                      os.getenv('GITHUB_RUN_ATTEMPT'))
         try:
-            run_once.state_path = lambda: '/tmp/x.json'
-            run_once.handoff_enabled = lambda: True
+            duty_github.state_path = lambda: '/tmp/x.json'
+            duty_github.handoff_enabled = lambda: True
             os.environ['GITHUB_RUN_ID'] = '777'
             os.environ['GITHUB_RUN_ATTEMPT'] = '1'
-            run_once.leader_read = lambda: (
+            duty_github.leader_read = lambda: (
                 live_doc('888/1', True, '2026-10-14T09:00:00Z'), 'sha')
 
             class Args:
@@ -2639,8 +2669,8 @@ def test_startup_election():
             check('ручной: при живом лидере — отказ без connect',
                   res == 1 and tg4.starts == 0, (res, tg4.starts))
         finally:
-            (run_once.state_path, run_once.handoff_enabled,
-             run_once.leader_read) = saved2
+            (duty_github.state_path, duty_github.handoff_enabled,
+             duty_github.leader_read) = saved2
             for k, v in (('GITHUB_RUN_ID', saved_env[0]),
                          ('GITHUB_RUN_ATTEMPT', saved_env[1])):
                 if v is None:
@@ -2648,12 +2678,12 @@ def test_startup_election():
                 else:
                     os.environ[k] = v
     finally:
-        (run_once.STARTUP_BARRIER_SEC, run_once.leader_claim,
-         run_once.leader_read, run_once.prev_duty_heartbeat,
-         run_once.pull_state_best_effort, run_once.load_state,
-         run_once.restore_key_cursor,
-         run_once.refresh_runtime_files_best_effort,
-         run_once.note_work_progress, run_once.liveness_ensure) = saved
+        (duty_leader.STARTUP_BARRIER_SEC, duty_github.leader_claim,
+         duty_github.leader_read, duty_github.prev_duty_heartbeat,
+         duty_github.pull_state_best_effort, duty_core.load_state,
+         duty_github.restore_key_cursor,
+         duty_due.refresh_runtime_files_best_effort,
+         duty_github.note_work_progress, duty_liveness.liveness_ensure) = saved
 
 
 def test_duty():
@@ -2743,47 +2773,48 @@ def test_duty():
                                 {'google_key_cursor': 4})['google_key_cursor'] == 9)
 
     # _verify_push: всё на месте — True без лишних PUT; дыра — повторный PUT
-    saved_get = run_once.gh_state_file_get
-    saved_put = run_once.gh_state_file_put
+    saved_get = duty_github.gh_state_file_get
+    saved_put = duty_github.gh_state_file_put
     puts = []
     remote_doc = {'completed': {'a': '2026-10-04'}}
     try:
-        run_once.gh_state_file_get = lambda p: (dict(remote_doc), 'sha1')
-        run_once.gh_state_file_put = lambda p, t, sha=None, message=None: (
+        duty_github.gh_state_file_get = lambda p: (dict(remote_doc), 'sha1')
+        duty_github.gh_state_file_put = lambda p, t, sha=None, message=None: (
             puts.append((p, message)) or True)
         check('duty: verify ок — True',
-              run_once._verify_push('/tmp/x', {'completed': {'a': '2026-10-04'}}) is True
+              duty_github._verify_push('/tmp/x', {'completed': {'a': '2026-10-04'}}) is True
               and puts == [], puts)
         check('duty: verify дыра — повторный PUT и True',
-              run_once._verify_push('/tmp/x', {'completed': {'a': '2026-10-04',
+              duty_github._verify_push('/tmp/x', {'completed': {'a': '2026-10-04',
                                                              'b': '2026-10-04'}}) is True
               and len(puts) == 1 and 'verify-retry' in puts[0][1], puts)
-        run_once.gh_state_file_get = lambda p: (None, None)
+        duty_github.gh_state_file_get = lambda p: (None, None)
         check('duty: verify без ветки — False',
-              run_once._verify_push('/tmp/x', {'completed': {'a': 'x'}}) is False)
+              duty_github._verify_push('/tmp/x', {'completed': {'a': 'x'}}) is False)
     finally:
-        run_once.gh_state_file_get = saved_get
-        run_once.gh_state_file_put = saved_put
+        duty_github.gh_state_file_get = saved_get
+        duty_github.gh_state_file_put = saved_put
 
 
 def test_heartbeat_loop():
     """Фоновый heartbeat бьёт по времени (не по итерациям) и останавливается отменой."""
-    saved_sec = run_once.LEADER_HEARTBEAT_SEC
-    saved_claim = run_once.leader_claim
-    saved_push = run_once.push_state_best_effort
-    saved_work = run_once.work_claim
+    saved_sec = duty_leader.LEADER_HEARTBEAT_SEC
+    saved_claim = duty_github.leader_claim
+    saved_push = duty_github.push_state_best_effort
+    saved_work = duty_github.work_claim
     calls = {'claim': 0, 'push': 0, 'work': 0}
     me = {'run_id': 't', 'ready': True, 'heartbeat_utc': 'old',
           'watch_started_utc': '2026-10-04T09:00:00Z'}
     try:
-        run_once.LEADER_HEARTBEAT_SEC = 0.05
-        run_once.leader_claim = lambda doc: calls.__setitem__('claim', calls['claim'] + 1) or True
-        run_once.push_state_best_effort = lambda path: calls.__setitem__('push', calls['push'] + 1) or True
-        run_once.work_claim = lambda doc: calls.__setitem__('work', calls['work'] + 1) or True
+        duty_leader.LEADER_HEARTBEAT_SEC = 0.05
+        duty_github.leader_claim = lambda doc: calls.__setitem__('claim', calls['claim'] + 1) or True
+        duty_github.push_state_best_effort = lambda path: calls.__setitem__('push', calls['push'] + 1) or True
+        duty_github.work_claim = lambda doc: calls.__setitem__('work', calls['work'] + 1) or True
         loop = asyncio.get_event_loop()
 
         async def run_briefly():
-            task = asyncio.create_task(run_once._heartbeat_loop(me, '/tmp/x.json'))
+            task = asyncio.create_task(
+                run_once._heartbeat_loop(me, '/tmp/x.json', run_once.DutyState()))
             await asyncio.sleep(0.22)
             task.cancel()
             try:
@@ -2798,10 +2829,10 @@ def test_heartbeat_loop():
               calls['work'] >= 2, calls)
         check('heartbeat: метка обновлена', me['heartbeat_utc'] != 'old', me['heartbeat_utc'])
     finally:
-        run_once.LEADER_HEARTBEAT_SEC = saved_sec
-        run_once.leader_claim = saved_claim
-        run_once.push_state_best_effort = saved_push
-        run_once.work_claim = saved_work
+        duty_leader.LEADER_HEARTBEAT_SEC = saved_sec
+        duty_github.leader_claim = saved_claim
+        duty_github.push_state_best_effort = saved_push
+        duty_github.work_claim = saved_work
 
 
 def test_tg_dead_watchdog():
@@ -2866,7 +2897,7 @@ def test_tg_dead_watchdog():
     with _quiet():
         loop.run_until_complete(run_once._run_leader_loop(
             FakeMain(client), args, {}, '/tmp/opencode/test_watchdog_state.json',
-            me, 0.01, False, watch_remaining=60))
+            me, 0.01, False, run_once.DutyState(), watch_remaining=60))
     check('watchdog: 5 мёртвых итераций — retiring', me.get('retiring') is True, me)
     check('watchdog: reconnect каждую мёртвую итерацию',
           client.connects >= 5, client.connects)
@@ -2877,7 +2908,7 @@ def test_tg_dead_watchdog():
     with _quiet():
         loop.run_until_complete(run_once._run_leader_loop(
             FakeMain(flaky), args, {}, '/tmp/opencode/test_watchdog_state.json',
-            me2, 0.01, False, watch_remaining=0.15))
+            me2, 0.01, False, run_once.DutyState(), watch_remaining=0.15))
     check('watchdog: разовый обрыв — без retiring',
           me2.get('retiring') is None, me2)
     check('watchdog: reconnect был ровно один', flaky.connects == 1, flaky.connects)
@@ -2912,8 +2943,8 @@ def test_due_cap():
             calls.append(chat_id)
             return True
 
-    saved_handoff = run_once.handoff_enabled
-    run_once.handoff_enabled = lambda: False  # без сети в юнит-тесте
+    saved_handoff = duty_github.handoff_enabled
+    duty_github.handoff_enabled = lambda: False  # без сети в юнит-тесте
     path = '/tmp/opencode/test_due_cap.json'
     if os.path.exists(path):
         os.remove(path)
@@ -2945,7 +2976,7 @@ def test_due_cap():
                 run_once.run_due_once(FakeMain(), SimpleNamespace(), state2, path))
         check('due-кап: без капа всё сразу', calls == [-101, -102, -103] and r == 0, calls)
     finally:
-        run_once.handoff_enabled = saved_handoff
+        duty_github.handoff_enabled = saved_handoff
 
 
 def test_due_drain_on_start():
@@ -3409,9 +3440,9 @@ def test_rank_topics_by_importance():
 
     # Сквозная: важная тема второго чанка всплывает первой после склейки.
     from types import SimpleNamespace
-    real_exec = bot.execute_gemini_request
-    real_pause = bot.CHUNK_DELAY_SECONDS
-    bot.CHUNK_DELAY_SECONDS = 0
+    real_exec = APP.execute_gemini_request
+    real_pause = APP.CHUNK_DELAY_SECONDS
+    APP.CHUNK_DELAY_SECONDS = 0
     try:
         class FakeResp:
             def __init__(self, text):
@@ -3425,14 +3456,14 @@ def test_rank_topics_by_importance():
             fake.n += 1
             return FakeResp(lo if fake.n == 1 else hi)
         fake.n = 0
-        bot.execute_gemini_request = fake
+        APP.execute_gemini_request = fake
         ch1 = ([m(1, 'Solo', 5)], 1, 1)
         ch2 = ([m(2, 'A', 100), m(3, 'B', 100),
                 m(4, 'C', 10, reply_to=2), m(5, 'D', 10, reply_to=3)], 2, 5)
         loop = asyncio.get_event_loop()
         with _quiet():
             combined, _ = loop.run_until_complete(
-                bot.create_summary([ch1, ch2], '1', model='test-model'))
+                APP.create_summary([ch1, ch2], '1', model='test-model'))
         check('rank e2e: тема 2-го чанка первая после склейки',
               'High' in combined and 'Low' in combined
               and combined.index('High') < combined.index('Low'),
@@ -3441,17 +3472,17 @@ def test_rank_topics_by_importance():
         # Сквозная одночанковая: тот же ранкер внутри единственного чанка.
         async def fake2(params, **kw):
             return FakeResp(lo + '\n---\n' + hi)
-        bot.execute_gemini_request = fake2
+        APP.execute_gemini_request = fake2
         ch = ([m(1, 'Solo', 5), m(2, 'A', 100), m(3, 'B', 100),
                m(4, 'C', 10, reply_to=2), m(5, 'D', 10, reply_to=3)], 1, 5)
         with _quiet():
             single, _ = loop.run_until_complete(
-                bot.create_summary([ch], '1', model='test-model'))
+                APP.create_summary([ch], '1', model='test-model'))
         check('rank e2e: один чанк переупорядочен',
               single.index('High') < single.index('Low'), single[:120])
     finally:
-        bot.execute_gemini_request = real_exec
-        bot.CHUNK_DELAY_SECONDS = real_pause
+        APP.execute_gemini_request = real_exec
+        APP.CHUNK_DELAY_SECONDS = real_pause
 
 
 def test_chunk_rebalance():
@@ -3465,7 +3496,7 @@ def test_chunk_rebalance():
     check('overlap: потолок 1/4 на малых лимитах',
           bot.chunk_overlap_for(8000) == 2000, bot.chunk_overlap_for(8000))
     check('overlap: CHUNK_OVERLAP_CHARS абсолютный',
-          bot.CHUNK_OVERLAP_CHARS == 3000, bot.CHUNK_OVERLAP_CHARS)
+          APP.CHUNK_OVERLAP_CHARS == 3000, APP.CHUNK_OVERLAP_CHARS)
 
     # 9 сообщений по 100 символов + одно на 151 => жадная нарезка даёт
     # чанки 900 и 251 символа; меньший делит сумму как 0.22, хуже 60/40.
@@ -3540,11 +3571,11 @@ def test_chunk_redrive():
         def __init__(self, text):
             self.choices = [SimpleNamespace(message=SimpleNamespace(content=text))]
 
-    real_exec = bot.execute_gemini_request
-    real_redrive_pause = bot.CHUNK_REDRIVE_PAUSE_SEC
-    real_chunk_pause = bot.CHUNK_DELAY_SECONDS
-    bot.CHUNK_REDRIVE_PAUSE_SEC = 0
-    bot.CHUNK_DELAY_SECONDS = 0
+    real_exec = APP.execute_gemini_request
+    real_redrive_pause = APP.CHUNK_REDRIVE_PAUSE_SEC
+    real_chunk_pause = APP.CHUNK_DELAY_SECONDS
+    APP.CHUNK_REDRIVE_PAUSE_SEC = 0
+    APP.CHUNK_DELAY_SECONDS = 0
     try:
         calls = []
 
@@ -3554,10 +3585,10 @@ def test_chunk_redrive():
                 raise Exception('boom-spike')
             return FakeResp(good2 if len(calls) == 2 else good1)
 
-        bot.execute_gemini_request = flaky
+        APP.execute_gemini_request = flaky
         loop = asyncio.get_event_loop()
         combined, usage = loop.run_until_complete(
-            bot.create_summary(chunks, '1', model='test-model'))
+            APP.create_summary(chunks, '1', model='test-model'))
         check('redrive: дырка досчитана',
               'Тема один' in combined and 'Тема два' in combined, combined[:200])
         check('redrive: тел ошибок не осталось',
@@ -3571,9 +3602,9 @@ def test_chunk_redrive():
             calls2.append(1)
             raise Exception('still-down')
 
-        bot.execute_gemini_request = always_fail
+        APP.execute_gemini_request = always_fail
         combined2, usage2 = loop.run_until_complete(
-            bot.create_summary(chunks, '1', model='test-model'))
+            APP.create_summary(chunks, '1', model='test-model'))
         check('redrive: неубиваемая ошибка остаётся',
               combined2.count('❌') == 2 and len(usage2['errors']) == 2,
               (combined2.count('❌'), usage2['errors']))
@@ -3593,18 +3624,18 @@ def test_chunk_redrive():
             calls3.append(1)
             raise bot.APIStatusError('overloaded', response=fake_http, body=None)
 
-        bot.execute_gemini_request = overloaded
+        APP.execute_gemini_request = overloaded
         combined3, usage3 = loop.run_until_complete(
-            bot.create_summary(chunks, '1', model='test-model'))
+            APP.create_summary(chunks, '1', model='test-model'))
         check('redrive: шторм 503 — добоя нет',
               len(calls3) == 1 and 'Чанк пропущен' in combined3,
               (len(calls3), combined3[:200]))
         check('redrive: шторм 503 — ошибки учтены', len(usage3['errors']) == 1,
               usage3['errors'])
     finally:
-        bot.execute_gemini_request = real_exec
-        bot.CHUNK_REDRIVE_PAUSE_SEC = real_redrive_pause
-        bot.CHUNK_DELAY_SECONDS = real_chunk_pause
+        APP.execute_gemini_request = real_exec
+        APP.CHUNK_REDRIVE_PAUSE_SEC = real_redrive_pause
+        APP.CHUNK_DELAY_SECONDS = real_chunk_pause
 
 
 def test_resume_cache():
@@ -3634,14 +3665,14 @@ def test_resume_cache():
         status_code=503, request=object(), headers={},
         text='UNAVAILABLE: backend overloaded', json=no_json)
 
-    real_exec = bot.execute_gemini_request
-    real_redrive_pause = bot.CHUNK_REDRIVE_PAUSE_SEC
-    real_chunk_pause = bot.CHUNK_DELAY_SECONDS
-    bot.CHUNK_REDRIVE_PAUSE_SEC = 0
-    bot.CHUNK_DELAY_SECONDS = 0
+    real_exec = APP.execute_gemini_request
+    real_redrive_pause = APP.CHUNK_REDRIVE_PAUSE_SEC
+    real_chunk_pause = APP.CHUNK_DELAY_SECONDS
+    APP.CHUNK_REDRIVE_PAUSE_SEC = 0
+    APP.CHUNK_DELAY_SECONDS = 0
     loop = asyncio.get_event_loop()
     try:
-        bot._resume_cache.clear()
+        APP._resume_cache.clear()
 
         # Отпечаток: нет id — None; порядок id значим.
         check('resume: fp без id — None',
@@ -3662,10 +3693,10 @@ def test_resume_cache():
                 raise bot.APIStatusError('overloaded', response=fake_http, body=None)
             return FakeResp(good2)
 
-        bot.execute_gemini_request = storm_then_heal
+        APP.execute_gemini_request = storm_then_heal
         with _quiet():
             combined1, usage1 = loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='test-model',
+                APP.create_summary(chunks, '1', model='test-model',
                                    resume_key='test-resume-1'))
         check('resume: попытка 1 частичная',
               len(usage1['errors']) == 1 and 'Тема один' in combined1,
@@ -3675,7 +3706,7 @@ def test_resume_cache():
         # Попытка 2 с тем же ключом: чанк 1 из кэша, чанк 2 досчитан.
         with _quiet():
             combined2, usage2 = loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='test-model',
+                APP.create_summary(chunks, '1', model='test-model',
                                    resume_key='test-resume-1'))
         check('resume: попытка 2 — один запрос (второй чанк)',
               len(calls) == 3, len(calls))
@@ -3689,11 +3720,11 @@ def test_resume_cache():
 
         # detail: позиции ошибок для маркировки диапазонов.
         detail = []
-        bot.execute_gemini_request = storm_then_heal
+        APP.execute_gemini_request = storm_then_heal
         calls.clear()
         with _quiet():
             loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='test-model',
+                APP.create_summary(chunks, '1', model='test-model',
                                    resume_key='test-resume-2', detail=detail))
         check('resume: detail отмечает битый чанк',
               detail == [(1, 1, False), (2, 2, True)], detail)
@@ -3703,7 +3734,7 @@ def test_resume_cache():
         calls.clear()
         with _quiet():
             loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='test-model',
+                APP.create_summary(chunks, '1', model='test-model',
                                    resume_key='test-resume-3'))
         shifted = [
             ([fake_msg(11, 'U1')], 1, 1),
@@ -3712,7 +3743,7 @@ def test_resume_cache():
         calls.clear()
         with _quiet():
             combined3, usage3 = loop.run_until_complete(
-                bot.create_summary(shifted, '1', model='test-model',
+                APP.create_summary(shifted, '1', model='test-model',
                                    resume_key='test-resume-3'))
         check('resume: сдвиг — полный пересчёт без переиспользования',
               len(calls) == 2, len(calls))
@@ -3723,15 +3754,15 @@ def test_resume_cache():
         # Жизненным циклом записи владеет run_analysis (успех/тотал — drop):
         # create_summary только кладёт, не чистит.
         check('resume: успех не трогает чужой слой (чистит run_analysis)',
-              'test-resume-1' in bot._resume_cache, list(bot._resume_cache))
-        bot.resume_cache_drop('test-resume-1')
+              'test-resume-1' in APP._resume_cache, list(APP._resume_cache))
+        APP.resume_cache_drop('test-resume-1')
         check('resume: drop чистит ключ',
-              'test-resume-1' not in bot._resume_cache, list(bot._resume_cache))
+              'test-resume-1' not in APP._resume_cache, list(APP._resume_cache))
     finally:
-        bot.execute_gemini_request = real_exec
-        bot.CHUNK_REDRIVE_PAUSE_SEC = real_redrive_pause
-        bot.CHUNK_DELAY_SECONDS = real_chunk_pause
-        bot._resume_cache.clear()
+        APP.execute_gemini_request = real_exec
+        APP.CHUNK_REDRIVE_PAUSE_SEC = real_redrive_pause
+        APP.CHUNK_DELAY_SECONDS = real_chunk_pause
+        APP._resume_cache.clear()
 
 
 def test_resume_messages():
@@ -3739,30 +3770,30 @@ def test_resume_messages():
     msgs = [{'message_id': 1, 'sender': 'U', 'text': 'a'},
             {'message_id': 2, 'sender': 'U', 'text': 'b'}]
     try:
-        bot._resume_cache.clear()
+        APP._resume_cache.clear()
         check('resume-msg: пусто — None',
-              bot.resume_cache_take_messages('k-msg') is None,
-              list(bot._resume_cache))
-        bot.resume_cache_store_messages('k-msg', msgs, '-1001', '2026-10-11')
-        got = bot.resume_cache_take_messages('k-msg')
+              APP.resume_cache_take_messages('k-msg') is None,
+              list(APP._resume_cache))
+        APP.resume_cache_store_messages('k-msg', msgs, '-1001', '2026-10-11')
+        got = APP.resume_cache_take_messages('k-msg')
         check('resume-msg: roundtrip тот же JSON',
               got is not None and got[0] == msgs and got[1] == '-1001'
               and got[2] == '2026-10-11', got)
-        bot.resume_cache_store_messages('k-empty', [], '-1001', None)
+        APP.resume_cache_store_messages('k-empty', [], '-1001', None)
         check('resume-msg: пустое не храним',
-              bot.resume_cache_take_messages('k-empty') is None,
-              list(bot._resume_cache))
-        bot.resume_cache_drop('k-msg')
+              APP.resume_cache_take_messages('k-empty') is None,
+              list(APP._resume_cache))
+        APP.resume_cache_drop('k-msg')
         check('resume-msg: drop чистит вместе с сообщениями',
-              bot.resume_cache_take_messages('k-msg') is None,
-              list(bot._resume_cache))
+              APP.resume_cache_take_messages('k-msg') is None,
+              list(APP._resume_cache))
     finally:
-        bot._resume_cache.clear()
+        APP._resume_cache.clear()
 
 
 def test_analysis_retried_loop():
     # Общий цикл повторов: held — дальше, True — стоп, финал без hold.
-    real = bot.run_analysis
+    real = APP.run_analysis
     try:
         calls = []
 
@@ -3773,10 +3804,10 @@ def test_analysis_retried_loop():
         async def script1(**kw):
             calls.append(kw)
             return [held, held, True][min(len(calls) - 1, 2)]
-        bot.run_analysis = script1
+        APP.run_analysis = script1
         with _quiet():
             ok = loop.run_until_complete(
-                bot.run_analysis_retried(resume_key='t-retry', attempts=5,
+                APP.run_analysis_retried(resume_key='t-retry', attempts=5,
                                          pause_sec=0, chat_id=-1,
                                          chat_name='t'))
         check('retried: успех с 3-й — True',
@@ -3793,10 +3824,10 @@ def test_analysis_retried_loop():
         async def script2(**kw):
             calls.append(kw)
             return held
-        bot.run_analysis = script2
+        APP.run_analysis = script2
         with _quiet():
             ok2 = loop.run_until_complete(
-                bot.run_analysis_retried(resume_key='t-retry', attempts=3,
+                APP.run_analysis_retried(resume_key='t-retry', attempts=3,
                                          pause_sec=0, chat_id=-1,
                                          chat_name='t'))
         check('retried: все held — False, три попытки, финал без hold',
@@ -3810,16 +3841,16 @@ def test_analysis_retried_loop():
         async def script3(**kw):
             calls.append(kw)
             return True
-        bot.run_analysis = script3
+        APP.run_analysis = script3
         with _quiet():
             ok3 = loop.run_until_complete(
-                bot.run_analysis_retried(resume_key='t-retry', attempts=5,
+                APP.run_analysis_retried(resume_key='t-retry', attempts=5,
                                          pause_sec=0, chat_id=-1,
                                          chat_name='t'))
         check('retried: успех с первой — один вызов',
               ok3 is True and len(calls) == 1, (ok3, len(calls)))
     finally:
-        bot.run_analysis = real
+        APP.run_analysis = real
 
 
 def test_notify_progress():
@@ -3829,10 +3860,10 @@ def test_notify_progress():
     loop = asyncio.get_event_loop()
 
     # 1. Настоящий execute_gemini_request, 503: сон 60 + строка в notify.
-    saved = (bot.GOOGLE_API_KEYS, bot.current_google_key_index,
-             bot.google_analysis_counter, bot.google_client,
-             bot.asyncio.sleep, bot.LLM_PROVIDER)
-    saved_set_index = bot.set_google_api_key_index
+    saved = (APP.GOOGLE_API_KEYS, APP.current_google_key_index,
+             APP.google_analysis_counter, APP.google_client,
+             bot.asyncio.sleep, APP.LLM_PROVIDER)
+    saved_set_index = APP.set_google_api_key_index
     sleeps = []
     noted = []
 
@@ -3851,20 +3882,20 @@ def test_notify_progress():
         chat = type('C', (), {'completions': FakeCompletions503()})()
 
     def fake_set_index(idx):
-        bot.current_google_key_index = idx % len(bot.GOOGLE_API_KEYS)
+        APP.current_google_key_index = idx % len(APP.GOOGLE_API_KEYS)
 
     try:
-        bot.LLM_PROVIDER = 'google'
-        bot.GOOGLE_API_KEYS = ['k1', 'k2', 'k3']
-        bot.current_google_key_index = 1
-        bot.google_analysis_counter = 0
+        APP.LLM_PROVIDER = 'google'
+        APP.GOOGLE_API_KEYS = ['k1', 'k2', 'k3']
+        APP.current_google_key_index = 1
+        APP.google_analysis_counter = 0
         bot.asyncio.sleep = fake_sleep
-        bot.google_client = FakeClient503()
-        bot.set_google_api_key_index = fake_set_index
+        APP.google_client = FakeClient503()
+        APP.set_google_api_key_index = fake_set_index
         try:
             with _quiet():
                 loop.run_until_complete(
-                    bot.execute_gemini_request({}, notify=fake_notify))
+                    APP.execute_gemini_request({}, notify=fake_notify))
             check('notify 503: должен был raise', False)
         except Exception:
             pass
@@ -3878,27 +3909,27 @@ def test_notify_progress():
         sleeps.clear()
         try:
             with _quiet():
-                loop.run_until_complete(bot.execute_gemini_request({}))
+                loop.run_until_complete(APP.execute_gemini_request({}))
             check('notify 503: без notify должен был raise', False)
         except Exception:
             pass
         check('notify 503: без notify — сон есть, строк нет',
               sleeps == [60] and noted == [], (sleeps, noted))
     finally:
-        (bot.GOOGLE_API_KEYS, bot.current_google_key_index,
-         bot.google_analysis_counter, bot.google_client,
-         bot.asyncio.sleep, bot.LLM_PROVIDER) = saved
-        bot.set_google_api_key_index = saved_set_index
+        (APP.GOOGLE_API_KEYS, APP.current_google_key_index,
+         APP.google_analysis_counter, APP.google_client,
+         bot.asyncio.sleep, APP.LLM_PROVIDER) = saved
+        APP.set_google_api_key_index = saved_set_index
 
     # 2. Здоровый прогон: тишина, как раньше (доп. строк нет).
-    saved_provider = bot.LLM_PROVIDER
-    saved_exec = bot.execute_gemini_request
-    saved_redrive = bot.CHUNK_REDRIVE_PAUSE_SEC
-    saved_delay = bot.CHUNK_DELAY_SECONDS
+    saved_provider = APP.LLM_PROVIDER
+    saved_exec = APP.execute_gemini_request
+    saved_redrive = APP.CHUNK_REDRIVE_PAUSE_SEC
+    saved_delay = APP.CHUNK_DELAY_SECONDS
     try:
-        bot.LLM_PROVIDER = 'google'
-        bot.CHUNK_REDRIVE_PAUSE_SEC = 0
-        bot.CHUNK_DELAY_SECONDS = 0
+        APP.LLM_PROVIDER = 'google'
+        APP.CHUNK_REDRIVE_PAUSE_SEC = 0
+        APP.CHUNK_DELAY_SECONDS = 0
 
         class FakeResp:
             def __init__(self, text):
@@ -3910,7 +3941,7 @@ def test_notify_progress():
 
         async def ok_text(params, **kw):
             return FakeResp('💡 **T**\nтекст\n\n[U](https://t.me/c/1/1): суть\n')
-        bot.execute_gemini_request = ok_text
+        APP.execute_gemini_request = ok_text
         chunks = [([{'message_id': 1, 'sender': 'U',
                      'date': '2026-10-09 10:00:00', 'text': 'hi'}], 1, 1),
                   ([{'message_id': 2, 'sender': 'U',
@@ -3922,14 +3953,14 @@ def test_notify_progress():
 
         with _quiet():
             loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='gemini-3.8-flash',
+                APP.create_summary(chunks, '1', model='gemini-3.8-flash',
                                    notify=collect))
         check('notify: здоровый прогон — тишина', noted2 == [], noted2)
 
         # 3. Битый чанк: строка с ❌ и добой в ленте.
         async def always_empty(params, **kw):
             return FakeResp(None)
-        bot.execute_gemini_request = always_empty
+        APP.execute_gemini_request = always_empty
         noted3 = []
 
         async def collect3(text):
@@ -3937,7 +3968,7 @@ def test_notify_progress():
 
         with _quiet():
             loop.run_until_complete(
-                bot.create_summary(chunks, '1', model='gemini-3.8-flash',
+                APP.create_summary(chunks, '1', model='gemini-3.8-flash',
                                    notify=collect3))
         check('notify чанки: ошибка чанка и добой видны',
               any('📦 Чанк' in t and '❌' in t for t in noted3)
@@ -3950,26 +3981,26 @@ def test_notify_progress():
 
         with _quiet():
             combined, _usage = loop.run_until_complete(
-                bot.create_summary(chunks[:1], '1',
+                APP.create_summary(chunks[:1], '1',
                                    model='gemini-3.8-flash',
                                    notify=bad_notify))
         check('notify: падающий колбэк не роняет анализ',
               'Пустой ответ модели' in combined, combined[:120])
     finally:
-        bot.LLM_PROVIDER = saved_provider
-        bot.execute_gemini_request = saved_exec
-        bot.CHUNK_REDRIVE_PAUSE_SEC = saved_redrive
-        bot.CHUNK_DELAY_SECONDS = saved_delay
+        APP.LLM_PROVIDER = saved_provider
+        APP.execute_gemini_request = saved_exec
+        APP.CHUNK_REDRIVE_PAUSE_SEC = saved_redrive
+        APP.CHUNK_DELAY_SECONDS = saved_delay
 
 
 def test_big_volume_warning_first_attempt_only():
     """⚠️ Большой объем: первая попытка (даже hold_partial) — есть;
     повтор досчёта с готовыми чанками в кэше — нет."""
     loop = asyncio.get_event_loop()
-    saved = (bot.get_or_create_topic, bot.collect_messages,
-             bot.optimize_messages, bot.count_messages_with_urls,
-             bot.get_model_generation_config, bot.split_messages_by_chars,
-             bot.create_summary, bot.telegram_client, bot.GOOGLE_API_KEYS)
+    saved = (APP.get_or_create_topic, APP.collect_messages,
+             APP.optimize_messages, analysis_mod.count_messages_with_urls,
+             APP.get_model_generation_config, analysis_mod.split_messages_by_chars,
+             APP.create_summary, APP.telegram_client, APP.GOOGLE_API_KEYS)
 
     class _StopEarly(Exception):
         pass
@@ -3999,21 +4030,21 @@ def test_big_volume_warning_first_attempt_only():
     async def fake_summary(*a, **kw):
         raise _StopEarly()
 
-    bot.get_or_create_topic = fake_topic
-    bot.collect_messages = fake_collect
-    bot.optimize_messages = lambda m, c: m
-    bot.count_messages_with_urls = lambda m: (0, [])
-    bot.get_model_generation_config = lambda model: {
+    APP.get_or_create_topic = fake_topic
+    APP.collect_messages = fake_collect
+    APP.optimize_messages = lambda m, c: m
+    analysis_mod.count_messages_with_urls = lambda m: (0, [])
+    APP.get_model_generation_config = lambda model: {
         'chunk_max_chars': 1000, 'chunk_overlap_chars': 100}
-    bot.split_messages_by_chars = (
+    analysis_mod.split_messages_by_chars = (
         lambda m, max_chars=0, overlap_chars=0: chunks)
-    bot.create_summary = fake_summary
-    bot.telegram_client = FakeTg()
-    bot.GOOGLE_API_KEYS = []
+    APP.create_summary = fake_summary
+    APP.telegram_client = FakeTg()
+    APP.GOOGLE_API_KEYS = []
     try:
         async def drive():
             try:
-                await bot.run_analysis('1', 'ТестЧат', limit=6,
+                await APP.run_analysis('1', 'ТестЧат', limit=6,
                                        resume_key='t-bigwarn',
                                        hold_partial=True)
             except _StopEarly:
@@ -4024,7 +4055,7 @@ def test_big_volume_warning_first_attempt_only():
         check('предупреждение: первая попытка hold_partial — есть',
               any('Большой объем' in t for t in sent), sent)
         # Повтор: готовые чанки уже в кэше — молчим.
-        bot.resume_cache_store('t-bigwarn', chunks,
+        APP.resume_cache_store('t-bigwarn', chunks,
                                {0: 'готовый текст один',
                                 1: 'готовый текст два'},
                                {0: {}, 1: {}})
@@ -4034,12 +4065,12 @@ def test_big_volume_warning_first_attempt_only():
         check('предупреждение: повтор досчёта — нет',
               not any('Большой объем' in t for t in sent), sent)
     finally:
-        (bot.get_or_create_topic, bot.collect_messages,
-         bot.optimize_messages, bot.count_messages_with_urls,
-         bot.get_model_generation_config, bot.split_messages_by_chars,
-         bot.create_summary, bot.telegram_client,
-         bot.GOOGLE_API_KEYS) = saved
-        bot.resume_cache_drop('t-bigwarn')
+        (APP.get_or_create_topic, APP.collect_messages,
+         APP.optimize_messages, analysis_mod.count_messages_with_urls,
+         APP.get_model_generation_config, analysis_mod.split_messages_by_chars,
+         APP.create_summary, APP.telegram_client,
+         APP.GOOGLE_API_KEYS) = saved
+        APP.resume_cache_drop('t-bigwarn')
 
 
 def test_run_analysis_reuses_passed_topic():
@@ -4047,10 +4078,10 @@ def test_run_analysis_reuses_passed_topic():
     вызов get_or_create_topic (из error-ветки сторожа), дубля
     'Найдена существующая тема' нет."""
     loop = asyncio.get_event_loop()
-    saved = (bot.get_or_create_topic, bot.collect_messages,
-             bot.optimize_messages, bot.count_messages_with_urls,
-             bot.get_model_generation_config, bot.split_messages_by_chars,
-             bot.create_summary, bot.telegram_client, bot.GOOGLE_API_KEYS)
+    saved = (APP.get_or_create_topic, APP.collect_messages,
+             APP.optimize_messages, analysis_mod.count_messages_with_urls,
+             APP.get_model_generation_config, analysis_mod.split_messages_by_chars,
+             APP.create_summary, APP.telegram_client, APP.GOOGLE_API_KEYS)
 
     class _StopEarly(Exception):
         pass
@@ -4075,21 +4106,21 @@ def test_run_analysis_reuses_passed_topic():
     async def fake_summary(*a, **kw):
         raise _StopEarly()
 
-    bot.get_or_create_topic = counting_topic
-    bot.collect_messages = fake_collect
-    bot.optimize_messages = lambda m, c: m
-    bot.count_messages_with_urls = lambda m: (0, [])
-    bot.get_model_generation_config = lambda model: {
+    APP.get_or_create_topic = counting_topic
+    APP.collect_messages = fake_collect
+    APP.optimize_messages = lambda m, c: m
+    analysis_mod.count_messages_with_urls = lambda m: (0, [])
+    APP.get_model_generation_config = lambda model: {
         'chunk_max_chars': 1000, 'chunk_overlap_chars': 100}
-    bot.split_messages_by_chars = (
+    analysis_mod.split_messages_by_chars = (
         lambda m, max_chars=0, overlap_chars=0: one_chunk)
-    bot.create_summary = fake_summary
-    bot.telegram_client = FakeTg()
-    bot.GOOGLE_API_KEYS = []
+    APP.create_summary = fake_summary
+    APP.telegram_client = FakeTg()
+    APP.GOOGLE_API_KEYS = []
     try:
         async def drive():
             try:
-                await bot.run_analysis('1', 'ТестЧат', limit=1,
+                await APP.run_analysis('1', 'ТестЧат', limit=1,
                                        topic_id=777)
             except _StopEarly:
                 pass
@@ -4099,11 +4130,11 @@ def test_run_analysis_reuses_passed_topic():
         check('run_analysis: переданный topic_id — без стартового резолва',
               calls == ['ТестЧат'], calls)
     finally:
-        (bot.get_or_create_topic, bot.collect_messages,
-         bot.optimize_messages, bot.count_messages_with_urls,
-         bot.get_model_generation_config, bot.split_messages_by_chars,
-         bot.create_summary, bot.telegram_client,
-         bot.GOOGLE_API_KEYS) = saved
+        (APP.get_or_create_topic, APP.collect_messages,
+         APP.optimize_messages, analysis_mod.count_messages_with_urls,
+         APP.get_model_generation_config, analysis_mod.split_messages_by_chars,
+         APP.create_summary, APP.telegram_client,
+         APP.GOOGLE_API_KEYS) = saved
 
 
 def test_reply_topic_id():
@@ -4167,43 +4198,43 @@ def test_sender_is_results_admin():
                 raise RuntimeError('api down')
             return Perms(is_admin=(user == 1), is_creator=(user == 3))
 
-    saved = (bot.telegram_client, bot.RESULTS_DESTINATION,
-             dict(bot._RESULTS_ADMIN_CACHE))
-    bot.telegram_client = Client()
-    bot.RESULTS_DESTINATION = -100
-    bot._RESULTS_ADMIN_CACHE.clear()
+    saved = (APP.telegram_client, APP.RESULTS_DESTINATION,
+             dict(APP._RESULTS_ADMIN_CACHE))
+    APP.telegram_client = Client()
+    APP.RESULTS_DESTINATION = -100
+    APP._RESULTS_ADMIN_CACHE.clear()
     loop = asyncio.get_event_loop()
     try:
         check('admin-check: админ → True',
-              loop.run_until_complete(bot.sender_is_results_admin(1)) is True)
+              loop.run_until_complete(APP.sender_is_results_admin(1)) is True)
         check('admin-check: создатель → True',
-              loop.run_until_complete(bot.sender_is_results_admin(3)) is True)
+              loop.run_until_complete(APP.sender_is_results_admin(3)) is True)
         check('admin-check: не-админ → False',
-              loop.run_until_complete(bot.sender_is_results_admin(2)) is False)
+              loop.run_until_complete(APP.sender_is_results_admin(2)) is False)
 
         calls.clear()
-        loop.run_until_complete(bot.sender_is_results_admin(1))
+        loop.run_until_complete(APP.sender_is_results_admin(1))
         check('admin-check: успешный ответ из кэша без запроса', calls == [], calls)
 
         check('admin-check: ошибка API → отказ',
-              loop.run_until_complete(bot.sender_is_results_admin(999)) is False)
+              loop.run_until_complete(APP.sender_is_results_admin(999)) is False)
         calls.clear()
-        loop.run_until_complete(bot.sender_is_results_admin(999))
+        loop.run_until_complete(APP.sender_is_results_admin(999))
         check('admin-check: ошибка не кэшируется', calls == [999], calls)
 
         calls.clear()
-        bot.RESULTS_DESTINATION = 'me'
+        APP.RESULTS_DESTINATION = 'me'
         check('admin-check: «me» → False',
-              loop.run_until_complete(bot.sender_is_results_admin(1)) is False)
+              loop.run_until_complete(APP.sender_is_results_admin(1)) is False)
         check('admin-check: «me» без запроса', calls == [], calls)
 
-        bot.RESULTS_DESTINATION = -100
+        APP.RESULTS_DESTINATION = -100
         check('admin-check: пустой id → False',
-              loop.run_until_complete(bot.sender_is_results_admin(None)) is False)
+              loop.run_until_complete(APP.sender_is_results_admin(None)) is False)
     finally:
-        (bot.telegram_client, bot.RESULTS_DESTINATION, _cache) = saved
-        bot._RESULTS_ADMIN_CACHE.clear()
-        bot._RESULTS_ADMIN_CACHE.update(_cache)
+        (APP.telegram_client, APP.RESULTS_DESTINATION, _cache) = saved
+        APP._RESULTS_ADMIN_CACHE.clear()
+        APP._RESULTS_ADMIN_CACHE.update(_cache)
 
 
 def test_safe_delete_event():
@@ -4267,9 +4298,9 @@ def test_topic_command_context():
     dest, _, _, client = _topic_fakes()
     from types import SimpleNamespace as NS
 
-    saved = (bot.telegram_client, bot.RESULTS_DESTINATION)
-    bot.telegram_client = client
-    bot.RESULTS_DESTINATION = dest
+    saved = (APP.telegram_client, APP.RESULTS_DESTINATION)
+    APP.telegram_client = client
+    APP.RESULTS_DESTINATION = dest
     loop = asyncio.get_event_loop()
     try:
         def ctx_for(topic, chat_id=dest):
@@ -4277,11 +4308,11 @@ def test_topic_command_context():
                 NS(forum_topic=True, reply_to_msg_id=topic, reply_to_top_id=None)
                 if topic else None)))
             return event, loop.run_until_complete(
-                bot.topic_command_context(event))
+                APP.topic_command_context(event))
 
         event, ctx = ctx_for(7)
         check('topic-ctx: тема → чат-источник', ctx == (-1000000000111, 'PairChat', 7), ctx)
-        check('topic-ctx: тема опознана', bot.is_results_topic_message(event) is True)
+        check('topic-ctx: тема опознана', APP.is_results_topic_message(event) is True)
 
         _, ctx = ctx_for(None)
         check('topic-ctx: General → None', ctx is None, ctx)
@@ -4291,7 +4322,7 @@ def test_topic_command_context():
 
         event, ctx = ctx_for(8)
         check('topic-ctx: тема без чата → None, но это тема',
-              ctx is None and bot.is_results_topic_message(event) is True, ctx)
+              ctx is None and APP.is_results_topic_message(event) is True, ctx)
 
         _, ctx = ctx_for(9)
         check('topic-ctx: регистр названия — запасной матч',
@@ -4300,7 +4331,7 @@ def test_topic_command_context():
         _, ctx = ctx_for(10)
         check('topic-ctx: личный чат по имени', ctx == (5, 'Ann Lee', 10), ctx)
     finally:
-        bot.telegram_client, bot.RESULTS_DESTINATION = saved
+        APP.telegram_client, APP.RESULTS_DESTINATION = saved
 
 
 def test_topic_command_routing():
@@ -4334,20 +4365,20 @@ def test_topic_command_routing():
     async def no_topic(name):
         raise AssertionError(f'тема не должна создаваться: {name}')
 
-    saved = (bot.telegram_client, bot.run_analysis_retried,
-             bot.get_or_create_topic, bot.RESULTS_DESTINATION)
-    bot.telegram_client = Client()
-    bot.run_analysis_retried = fake_run
-    bot.get_or_create_topic = no_topic
-    bot.RESULTS_DESTINATION = dest
+    saved = (APP.telegram_client, APP.run_analysis_retried,
+             APP.get_or_create_topic, APP.RESULTS_DESTINATION)
+    APP.telegram_client = Client()
+    APP.run_analysis_retried = fake_run
+    APP.get_or_create_topic = no_topic
+    APP.RESULTS_DESTINATION = dest
     try:
         with _quiet():
             asyncio.get_event_loop().run_until_complete(
-                bot.process_chat_command(Event(), use_ai=True,
+                APP.process_chat_command(Event(), use_ai=True,
                                          topic_ctx=(source_id, 'PairChat', 7)))
     finally:
-        (bot.telegram_client, bot.run_analysis_retried,
-         bot.get_or_create_topic, bot.RESULTS_DESTINATION) = saved
+        (APP.telegram_client, APP.run_analysis_retried,
+         APP.get_or_create_topic, APP.RESULTS_DESTINATION) = saved
 
     kw = calls[0] if calls else {}
     check('topic-sum: команда удалена', deleted == [55], deleted)
@@ -4366,14 +4397,14 @@ def test_topic_schedule_helpers():
     if os.path.exists(path):
         os.remove(path)
     reloads = []
-    saved = (bot.SCHEDULE_FILE, bot.reload_schedule)
-    bot.SCHEDULE_FILE = path
-    bot.reload_schedule = lambda: reloads.append(1)
+    saved = (APP.SCHEDULE_FILE, APP.reload_schedule)
+    APP.SCHEDULE_FILE = path
+    APP.reload_schedule = lambda: reloads.append(1)
     loop = asyncio.get_event_loop()
     try:
         with _quiet():
             ok, msg = loop.run_until_complete(
-                bot._schedule_add_slot(-100111, 'PairChat', 22, 33, 'sum1d-'))
+                APP._schedule_add_slot(-100111, 'PairChat', 22, 33, 'sum1d-'))
         entries = bot.load_schedule(path)
         check('topic-sch: слот записан',
               ok and len(entries) == 1 and entries[0]['chat_id'] == -100111
@@ -4386,7 +4417,7 @@ def test_topic_schedule_helpers():
 
         with _quiet():
             ok2, _ = loop.run_until_complete(
-                bot._schedule_add_slot(-100111, 'PairChat', 8, 0, '12h'))
+                APP._schedule_add_slot(-100111, 'PairChat', 8, 0, '12h'))
         entries = bot.load_schedule(path)
         check('topic-sch: прежний слот этого чата заменён',
               ok2 and len(entries) == 1
@@ -4395,21 +4426,21 @@ def test_topic_schedule_helpers():
 
         with _quiet():
             ok3, msg3 = loop.run_until_complete(
-                bot._schedule_add_slot(-100111, 'PairChat', 8, 0, 'cat'))
+                APP._schedule_add_slot(-100111, 'PairChat', 8, 0, 'cat'))
         check('topic-sch: битый период — отказ', ok3 is False and 'период' in msg3, msg3)
 
         with _quiet():
             ok4, _ = loop.run_until_complete(
-                bot._schedule_remove_chat(-100222, 'Other'))
+                APP._schedule_remove_chat(-100222, 'Other'))
         check('topic-sch: чужого чата в расписании нет', ok4 is False)
 
         with _quiet():
             ok5, msg5 = loop.run_until_complete(
-                bot._schedule_remove_chat(-100111, 'PairChat'))
+                APP._schedule_remove_chat(-100111, 'PairChat'))
         check('topic-sch: unsch убирает чат',
               ok5 and bot.load_schedule(path) == [], msg5)
     finally:
-        bot.SCHEDULE_FILE, bot.reload_schedule = saved
+        APP.SCHEDULE_FILE, APP.reload_schedule = saved
         if os.path.exists(path):
             os.remove(path)
 
@@ -4442,16 +4473,16 @@ def test_topic_dispatch():
     async def fake_list():
         return 'LISTING'
 
-    saved = (bot.telegram_client, bot.topic_command_context,
-             bot.process_chat_command, bot._schedule_list_text)
-    bot.telegram_client = Client()
-    bot.topic_command_context = fake_ctx
-    bot.process_chat_command = fake_process
-    bot._schedule_list_text = fake_list
+    saved = (APP.telegram_client, APP.topic_command_context,
+             APP.process_chat_command, APP._schedule_list_text)
+    APP.telegram_client = Client()
+    APP.topic_command_context = fake_ctx
+    APP.process_chat_command = fake_process
+    APP._schedule_list_text = fake_list
     loop = asyncio.get_event_loop()
     try:
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command(Event()))
+            loop.run_until_complete(APP.handle_topic_command(Event()))
         check('topic-dispatch: sum1d- → process_chat_command с темой',
               ran == [(True, (-1000000000111, 'PairChat', 7))], ran)
         check('topic-dispatch: sum не удалён диспетчером', deleted == [], deleted)
@@ -4459,12 +4490,12 @@ def test_topic_dispatch():
         event = Event()
         event.raw_text = 'sch'
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command(event))
+            loop.run_until_complete(APP.handle_topic_command(event))
         check('topic-dispatch: sch → список в ту же тему',
               posted == [('LISTING', 7)] and deleted == [77], (posted, deleted))
     finally:
-        (bot.telegram_client, bot.topic_command_context, bot.process_chat_command,
-         bot._schedule_list_text) = saved
+        (APP.telegram_client, APP.topic_command_context, APP.process_chat_command,
+         APP._schedule_list_text) = saved
 
 
 def test_topic_command_incoming():
@@ -4497,25 +4528,25 @@ def test_topic_command_incoming():
     async def not_admin(sid):
         return False
 
-    saved = (bot.telegram_client, bot.RESULTS_DESTINATION, bot._is_actions_mode,
-             bot.sender_is_results_admin, bot._dispatch_topic_command)
-    bot.telegram_client = Client()
-    bot.RESULTS_DESTINATION = dest
+    saved = (APP.telegram_client, APP.RESULTS_DESTINATION, bot._is_actions_mode,
+             APP.sender_is_results_admin, APP._dispatch_topic_command)
+    APP.telegram_client = Client()
+    APP.RESULTS_DESTINATION = dest
     bot._is_actions_mode = lambda: False
-    bot._dispatch_topic_command = fake_dispatch
+    APP._dispatch_topic_command = fake_dispatch
     loop = asyncio.get_event_loop()
     try:
-        bot.sender_is_results_admin = is_admin
+        APP.sender_is_results_admin = is_admin
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command_incoming(Event()))
+            loop.run_until_complete(APP.handle_topic_command_incoming(Event()))
         check('incoming-topic: админ → команда выполнена',
               dispatched == ['sum20'] and posted == [], (dispatched, posted))
 
         dispatched.clear()
         posted.clear()
-        bot.sender_is_results_admin = not_admin
+        APP.sender_is_results_admin = not_admin
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command_incoming(Event()))
+            loop.run_until_complete(APP.handle_topic_command_incoming(Event()))
         check('incoming-topic: не-админ → отказ без выполнения',
               dispatched == [] and posted
               and posted[0][0] == dest and posted[0][2] == 7
@@ -4523,20 +4554,20 @@ def test_topic_command_incoming():
 
         dispatched.clear()
         posted.clear()
-        bot.sender_is_results_admin = is_admin
+        APP.sender_is_results_admin = is_admin
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command_incoming(Foreign()))
+            loop.run_until_complete(APP.handle_topic_command_incoming(Foreign()))
         check('incoming-topic: чужой чат → тишина',
               dispatched == [] and posted == [], (dispatched, posted))
 
-        bot.RESULTS_DESTINATION = 'me'
+        APP.RESULTS_DESTINATION = 'me'
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command_incoming(Event()))
+            loop.run_until_complete(APP.handle_topic_command_incoming(Event()))
         check('incoming-topic: «me» → тишина',
               dispatched == [] and posted == [], (dispatched, posted))
     finally:
-        (bot.telegram_client, bot.RESULTS_DESTINATION, bot._is_actions_mode,
-         bot.sender_is_results_admin, bot._dispatch_topic_command) = saved
+        (APP.telegram_client, APP.RESULTS_DESTINATION, bot._is_actions_mode,
+         APP.sender_is_results_admin, APP._dispatch_topic_command) = saved
 
 
 def test_topic_model_command():
@@ -4574,35 +4605,35 @@ def test_topic_model_command():
         ctx_calls.append(event.raw_text)
         return None
 
-    saved = (bot.telegram_client, bot.topic_command_context,
-             bot.RESULTS_DESTINATION, bot._MODEL_CHOICE_PENDING,
-             bot._REASONING_CHOICE_PENDING)
-    bot.telegram_client = Client()
-    bot.topic_command_context = fake_ctx
-    bot.RESULTS_DESTINATION = dest
-    bot._MODEL_CHOICE_PENDING = {'chat_id': None, 'expires_at': 0.0}
-    bot._REASONING_CHOICE_PENDING = {
+    saved = (APP.telegram_client, APP.topic_command_context,
+             APP.RESULTS_DESTINATION, APP._MODEL_CHOICE_PENDING,
+             APP._REASONING_CHOICE_PENDING)
+    APP.telegram_client = Client()
+    APP.topic_command_context = fake_ctx
+    APP.RESULTS_DESTINATION = dest
+    APP._MODEL_CHOICE_PENDING = {'chat_id': None, 'expires_at': 0.0}
+    APP._REASONING_CHOICE_PENDING = {
         'chat_id': None, 'provider': None, 'model': None, 'expires_at': 0.0}
     loop = asyncio.get_event_loop()
     try:
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command(Event('model')))
+            loop.run_until_complete(APP.handle_topic_command(Event('model')))
         check('topic-model: список ушёл в ту же тему',
               bool(posted) and posted[0][0] == dest and posted[0][2] == 7, posted)
         check('topic-model: в списке четыре модели',
               bool(posted) and '4. GLM-5.3-Flash' in posted[0][1], posted)
         check('topic-model: команда удалена', deleted == ['model'], deleted)
         check('topic-model: ожидание номера в этом чате',
-              bot._MODEL_CHOICE_PENDING['chat_id'] == dest, bot._MODEL_CHOICE_PENDING)
+              APP._MODEL_CHOICE_PENDING['chat_id'] == dest, APP._MODEL_CHOICE_PENDING)
         check('topic-model: чат-источник не нужен', ctx_calls == [], ctx_calls)
 
         # General: reply_to нет вовсе — ответ уходит в группу.
         posted.clear()
         deleted.clear()
-        bot._MODEL_CHOICE_PENDING = {'chat_id': None, 'expires_at': 0.0}
+        APP._MODEL_CHOICE_PENDING = {'chat_id': None, 'expires_at': 0.0}
         with _quiet():
             loop.run_until_complete(
-                bot.handle_topic_command(Event('models', topic=None)))
+                APP.handle_topic_command(Event('models', topic=None)))
         check('topic-model: «models» в General — список без темы',
               bool(posted) and posted[0][2] is None and 'GLM-5.3-Flash' in posted[0][1],
               posted)
@@ -4610,7 +4641,7 @@ def test_topic_model_command():
         # Номер вне диапазона — предупреждение, файл конфигурации не трогаем.
         posted.clear()
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command(Event('model 9')))
+            loop.run_until_complete(APP.handle_topic_command(Event('model 9')))
         check('topic-model: «model 9» — предупреждение о диапазоне',
               bool(posted) and 'от 1 до 5' in posted[0][1], posted)
 
@@ -4619,15 +4650,15 @@ def test_topic_model_command():
         deleted.clear()
         ctx_calls.clear()
         with _quiet():
-            loop.run_until_complete(bot.handle_topic_command(
+            loop.run_until_complete(APP.handle_topic_command(
                 Event('model', chat_id=-1000000000777)))
         check('topic-model: в чужом чате — тишина',
               posted == [] and deleted == [] and ctx_calls == ['model'],
               (posted, deleted, ctx_calls))
     finally:
-        (bot.telegram_client, bot.topic_command_context,
-         bot.RESULTS_DESTINATION, bot._MODEL_CHOICE_PENDING,
-         bot._REASONING_CHOICE_PENDING) = saved
+        (APP.telegram_client, APP.topic_command_context,
+         APP.RESULTS_DESTINATION, APP._MODEL_CHOICE_PENDING,
+         APP._REASONING_CHOICE_PENDING) = saved
 
 
 def test_model_choice_commands():
@@ -4655,7 +4686,7 @@ def test_model_choice_commands():
           bot.MODEL_CHOICES[4])
 
     # 2. Текст списка: номера, провайдеры и отметка текущей модели.
-    menu = bot.format_model_menu('openrouter', 'qwen/qwen3.8-flash')
+    menu = APP.format_model_menu('openrouter', 'qwen/qwen3.8-flash')
     check('model: в списке есть «1. Qwen 3.8 Flash — OpenRouter»',
           '1. Qwen 3.8 Flash — OpenRouter ✅' in menu, menu)
     check('model: в списке есть DeepSeek через OpenCode Go',
@@ -4667,7 +4698,7 @@ def test_model_choice_commands():
     check('model: подсказка про срок ожидания',
           '5 минут' in menu, menu)
     check('model: текущая модель названа', '`qwen/qwen3.8-flash`' in menu, menu)
-    other = bot.format_model_menu('google', 'gemini-3.8-flash')
+    other = APP.format_model_menu('google', 'gemini-3.8-flash')
     check('model: отметка переезжает на выбранную строку',
           '✅' in other.split('\n')[4] and '✅' not in other.split('\n')[2], other)
 
@@ -4682,10 +4713,10 @@ def test_model_choice_commands():
     check('model: пусто → None', bot.parse_model_choice('') is None)
 
     # 3a. Меню reasoning: четыре уровня, текущее значение отмечено.
-    saved_th_eff = (bot.OPENCODE_REASONING_EFFORT, bot.TOKENHARBOR_REASONING_EFFORT)
+    saved_th_eff = (APP.OPENCODE_REASONING_EFFORT, APP.TOKENHARBOR_REASONING_EFFORT)
     try:
-        bot.OPENCODE_REASONING_EFFORT = 'medium'
-        rmenu = bot.format_reasoning_menu('opencode', 'deepseek-v4.1-flash')
+        APP.OPENCODE_REASONING_EFFORT = 'medium'
+        rmenu = APP.format_reasoning_menu('opencode', 'deepseek-v4.1-flash')
         check('reasoning-menu: четыре уровня',
               all(f'{i}. {eff}' in rmenu for i, eff in enumerate(bot.REASONING_CHOICES, 1)),
               rmenu)
@@ -4695,8 +4726,8 @@ def test_model_choice_commands():
               'deepseek-v4.1-flash' in rmenu and 'OpenCode Go' in rmenu, rmenu)
         check('reasoning-menu: без ответа останется текущее',
               'останется текущее значение' in rmenu, rmenu)
-        bot.TOKENHARBOR_REASONING_EFFORT = ''
-        empty = bot.format_reasoning_menu('tokenharbor', 'deepseek-v4.1-flash:free')
+        APP.TOKENHARBOR_REASONING_EFFORT = ''
+        empty = APP.format_reasoning_menu('tokenharbor', 'deepseek-v4.1-flash:free')
         check('reasoning-menu: пусто → дефолт модели, без отметки',
               'не задан → дефолт модели' in empty and '✅' not in empty, empty)
         check('reasoning-menu: разбор «1» → 1',
@@ -4708,7 +4739,7 @@ def test_model_choice_commands():
         check('reasoning-menu: разбор «x» → None',
               bot.parse_reasoning_choice('x') is None)
     finally:
-        (bot.OPENCODE_REASONING_EFFORT, bot.TOKENHARBOR_REASONING_EFFORT) = saved_th_eff
+        (APP.OPENCODE_REASONING_EFFORT, APP.TOKENHARBOR_REASONING_EFFORT) = saved_th_eff
 
     # 3b. Разбор самой команды: /model, псевдоним /models, голая форма.
     check('model-cmd: «/model» — команда без номера',
@@ -4734,22 +4765,22 @@ def test_model_choice_commands():
     check('model: срок вышел — не ждём', not bot.model_choice_is_active(pending, -100, now=101.0))
     check('model: пустое ожидание — не ждём', not bot.model_choice_is_active(None, -100, now=0))
     check('model: ожидание не задано — не ждём',
-          not bot.model_choice_is_active(bot._MODEL_CHOICE_PENDING, -100))
+          not bot.model_choice_is_active(APP._MODEL_CHOICE_PENDING, -100))
 
     # 5. Профиль Qwen и модели OpenCode в get_model_generation_config.
     #    Чанк из MODEL_CONFIG.txt (OPENROUTER_/OPENCODE_CHUNK_MAX_CHARS) важнее
     #    профиля, поэтому здесь эти переопределения временно очищены.
-    saved_provider = bot.LLM_PROVIDER
-    saved_chunks = (bot.OPENROUTER_CHUNK_MAX_CHARS, bot.OPENCODE_CHUNK_MAX_CHARS)
+    saved_provider = APP.LLM_PROVIDER
+    saved_chunks = (APP.OPENROUTER_CHUNK_MAX_CHARS, APP.OPENCODE_CHUNK_MAX_CHARS)
     try:
-        bot.OPENROUTER_CHUNK_MAX_CHARS = ''
-        qwen = bot.get_model_generation_config('qwen/qwen3.8-flash', provider='openrouter')
+        APP.OPENROUTER_CHUNK_MAX_CHARS = ''
+        qwen = APP.get_model_generation_config('qwen/qwen3.8-flash', provider='openrouter')
         check('qwen: окно 1M', qwen['context_limit_tokens'] == 1000000, qwen)
         check('qwen: выход 30000 (резерв 402)',
               qwen['output_max_tokens'] == 30000, qwen)
         check('qwen: чанк 100K', qwen['chunk_max_chars'] == 100000, qwen)
-        bot.OPENCODE_CHUNK_MAX_CHARS = ''
-        ds = bot.get_model_generation_config('deepseek-v4.1-flash', provider='opencode')
+        APP.OPENCODE_CHUNK_MAX_CHARS = ''
+        ds = APP.get_model_generation_config('deepseek-v4.1-flash', provider='opencode')
         check('deepseek: чанк 60K из профиля', ds['chunk_max_chars'] == 60000, ds)
         # OpenCode Go: потолок 32 768 — рассуждения идут из него же, на счётных
         # задачах доходили до 20 685 токенов (замер 28.10), 16 384 обрезало бы.
@@ -4757,58 +4788,58 @@ def test_model_choice_commands():
               ds['output_max_tokens'] == 32768, ds)
         # GLM-5.3-Flash — та же подписка OpenCode Go: окно 1M, выход в
         # каталоге до 131 072, в запросе режем 32 768 (рассуждения из него же).
-        glm = bot.get_model_generation_config('glm-5.3-flash', provider='opencode')
+        glm = APP.get_model_generation_config('glm-5.3-flash', provider='opencode')
         check('glm: окно 1M', glm['context_limit_tokens'] == 1000000, glm)
         check('glm: выход 32768', glm['output_max_tokens'] == 32768, glm)
         check('glm: чанк 100K из профиля', glm['chunk_max_chars'] == 100000, glm)
         # Token Harbor: та же модель DeepSeek, что на OpenCode Go, но бесплатный
         # шлюз. Чанк из MODEL_CONFIG.txt (TOKENHARBOR_CHUNK_MAX_CHARS) важнее
         # профиля, поэтому здесь переопределение временно очищено.
-        saved_th_chunk = bot.TOKENHARBOR_CHUNK_MAX_CHARS
-        bot.TOKENHARBOR_CHUNK_MAX_CHARS = ''
-        th = bot.get_model_generation_config('deepseek-v4.1-flash:free', provider='tokenharbor')
+        saved_th_chunk = APP.TOKENHARBOR_CHUNK_MAX_CHARS
+        APP.TOKENHARBOR_CHUNK_MAX_CHARS = ''
+        th = APP.get_model_generation_config('deepseek-v4.1-flash:free', provider='tokenharbor')
         check('tokenharbor: окно 1 048 576', th['context_limit_tokens'] == 1048576, th)
         check('tokenharbor: выход 120000', th['output_max_tokens'] == 120000, th)
         check('tokenharbor: чанк 60K из профиля', th['chunk_max_chars'] == 60000, th)
-        bot.TOKENHARBOR_CHUNK_MAX_CHARS = saved_th_chunk
+        APP.TOKENHARBOR_CHUNK_MAX_CHARS = saved_th_chunk
 
         # 5b. Подпись reasoning для сообщений о смене модели: значение из
         #     конфига + имя ключа, чтобы владелец видел, где это править.
-        saved_effort = (bot.GEMINI_REASONING_EFFORT, bot.OPENROUTER_REASONING_EFFORT,
-                        bot.NVIDIA_REASONING_EFFORT, bot.OPENCODE_REASONING_EFFORT,
-                        bot.TOKENHARBOR_REASONING_EFFORT)
+        saved_effort = (APP.GEMINI_REASONING_EFFORT, APP.OPENROUTER_REASONING_EFFORT,
+                        APP.NVIDIA_REASONING_EFFORT, APP.OPENCODE_REASONING_EFFORT,
+                        APP.TOKENHARBOR_REASONING_EFFORT)
         try:
-            bot.OPENCODE_REASONING_EFFORT = 'medium'
+            APP.OPENCODE_REASONING_EFFORT = 'medium'
             check('reasoning: opencode — значение и имя ключа',
-                  bot.reasoning_display('opencode') == 'medium (OPENCODE_REASONING_EFFORT)',
-                  bot.reasoning_display('opencode'))
-            bot.TOKENHARBOR_REASONING_EFFORT = 'low'
+                  APP.reasoning_display('opencode') == 'medium (OPENCODE_REASONING_EFFORT)',
+                  APP.reasoning_display('opencode'))
+            APP.TOKENHARBOR_REASONING_EFFORT = 'low'
             check('reasoning: tokenharbor — значение и имя ключа',
-                  bot.reasoning_display('tokenharbor') == 'low (TOKENHARBOR_REASONING_EFFORT)',
-                  bot.reasoning_display('tokenharbor'))
-            bot.GEMINI_REASONING_EFFORT = 'high'
+                  APP.reasoning_display('tokenharbor') == 'low (TOKENHARBOR_REASONING_EFFORT)',
+                  APP.reasoning_display('tokenharbor'))
+            APP.GEMINI_REASONING_EFFORT = 'high'
             check('reasoning: google — свой ключ',
-                  bot.reasoning_display('google') == 'high (GEMINI_REASONING_EFFORT)',
-                  bot.reasoning_display('google'))
-            bot.NVIDIA_REASONING_EFFORT = ''
+                  APP.reasoning_display('google') == 'high (GEMINI_REASONING_EFFORT)',
+                  APP.reasoning_display('google'))
+            APP.NVIDIA_REASONING_EFFORT = ''
             check('reasoning: пусто → дефолт модели',
-                  bot.reasoning_display('nvidia') == 'не задан → дефолт модели',
-                  bot.reasoning_display('nvidia'))
+                  APP.reasoning_display('nvidia') == 'не задан → дефолт модели',
+                  APP.reasoning_display('nvidia'))
             check('reasoning: неизвестный провайдер → дефолт модели',
-                  bot.reasoning_display('nope') == 'не задан → дефолт модели')
+                  APP.reasoning_display('nope') == 'не задан → дефолт модели')
             check('reasoning: провайдер по умолчанию — активный',
-                  bot.reasoning_display() == bot.reasoning_display(bot.LLM_PROVIDER))
+                  APP.reasoning_display() == APP.reasoning_display(APP.LLM_PROVIDER))
         finally:
-            (bot.GEMINI_REASONING_EFFORT, bot.OPENROUTER_REASONING_EFFORT,
-             bot.NVIDIA_REASONING_EFFORT, bot.OPENCODE_REASONING_EFFORT,
-             bot.TOKENHARBOR_REASONING_EFFORT) = saved_effort
-        ds_nv = bot.get_model_generation_config('deepseek-ai/deepseek-v4.1-flash',
+            (APP.GEMINI_REASONING_EFFORT, APP.OPENROUTER_REASONING_EFFORT,
+             APP.NVIDIA_REASONING_EFFORT, APP.OPENCODE_REASONING_EFFORT,
+             APP.TOKENHARBOR_REASONING_EFFORT) = saved_effort
+        ds_nv = APP.get_model_generation_config('deepseek-ai/deepseek-v4.1-flash',
                                                 provider='nvidia')
         check('deepseek NVIDIA: выход 16384 (как было)',
               ds_nv['output_max_tokens'] == 16384, ds_nv)
     finally:
-        bot.LLM_PROVIDER = saved_provider
-        bot.OPENROUTER_CHUNK_MAX_CHARS, bot.OPENCODE_CHUNK_MAX_CHARS = saved_chunks
+        APP.LLM_PROVIDER = saved_provider
+        APP.OPENROUTER_CHUNK_MAX_CHARS, APP.OPENCODE_CHUNK_MAX_CHARS = saved_chunks
 
     # 6. Настоящий путь /model на временном конфиге: провайдер + модель в файл,
     #    глобалы перечитаны. Раскладка файла — как в боевом MODEL_CONFIG.txt:
@@ -4819,9 +4850,9 @@ def test_model_choice_commands():
     keys = ('LLM_PROVIDER', 'CURRENT_MODEL', 'USE_REASONING', 'USE_HTML_EXPORT',
             'MODEL_CONFIG_FILE', 'GEMINI_DEFAULT_MODEL', 'OPENROUTER_DEFAULT_MODEL',
             'NVIDIA_DEFAULT_MODEL', 'OPENCODE_DEFAULT_MODEL', 'TOKENHARBOR_DEFAULT_MODEL')
-    snap = {k: getattr(bot, k) for k in keys}
+    snap = {k: _state_get(k) for k in keys}
     gkeys = ('GEMINI_TEMPERATURE', 'OPENROUTER_TEMPERATURE', 'OPENCODE_TEMPERATURE')
-    gsnap = {k: getattr(bot, k) for k in gkeys}
+    gsnap = {k: _state_get(k) for k in gkeys}
 
     def tail_lines(text):
         """Живые строки хвостового раздела «АКТИВНАЯ МОДЕЛЬ». Чистая."""
@@ -4844,14 +4875,14 @@ def test_model_choice_commands():
                      'OPENCODE_CHUNK_MAX_CHARS=40000\n'
                      '# ═══ АКТИВНАЯ МОДЕЛЬ (строки пишет бот командой /model) ═══\n'
                      'LLM_PROVIDER=google\n')
-        bot.MODEL_CONFIG_FILE = path
-        new_model = bot.apply_model_selection('opencode', 'deepseek-v4.1-flash')
+        APP.MODEL_CONFIG_FILE = path
+        new_model = APP.apply_model_selection('opencode', 'deepseek-v4.1-flash')
         text = open(path, encoding='utf-8').read()
         check('model: выбор применён — активная модель DeepSeek',
-              new_model == 'deepseek-v4.1-flash' and bot.CURRENT_MODEL == new_model,
-              (new_model, bot.CURRENT_MODEL))
-        check('model: провайдер переключён', bot.LLM_PROVIDER == 'opencode',
-              bot.LLM_PROVIDER)
+              new_model == 'deepseek-v4.1-flash' and APP.CURRENT_MODEL == new_model,
+              (new_model, APP.CURRENT_MODEL))
+        check('model: провайдер переключён', APP.LLM_PROVIDER == 'opencode',
+              APP.LLM_PROVIDER)
         check('model: OPENCODE_MODEL записан',
               'OPENCODE_MODEL=deepseek-v4.1-flash' in text, text)
         check('model: чужой провайдер не тронут',
@@ -4866,13 +4897,13 @@ def test_model_choice_commands():
               tail_lines(text))
 
         # Повторный выбор другой модели: строки не плодятся.
-        bot.apply_model_selection('google', 'gemini-3.8-flash')
+        APP.apply_model_selection('google', 'gemini-3.8-flash')
         text2 = open(path, encoding='utf-8').read()
         check('model: повторный выбор — одна строка LLM_PROVIDER',
               text2.count('LLM_PROVIDER=') == 1, text2)
         check('model: повторный выбор — Gemini активен',
-              bot.LLM_PROVIDER == 'google' and bot.CURRENT_MODEL == 'gemini-3.8-flash',
-              (bot.LLM_PROVIDER, bot.CURRENT_MODEL))
+              APP.LLM_PROVIDER == 'google' and APP.CURRENT_MODEL == 'gemini-3.8-flash',
+              (APP.LLM_PROVIDER, APP.CURRENT_MODEL))
         check('model: правка не съела OPENCODE_MODEL',
               'OPENCODE_MODEL=deepseek-v4.1-flash' in text2, text2)
         check('model: в хвосте остался только активный провайдер',
@@ -4883,10 +4914,10 @@ def test_model_choice_commands():
               text2.count('GEMINI_MODEL=gemini-3.8-flash') == 2, text2)
 
         # OPENCODE_* из файла доходят до глобалов.
-        check('opencode: effort из файла', bot.OPENCODE_REASONING_EFFORT == 'low',
-              bot.OPENCODE_REASONING_EFFORT)
-        check('opencode: чанк из файла', bot.OPENCODE_CHUNK_MAX_CHARS == '40000',
-              bot.OPENCODE_CHUNK_MAX_CHARS)
+        check('opencode: effort из файла', APP.OPENCODE_REASONING_EFFORT == 'low',
+              APP.OPENCODE_REASONING_EFFORT)
+        check('opencode: чанк из файла', APP.OPENCODE_CHUNK_MAX_CHARS == '40000',
+              APP.OPENCODE_CHUNK_MAX_CHARS)
 
         # 6b. Копии разъехались (правка файла руками): действует последняя
         #     строка, но загрузчик говорит об этом вслух — раньше молчал.
@@ -4898,16 +4929,16 @@ def test_model_choice_commands():
                      'OPENCODE_MODEL=deepseek-v4.1-flash\n')
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            got = bot.load_model_config(path)[0]
+            got = APP.load_model_config(path)[0]
         check('model: расхождение копий — победила последняя строка',
               got == 'deepseek-v4.1-flash', got)
         check('model: о расхождении копий сказано в логе',
               'Дубликат ключа OPENCODE_MODEL' in buf.getvalue(), buf.getvalue())
     finally:
         for k, v in snap.items():
-            setattr(bot, k, v)
+            _state_set(k, v)
         for k, v in gsnap.items():
-            setattr(bot, k, v)
+            _state_set(k, v)
         try:
             os.remove(path)
         except OSError:
@@ -4916,23 +4947,23 @@ def test_model_choice_commands():
     # 7. Клиент OpenCode Go: без x-opencode-session шлюз отвечает 400
     #    MissingSessionID (проверено живым запросом 27.10), поэтому заголовок
     #    обязан быть в клиенте, а не только в документации.
-    headers = dict(bot.opencode_client.default_headers or {})
+    headers = dict(APP.opencode_client.default_headers or {})
     check('opencode: в клиенте есть x-opencode-session',
           bool(headers.get('x-opencode-session')), headers)
     check('opencode: клиент называет себя своим user-agent',
           str(headers.get('user-agent', '')).startswith('ChatSumBot/'), headers)
     check('opencode: адрес шлюза — Go-инференс',
-          str(bot.opencode_client.base_url).startswith(
+          str(APP.opencode_client.base_url).startswith(
               'https://opencode.ai/inference/go/openai/v1'),
-          bot.opencode_client.base_url)
+          APP.opencode_client.base_url)
 
     # 7b. Клиент Token Harbor: адрес шлюза tokenharbor.ai, без спец-заголовков
     #     (шлюз OpenAI-совместимый, ключ — обычный Bearer).
     check('tokenharbor: клиент создан',
-          bot.tokenharbor_client is not None, bot.tokenharbor_client)
+          APP.tokenharbor_client is not None, APP.tokenharbor_client)
     check('tokenharbor: адрес шлюза — tokenharbor.ai/v1',
-          str(bot.tokenharbor_client.base_url).startswith('https://tokenharbor.ai/v1'),
-          bot.tokenharbor_client.base_url)
+          str(APP.tokenharbor_client.base_url).startswith('https://tokenharbor.ai/v1'),
+          APP.tokenharbor_client.base_url)
 
 
 def test_model_command_flow():
@@ -4970,12 +5001,12 @@ def test_model_command_flow():
             'GEMINI_REASONING_EFFORT', 'OPENROUTER_REASONING_EFFORT',
             'OPENCODE_REASONING_EFFORT', 'TOKENHARBOR_REASONING_EFFORT',
             'USE_REASONING')
-    snap = {k: getattr(bot, k) for k in keys}
+    snap = {k: _state_get(k) for k in keys}
     # Провайдер на входе — из живого MODEL_CONFIG.txt: он может быть любым
     # (бот пишет туда выбор командой /model), привязываться к 'google' нельзя.
-    initial_provider = bot.LLM_PROVIDER
-    saved = (bot.telegram_client, bot._MODEL_CHOICE_PENDING,
-             bot._REASONING_CHOICE_PENDING)
+    initial_provider = APP.LLM_PROVIDER
+    saved = (APP.telegram_client, APP._MODEL_CHOICE_PENDING,
+             APP._REASONING_CHOICE_PENDING)
     loop = asyncio.get_event_loop()
     chat_id = -1000000000123
     try:
@@ -4984,15 +5015,15 @@ def test_model_command_flow():
                      'GEMINI_MODEL=gemini-3.8-flash\n'
                      'OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free\n'
                      'OPENCODE_MODEL=\n')
-        bot.MODEL_CONFIG_FILE = path
-        bot.telegram_client = Client()
-        bot._MODEL_CHOICE_PENDING = {'chat_id': None, 'expires_at': 0.0}
-        bot._REASONING_CHOICE_PENDING = {
+        APP.MODEL_CONFIG_FILE = path
+        APP.telegram_client = Client()
+        APP._MODEL_CHOICE_PENDING = {'chat_id': None, 'expires_at': 0.0}
+        APP._REASONING_CHOICE_PENDING = {
             'chat_id': None, 'provider': None, 'model': None, 'expires_at': 0.0}
 
         # 1. /model без номера: список ушёл в тот же чат, ожидание включено.
         with _quiet():
-            loop.run_until_complete(bot.handle_model_command(Event('/model')))
+            loop.run_until_complete(APP.handle_model_command(Event('/model')))
         check('flow: список отправлен в чат команды',
               bool(posted) and posted[0][0] == chat_id, posted)
         check('flow: в списке все пять моделей',
@@ -5002,34 +5033,34 @@ def test_model_command_flow():
                                               '5. DeepSeek V4.1 Flash Free')), posted[0][1])
         check('flow: команда /model удалена', deleted == ['/model'], deleted)
         check('flow: ожидание номера включено',
-              bot._MODEL_CHOICE_PENDING['chat_id'] == chat_id,
-              bot._MODEL_CHOICE_PENDING)
+              APP._MODEL_CHOICE_PENDING['chat_id'] == chat_id,
+              APP._MODEL_CHOICE_PENDING)
 
         # 2. Цифра в чужом чате ничего не меняет.
         posted.clear()
         with _quiet():
             loop.run_until_complete(
-                bot.handle_model_choice_number(Event('2', chat_id=-1000000000999)))
+                APP.handle_model_choice_number(Event('2', chat_id=-1000000000999)))
         check('flow: цифра в чужом чате — тишина', posted == [] and deleted == ['/model'],
               (posted, deleted))
-        check('flow: провайдер не сменился', bot.LLM_PROVIDER == initial_provider,
-              (bot.LLM_PROVIDER, initial_provider))
+        check('flow: провайдер не сменился', APP.LLM_PROVIDER == initial_provider,
+              (APP.LLM_PROVIDER, initial_provider))
 
         # 3. Цифра в том же чате: переключение и подтверждение.
         with _quiet():
-            loop.run_until_complete(bot.handle_model_choice_number(Event('2')))
-        check('flow: №2 — провайдер opencode', bot.LLM_PROVIDER == 'opencode',
-              bot.LLM_PROVIDER)
-        check('flow: №2 — модель DeepSeek', bot.CURRENT_MODEL == 'deepseek-v4.1-flash',
-              bot.CURRENT_MODEL)
+            loop.run_until_complete(APP.handle_model_choice_number(Event('2')))
+        check('flow: №2 — провайдер opencode', APP.LLM_PROVIDER == 'opencode',
+              APP.LLM_PROVIDER)
+        check('flow: №2 — модель DeepSeek', APP.CURRENT_MODEL == 'deepseek-v4.1-flash',
+              APP.CURRENT_MODEL)
         check('flow: подтверждение с названием модели',
               bool(posted) and 'DeepSeek V4.1 Flash' in posted[0][1], posted)
         check('flow: в подтверждении текущий reasoning',
-              bool(posted) and f'Reasoning: {bot.reasoning_display()}' in posted[0][1],
+              bool(posted) and f'Reasoning: {APP.reasoning_display()}' in posted[0][1],
               posted)
         check('flow: цифра удалена', deleted == ['/model', '2'], deleted)
         check('flow: ожидание сброшено',
-              bot._MODEL_CHOICE_PENDING['chat_id'] is None, bot._MODEL_CHOICE_PENDING)
+              APP._MODEL_CHOICE_PENDING['chat_id'] is None, APP._MODEL_CHOICE_PENDING)
         text = open(path, encoding='utf-8').read()
         check('flow: запись в файл — провайдер и модель',
               'LLM_PROVIDER=opencode' in text and 'OPENCODE_MODEL=deepseek-v4.1-flash' in text,
@@ -5039,79 +5070,79 @@ def test_model_command_flow():
         check('flow: reasoning-список показан',
               len(posted) >= 2 and 'Выберите уровень рассуждений' in posted[1][1], posted)
         check('flow: reasoning ждёт номер в этом чате',
-              bot._REASONING_CHOICE_PENDING['chat_id'] == chat_id,
-              bot._REASONING_CHOICE_PENDING)
+              APP._REASONING_CHOICE_PENDING['chat_id'] == chat_id,
+              APP._REASONING_CHOICE_PENDING)
         check('flow: reasoning привязан к выбранной модели',
-              bot._REASONING_CHOICE_PENDING['provider'] == 'opencode'
-              and bot._REASONING_CHOICE_PENDING['model'] == 'deepseek-v4.1-flash',
-              bot._REASONING_CHOICE_PENDING)
+              APP._REASONING_CHOICE_PENDING['provider'] == 'opencode'
+              and APP._REASONING_CHOICE_PENDING['model'] == 'deepseek-v4.1-flash',
+              APP._REASONING_CHOICE_PENDING)
 
         # 3c. Номер reasoning пишет OPENCODE_REASONING_EFFORT и сбрасывает ожидание.
         posted.clear()
         deleted.clear()
         with _quiet():
-            loop.run_until_complete(bot.handle_model_choice_number(Event('3')))
+            loop.run_until_complete(APP.handle_model_choice_number(Event('3')))
         check('flow: reasoning выбран (medium)',
-              bot.OPENCODE_REASONING_EFFORT == 'medium', bot.OPENCODE_REASONING_EFFORT)
+              APP.OPENCODE_REASONING_EFFORT == 'medium', APP.OPENCODE_REASONING_EFFORT)
         check('flow: reasoning записан в файл',
               'OPENCODE_REASONING_EFFORT=medium' in open(path, encoding='utf-8').read())
         check('flow: подтверждение reasoning',
               bool(posted) and 'medium' in posted[0][1], posted)
         check('flow: ожидание reasoning сброшено',
-              bot._REASONING_CHOICE_PENDING['chat_id'] is None,
-              bot._REASONING_CHOICE_PENDING)
+              APP._REASONING_CHOICE_PENDING['chat_id'] is None,
+              APP._REASONING_CHOICE_PENDING)
         check('flow: цифра reasoning удалена', deleted == ['3'], deleted)
-        check('flow: USE_REASONING включён', bot.USE_REASONING is True,
-              bot.USE_REASONING)
+        check('flow: USE_REASONING включён', APP.USE_REASONING is True,
+              APP.USE_REASONING)
 
         # 4. /model 1 выбирает сразу, без ожидания. Reasoning не отправляем —
         #    у openrouter должно остаться прежнее значение.
-        openrouter_effort_before = bot.OPENROUTER_REASONING_EFFORT
+        openrouter_effort_before = APP.OPENROUTER_REASONING_EFFORT
         posted.clear()
         with _quiet():
-            loop.run_until_complete(bot.handle_model_command(Event('/model 1', number='1')))
+            loop.run_until_complete(APP.handle_model_command(Event('/model 1', number='1')))
         check('flow: /model 1 — Qwen без ожидания',
-              bot.LLM_PROVIDER == 'openrouter' and bot.CURRENT_MODEL == 'qwen/qwen3.8-flash',
-              (bot.LLM_PROVIDER, bot.CURRENT_MODEL))
+              APP.LLM_PROVIDER == 'openrouter' and APP.CURRENT_MODEL == 'qwen/qwen3.8-flash',
+              (APP.LLM_PROVIDER, APP.CURRENT_MODEL))
         check('flow: /model 1 — подтверждение', bool(posted) and 'Qwen 3.8 Flash' in posted[0][1],
               posted)
         check('flow: /model 1 не включает ожидание',
-              bot._MODEL_CHOICE_PENDING['chat_id'] is None, bot._MODEL_CHOICE_PENDING)
+              APP._MODEL_CHOICE_PENDING['chat_id'] is None, APP._MODEL_CHOICE_PENDING)
         check('flow: /model 1 — reasoning ждёт номер',
-              bot._REASONING_CHOICE_PENDING['chat_id'] == chat_id
-              and bot._REASONING_CHOICE_PENDING['provider'] == 'openrouter',
-              bot._REASONING_CHOICE_PENDING)
+              APP._REASONING_CHOICE_PENDING['chat_id'] == chat_id
+              and APP._REASONING_CHOICE_PENDING['provider'] == 'openrouter',
+              APP._REASONING_CHOICE_PENDING)
         check('flow: без ответа прежний reasoning не тронут',
-              bot.OPENROUTER_REASONING_EFFORT == openrouter_effort_before,
-              (bot.OPENROUTER_REASONING_EFFORT, openrouter_effort_before))
+              APP.OPENROUTER_REASONING_EFFORT == openrouter_effort_before,
+              (APP.OPENROUTER_REASONING_EFFORT, openrouter_effort_before))
 
         # 4b. Псевдоним /models: тот же список и то же ожидание номера.
         posted.clear()
         deleted.clear()
         with _quiet():
-            loop.run_until_complete(bot.handle_model_command(Event('/models')))
+            loop.run_until_complete(APP.handle_model_command(Event('/models')))
         check('flow: /models — тот же список',
               bool(posted) and '4. GLM-5.3-Flash' in posted[0][1], posted)
         check('flow: /models удалён', deleted == ['/models'], deleted)
         check('flow: /models включает ожидание',
-              bot._MODEL_CHOICE_PENDING['chat_id'] == chat_id, bot._MODEL_CHOICE_PENDING)
+              APP._MODEL_CHOICE_PENDING['chat_id'] == chat_id, APP._MODEL_CHOICE_PENDING)
         check('flow: /models отменил ожидание reasoning',
-              bot._REASONING_CHOICE_PENDING['chat_id'] is None,
-              bot._REASONING_CHOICE_PENDING)
-        bot._MODEL_CHOICE_PENDING = {'chat_id': None, 'expires_at': 0.0}
+              APP._REASONING_CHOICE_PENDING['chat_id'] is None,
+              APP._REASONING_CHOICE_PENDING)
+        APP._MODEL_CHOICE_PENDING = {'chat_id': None, 'expires_at': 0.0}
 
         # 5. Номер вне диапазона — предупреждение, без переключения.
         posted.clear()
         with _quiet():
-            loop.run_until_complete(bot.handle_model_command(Event('/model 9', number='9')))
+            loop.run_until_complete(APP.handle_model_command(Event('/model 9', number='9')))
         check('flow: №9 — предупреждение', bool(posted) and 'от 1 до 5' in posted[0][1], posted)
-        check('flow: №9 — провайдер прежний', bot.LLM_PROVIDER == 'openrouter',
-              bot.LLM_PROVIDER)
+        check('flow: №9 — провайдер прежний', APP.LLM_PROVIDER == 'openrouter',
+              APP.LLM_PROVIDER)
     finally:
-        (bot.telegram_client, bot._MODEL_CHOICE_PENDING,
-         bot._REASONING_CHOICE_PENDING) = saved
+        (APP.telegram_client, APP._MODEL_CHOICE_PENDING,
+         APP._REASONING_CHOICE_PENDING) = saved
         for k, v in snap.items():
-            setattr(bot, k, v)
+            _state_set(k, v)
         try:
             os.remove(path)
         except OSError:
@@ -5130,5 +5161,21 @@ def _quiet():
     return contextlib.redirect_stdout(io.StringIO())
 
 
+# pytest: 74 хелпера test_* гоняет main(); отдельными тестами их не собираем
+# (иначе двойной прогон и потеря встроенных проверок из тела main()).
+for _name, _obj in list(globals().items()):
+    if _name.startswith('test_') and callable(_obj):
+        _obj.__test__ = False
+
+
+def test_suite():
+    """Единственный pytest-вход: полный прогон main(), падает на любом провале.
+
+    Все проверки и их порядок сохранены как в исходном раннере (check копит
+    FAILURES, main() возвращает код). CLI-режим ниже работает как раньше.
+    """
+    assert main() == 0, f"{len(FAILURES)} failed: {FAILURES}"
+
+
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

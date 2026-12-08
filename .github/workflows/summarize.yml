@@ -62,6 +62,26 @@ jobs:
           cache-dependency-path: 'requirements.txt'
       - run: pip install -r requirements.txt
 
+      # Тесты и проверка синтаксиса — отдельный шаг, не связанный с боевым
+      # прогоном. Гоняем в VPS-режиме, как локально: без TELEGRAM_SESSION,
+      # иначе handle_topic_command выходит сразу и 9 проверок тем падают.
+      # private.txt на раннере нет — вместо него безопасные заглушки (не
+      # секреты); main при импорте создаст private.txt из шаблона и прочитает
+      # реальный MODEL_CONFIG.txt. env только на этот шаг: на уровне job
+      # подмена конфигурации затронула бы боевой запуск.
+      - name: Unit tests
+        env:
+          TELEGRAM_API_ID: '1'
+          TELEGRAM_API_HASH: 'testhash'
+          TELEGRAM_PHONE: '+10000000000'
+          TELEGRAM_GROUP_ID: '-1001234567890'
+          GOOGLE_API_KEY: 'test-key'
+        run: |
+          mkdir -p /tmp/opencode
+          python -m pip install -r requirements-dev.txt
+          python -m compileall -q main.py run_once.py tests
+          python -m pytest -q tests/
+
       # принести state.json из ветки state ВО ВНЕ рабочего дерева ($RUNNER_TEMP),
       # чтобы untracked-файл не конфликтовал с git checkout при Persist
       # checkout@v4 по умолчанию делает shallow single-branch fetch без wildcard-refspec,

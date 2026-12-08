@@ -291,8 +291,9 @@ heartbeat (120с). Standby свергает живого по heartbeat лиде
   live in GitHub Secrets + locally only. Never commit, never print.
 - `docs/CONTEXT_HANDOFF.md` = the *now* (live run ids, today's observations);
   stable knowledge lives HERE, not there. One source of truth each.
-- Tests: `./venv/bin/python tests/test_run_once.py` must stay green (**467 PASS,
-  0 FAIL, as of 2026-10-20**; прежняя запись «390 PASS + 1 KNOWN fail
+- Tests: `./venv/bin/python -m pytest -q tests/` (aggregate `test_suite`) or the
+  legacy `./venv/bin/python tests/test_run_once.py` must stay green (**735 PASS,
+  0 FAIL, as of 2026-12-08**; прежняя запись «390 PASS + 1 KNOWN fail
   `nemotron: чанк 100K`» устарела — тот тест проходит). Включает `test_duty`,
   `test_heartbeat_loop`, `test_due_cap`, `test_due_drain_on_start`,
   `test_inbox_retry_flow`, `test_duty_gap`, `test_work_wedge`,

@@ -28,7 +28,10 @@ except RuntimeError:
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main as bot  # noqa: E402
+from chatsum.app import ChatSumBot  # noqa: E402
+from chatsum.chunking import split_messages_by_chars  # noqa: E402
+
+bot = ChatSumBot.from_env()
 
 DEFAULT_EXPORT = 'tests/export_PoN_Holders_🐋_20261008_071945.json'
 EFFORTS = os.environ.get('AB_EFFORTS', 'none,low,medium').split(',')
@@ -60,7 +63,7 @@ def count_topics(text):
 def run_effort(loop, effort, model, raw, meta, out_dir):
     bot.GEMINI_REASONING_EFFORT = effort
     cfg = bot.get_model_generation_config(model)
-    chunks = bot.split_messages_by_chars(
+    chunks = split_messages_by_chars(
         raw, max_chars=cfg['chunk_max_chars'], overlap_chars=cfg['chunk_overlap_chars']
     )
 

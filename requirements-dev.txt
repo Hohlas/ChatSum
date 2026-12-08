@@ -1,0 +1,3 @@
+# Dev/CI-only зависимости (прод их не ставит).
+# pytest запускает tests/test_run_once.py через агрегированный test_suite.
+pytest==9.2.0

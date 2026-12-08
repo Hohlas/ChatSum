@@ -39,19 +39,30 @@ Lex, ProMint, Sergey
 **Формат:** произвольный текст
 
 ### 4. `MODEL_CONFIG.txt`
-Настройки модели AI для анализа.
+Настройки моделей AI для анализа — отдельный блок на провайдера.
 
-**Формат:**
+**Формат** (файл важнее переменных окружения):
 ```
-MODEL=gemini-1.5-flash
-USE_REASONING=false
+LLM_PROVIDER=google            # google | openrouter | nvidia | opencode | tokenharbor
+
+GEMINI_MODEL=gemini-3.8-flash
+GEMINI_TEMPERATURE=0
+GEMINI_REASONING_EFFORT=high   # none | low | medium | high
+GEMINI_CHUNK_MAX_CHARS=50000
+
+OPENROUTER_MODEL=... / NVIDIA_MODEL=... / OPENCODE_MODEL=... / TOKENHARBOR_MODEL=...
 ```
+Те же ключи `*_TEMPERATURE`, `*_REASONING_EFFORT`, `*_CHUNK_MAX_CHARS` задаются на каждого
+провайдера (`OPENROUTER_*`, `NVIDIA_*`, `OPENCODE_*`, `TOKENHARBOR_*`).
 
-**Доступные модели:**
-- `gemini-1.5-flash` - базовая модель (быстрее и дешевле) ⭐
-- `gemini-1.5-pro` - более мощная модель для сложных задач
+**Быстрый выбор из меню** — команда `/model`: 5 позиций (Qwen 3.8 Flash через
+OpenRouter, DeepSeek V4.1 Flash через OpenCode Go, Gemini 3.8 Flash, GLM-5.3-Flash
+через OpenCode Go, DeepSeek V4.1 Flash Free через Token Harbor). Переключение
+провайдера — `/set_provider`; уровень reasoning задаётся номером после `/model`.
 
-**Примечание:** Для работы используется Google AI Studio API. Вы можете получить бесплатный ключ для этих моделей.
+**Примечание:** ключи провайдеров живут только в `private.txt`/env
+(`GOOGLE_API_KEY*`, `OPENROUTER_API_KEY`, `OPENCODE_GO_API_KEY`, `NVIDIA_API_KEY`,
+`TOKENHARBOR_API_KEY`); сам `MODEL_CONFIG.txt` хранит только параметры модели.
 
 ## 🎮 Управление через Telegram
 
@@ -61,13 +72,15 @@ USE_REASONING=false
 
 | Команда | Описание |
 |---------|----------|
-| Команда | Описание |
-|---------|----------|
 | `/config` | Показать полную конфигурацию |
 | `/show_excluded` | Список исключенных пользователей |
 | `/show_priority` | Список приоритетных пользователей |
 | `/show_prompt` | Показать текущий промпт (первые 1000 символов) |
 | `/show_model` | Показать текущую модель и настройки |
+| `/model` (`/models`) | Меню из 5 моделей; номер — выбор; ещё один номер — reasoning |
+| `/set_model <имя>` | Задать модель вручную |
+| `/set_provider <имя>` | Активный провайдер (`google`/`openrouter`/`nvidia`/`opencode`/`tokenharbor`) |
+| `/reload_config` | Перечитать файлы конфигурации |
 
 ### Управление исключенными пользователями
 
@@ -99,8 +112,10 @@ USE_REASONING=false
 ### Управление моделью AI
 
 ```
-/set_model gemini-1.5-flash    # Установить модель Flash
-/set_model gemini-1.5-pro      # Установить модель Pro
+/model                         # Меню из 5 моделей; номер — выбор
+/model 3                       # Сразу выбрать позицию 3
+/set_model gemini-3.8-flash    # Задать модель вручную
+/set_provider google           # Сменить активного провайдера
 /show_model                    # Показать текущую модель
 ```
 

@@ -25,19 +25,20 @@ ChatSum is a Telegram bot (userbot) that produces AI summaries of chats: on owne
 
 # Mandatory rules
 - Before starting a session, read `docs/AlgDescription.md` (design and invariants) and `docs/CONTEXT_HANDOFF.md` (live state). Stable knowledge lives only in AlgDescription, current state only in the handoff — do not duplicate between them. Do not update them unless asked.
-- Monolith files: `main.py` (~220 KB), `run_once.py` (~90 KB). For files over 60 KB — targeted reads only (Grep, Read with offset/limit), search via rg by keywords.
-- Dependencies — `requirements.txt` (telethon, apscheduler, openai, httpx, telegraph, dotenv). Python >= 3.10, env `./venv`; tests: `./venv/bin/python tests/test_run_once.py` (must stay green).
+- Entry points are thin: `main.py` (~390 lines, VPS) and `run_once.py` (~260 lines, Actions duty); heavy code lives in the `chatsum/` package (largest modules ~1.1–1.4k lines: `llm_service.py`, `analysis.py`, `commands.py`, `summary_core.py`). Use targeted reads (grep, Read with offset/limit) for any module over ~60 KB.
+- Dependencies — `requirements.txt` (telethon, apscheduler, openai, httpx, telegraph, dotenv); reproducible pins in `requirements.lock` (dev: `requirements-dev.lock`). Python >= 3.10, env `./venv`; tests: `./venv/bin/python -m pytest -q tests/` (or legacy `./venv/bin/python tests/test_run_once.py`) — must stay green.
 - For bugfixes, do not refactor "along the way".
 - Secrets (`private.txt`, `telegram_session.txt`, `*.session` — in `.gitignore`) — never commit, print, or display.
-- Prod is live: GitHub Actions cron picks up `main` within minutes. Runtime edits (`main.py`, `run_once.py`, `.github/workflows/`) go straight to live duty — tests must be green after changes.
+- Prod: the GitHub Actions schedule is disabled (manual duty only, see `.github/workflows/summarize.yml`); pushes to `main` still affect the VPS bot and the next manual run. Runtime edits (`main.py`, `run_once.py`, `chatsum/`, `.github/workflows/`) carry risk — tests must be green after changes.
 - `git commit`, `git push` — only on explicit user request.
 
 # Project layout
 .
-├── main.py                     # Core: Telegram client, analysis, commands, APScheduler (VPS mode)
-├── run_once.py                 # Actions duty: leader/standby, inbox, due tasks, state
+├── main.py                     # Thin VPS entry: builds ChatSumBot and starts it
+├── run_once.py                 # Thin Actions entry: leader/standby, inbox, due tasks, state
+├── chatsum/                    # Package: constants, clients, analysis, publish, duty, commands
 ├── tests/
-│   └── test_run_once.py        # Unit tests (156 PASS; run from repo root)
+│   └── test_run_once.py        # Unit tests (735 PASS; pytest or run from repo root)
 ├── tools/                      # One-off helpers: gen_session.py, get_channel_id.py, legacy test_bot.py
 ├── scripts/                    # sh: setup, start/stop (screen), push_github_secrets, systemd-unit
 ├── docs/
@@ -46,10 +47,10 @@ ChatSum is a Telegram bot (userbot) that produces AI summaries of chats: on owne
 │   ├── CONFIG_MANAGEMENT.md    # Config formats
 │   └── audit.md                # Context audit (not a source of truth)
 ├── .github/workflows/
-│   └── summarize.yml           # Cron */11, timeout 330, no concurrency
+│   └── summarize.yml           # Manual duty (schedule disabled), timeout 150, tests step
 ├── SCHEDULE.txt                # Slots `chat|HH:MM|limit` (MSK)
 ├── PROMPT.txt                  # Summary prompt
 ├── EXCLUDED_USERS.txt / PRIORITY_USERS.txt
 ├── private.txt.example         # Secrets template (private.txt itself — local only)
-├── requirements.txt
+├── requirements.txt / requirements.lock (dev: requirements-dev.txt / -dev.lock)
 └── README.md                   # User docs (setup, both modes)

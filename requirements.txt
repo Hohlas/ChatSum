@@ -1,3 +1,5 @@
+# Reproducible pins: requirements.lock (prod) / requirements-dev.lock (prod+pytest),
+# compiled for Python 3.11 with `uv pip compile`. CI keeps installing this file.
 telethon==1.34.0
 openai>=1.40.0
 python-dotenv==1.0.0
