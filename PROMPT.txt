@@ -46,12 +46,13 @@ Step 4: Select quotes and key arguments.
   2) contain external URLs (keep the URL in the gist)
   3) most accurately reflect the discussion essence, including dissent.
 - After prioritizing, keep quotes from at most 5 participants per topic, at most 2 quotes per participant. These limits are per-topic; they never limit or merge the number of topics.  
-- Format: link, then a one-sentence gist; quote verbatim in "..." only a term or a number.
+- Format: link, then a one-sentence gist.
 - Messages longer than 200 characters: compress to one sentence and keep any external URL.
 - Preserve original terminology and key phrases.
 
 ## Output Format
-Output in the Russian language.
+Write the summary in the dominant language of the chat messages. Never translate any text.
+
 Write each citation as a Markdown link with values taken from the message: [sender name from field s](https://t.me/c/CHAT_ID/MESSAGE_ID), where CHAT_ID is metadata.chat_id and MESSAGE_ID is the message id.
 Example: [SomeUserName](https://t.me/c/193/546)
 

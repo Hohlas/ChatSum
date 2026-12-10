@@ -1,0 +1,27 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # The lock is the exact set the service runs (Python 3.14, generated
+          # from the VPS venv); requirements.txt stays the source of ranges.
+          pip install -r requirements.lock
+      - name: Run tests
+        run: python -m pytest -q tests/test_bot_service.py

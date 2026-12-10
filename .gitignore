@@ -209,14 +209,43 @@ __marimo__/
 *.session
 *.session-journal
 private.txt
+chatsum.env
 telegram_session.txt
+reserve_session.txt
 *.code-workspace
+
+# Reader session dumps (one-off output of tools/gen_session_from_file.py)
+user_reader.env
+july_reader.env
+
+# Bot Service state (per-user state, plan §5 — secrets never stored in it)
+bot_service.db
+bot_service.db-wal
+bot_service.db-shm
+
+# Chat discovery working file (tools/find_chats.py): candidate chats with
+# admin contacts — local work in progress, never part of the service state.
+chats_found.csv
+chats_found-*.csv
+chats_shortlist*.csv
+
+# Backup export: a temp file left by an interrupted write (backup/ itself IS
+# tracked — that is the whole point, see docs/backup.md)
+backup/*.tmp
+backup/*/*.tmp
 
 # GitHub Actions state (ветка state, локально не хранится)
 state.json
 
 # analysis results
 analysis_*.json
+analysis_*.md
 
 # HTML reports
 html_reports/
+# Outreach campaign: the plan file is the campaign spec (kept, reviewable),
+# the report is output written by the service on every tick — never committed.
+outreach/report*.csv
+outreach/report*.json
+outreach/manual*.csv
+outreach/topics_rescan*.csv

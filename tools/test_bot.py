@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 from datetime import datetime, timedelta
 
 # Загрузка переменных окружения
-load_dotenv('private.txt')
+load_dotenv(os.environ.get('CHATSUM_ENV_FILE', '/etc/chatsum/chatsum.env'))
 
 # Конфигурация Telegram
 API_ID = int(os.getenv('TELEGRAM_API_ID'))
@@ -329,7 +329,7 @@ async def main():
         except Exception as e:
             print(f"   ⚠️  Не могу получить доступ к каналу: {e}")
             print(f"   💡 Убедитесь что вы являетесь владельцем/админом канала")
-            print(f"   💡 Или закомментируйте TELEGRAM_GROUP_ID в private.txt")
+            print(f"   💡 Или закомментируйте TELEGRAM_GROUP_ID в файле секретов")
     
     print("\n📌 Доступные тестовые команды:")
     print("  /test - загрузить 2 последних сообщения")

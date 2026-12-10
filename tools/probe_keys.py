@@ -27,14 +27,10 @@ except RuntimeError:
 
 from dotenv import load_dotenv
 
-load_dotenv('private.txt', override=False)
+load_dotenv(os.environ.get('CHATSUM_ENV_FILE', '/etc/chatsum/chatsum.env'), override=False)
 
-from chatsum.app import ChatSumBot  # noqa: E402
-from chatsum.config_api import load_google_api_keys  # noqa: E402
-from chatsum.textutil import mask_api_key  # noqa: E402
+import main as bot  # noqa: E402
 from openai import AsyncOpenAI, APIStatusError, AuthenticationError  # noqa: E402
-
-bot = ChatSumBot.from_env()
 
 
 def quota_details(exc):
@@ -97,8 +93,9 @@ async def probe_one(client, model, idx, total):
 
 
 async def amain():
-    keys = load_google_api_keys()
-    model = (bot.GEMINI_DEFAULT_MODEL or '').strip()
+    core = bot.new_core()
+    keys = bot.load_google_api_keys()
+    model = (core.default_model['google'] or '').strip()
     if not keys:
         print("Нет ключей (GOOGLE_API_KEY* / GOOGLE_API_KEYS).")
         return 2
@@ -121,7 +118,7 @@ async def amain():
                 await client.close()
             except Exception:
                 pass
-        line = f"[{i}/{len(keys)}] {mask_api_key(key)} → {verdict}"
+        line = f"[{i}/{len(keys)}] {bot.mask_api_key(key)} → {verdict}"
         print(line, flush=True)
         results.append(verdict)
     ok = sum(1 for r in results if r.startswith('OK'))

@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
-load_dotenv('private.txt', override=False)
+load_dotenv(os.environ.get('CHATSUM_ENV_FILE', '/etc/chatsum/chatsum.env'), override=False)
 
 API_ID = int(os.getenv('TELEGRAM_API_ID'))
 API_HASH = os.getenv('TELEGRAM_API_HASH')

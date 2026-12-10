@@ -1,6 +1,6 @@
-# Model settings, tracked in git. One push to main updates VPS and Actions, no Secrets/Variables change.
+# Model settings, tracked in git. One push to main updates the VPS service, no Secrets/Variables change.
 # File wins over env; env is fallback only.
-# private.txt holds ONLY keys (TELEGRAM_*, GOOGLE_API_KEY*, OPENROUTER_API_KEY*, OPENCODE_GO_API_KEY, NVIDIA_API_KEY, TOKENHARBOR_API_KEY).
+# The secrets file holds the bot token, the Telegram string sessions, the admin ids and the provider keys (TELEGRAM_*, BOT_API_TOKEN, ADMIN_TELEGRAM_SESSION, GUEST_TELEGRAM_SESSION*, USER_READERS, BOT_ADMIN_IDS, GOOGLE_API_KEY*, OPENROUTER_API_KEY*, OPENCODE_GO_API_KEY, NVIDIA_API_KEY, TOKENHARBOR_API_KEY, BOT_ALERT_BOT_TOKEN, BOT_BACKUP_GIT_TOKEN); it is /etc/chatsum/chatsum.env (outside the repo).
 # All MODEL / TEMPERATURE / REASONING_EFFORT / CHUNK_MAX_CHARS live here, per provider.
 # REASONING_EFFORT: none low medium high.
 # LLM_PROVIDER: google | openrouter | opencode | nvidia | tokenharbor (default google).
@@ -17,9 +17,9 @@
 # находится по заголовку, а не по номеру строки.
 
 # ═══ GOOGLE / GEMINI ════════════════════════════════════════════════════════
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=gemini-3.6-flash
 GEMINI_TEMPERATURE=0               # 0 = детерминированный (рекомендуется), 0.3 = вариативный
-GEMINI_REASONING_EFFORT=high     # none low medium high (none — детерминизм, medium — глубже анализ но нестабилен)
+GEMINI_REASONING_EFFORT=medium
 GEMINI_CHUNK_MAX_CHARS=40000      # ~15K токенов входа (в JSON ~2.6 знака на токен)
 
 # ═══ OPENROUTER ═════════════════════════════════════════════════════════════
@@ -52,11 +52,11 @@ OPENROUTER_CHUNK_MAX_CHARS=80000   # ~30K токенов входа; потол�
 # 09:00–13:00 МСК
 OPENCODE_MODEL=glm-5.3-flash
 OPENCODE_TEMPERATURE=0
-OPENCODE_REASONING_EFFORT=low   # low medium high 
+OPENCODE_REASONING_EFFORT=medium
 OPENCODE_CHUNK_MAX_CHARS=100000
 
 # ═══ TOKENHARBOR ════════════════════════════════════════════════════════════
-# Шлюз tokenharbor.ai (OpenAI-совместимый), ключ TOKENHARBOR_API_KEY в private.txt.
+# Шлюз tokenharbor.ai (OpenAI-совместимый), ключ TOKENHARBOR_API_KEY в файле секретов /etc/chatsum/chatsum.env.
 # Модели бесплатного уровня — с суффиксом ':free' (deepseek-v4.1-flash:free,
 # mimo-v2.6-flash:free). Имя без ':free' — платный маршрут.
 # Бесплатный уровень тратит общий запас на 7 дней, дальше 429 (сообщение шлюза);
@@ -84,6 +84,64 @@ NVIDIA_CHUNK_MAX_CHARS=40000
 # Модель внизу — повтор строки модели активного провайдера. Читается
 # последней, поэтому именно она решает, какая модель пойдёт в анализ.
 
+# ─── Оценка времени ожидания ───────────────────────────────────────────────
+# Сейчас 1 (по одной части): параллельные части проверены живьём 14.11 и
+# выключены — параллельно к модели обращаются только разные пользователи
+# (BOT_MAX_CONCURRENT_SUMMARIES). Включать 3 и больше имеет смысл только для
+# платного шлюза, который держит одновременные запросы.
+#
+# Сколько частей (чанков) одного саммари отправлять в модель одновременно.
+# 1 — по одной, с паузой LLM_CHUNK_DELAY_SEC между ними: так считают бесплатные
+# уровни (запросы в минуту, общий запас на ключ). Платная подписка OpenCode GO
+# держит параллельные запросы: 3 части идут одновременно, и длинный чат ждём не
+# втрое дольше, а примерно как одну часть — время определяется самой долгой
+# частью, а не их суммой.
+# Действует на любой провайдер — при переходе на бесплатный уровень верните 1.
+LLM_CHUNK_PARALLEL=1
+
+# Пауза между частями, когда они идут по одной (LLM_CHUNK_PARALLEL=1).
+# 0 — части уходят подряд, ожидание короче; это значение для платного шлюза.
+# Бесплатным уровням нужна пауза (например 10): они считают запросы в минуту, и
+# залп частей подряд выжигает лимит раньше обещанного.
+# При LLM_CHUNK_PARALLEL > 1 пауза не применяется вовсе — её роль играет сам
+# потолок одновременных запросов, поэтому менять её там нечего.
+LLM_CHUNK_DELAY_SEC=0
+
+# Абсолютный предел на ОДИН запрос к модели, секунды. Страховка от «застрял, но
+# молчит»: тайм-аут HTTP-клиента считается на одно чтение и сбрасывается на
+# каждом принятом байте, поэтому шлюз, присылающий по несколько байт в секунду,
+# держит запрос бесконечно (16.11.2026: прогон расписания висел два часа, заказчик
+# не получил ни отчёта, ни ошибки). По истечении срока запрос отменяется, часть
+# помечается ошибкой и уходит в отчёт с пометкой о неполноте; эта же часть не
+# добивается повторно.
+# 600 — по замерам журнала: самые долгие законные запросы 300–350 секунд, то есть
+# запас 1,7×. Заметно меньше ставить нельзя — порвёт длинный ответ на полуслове;
+# заметно больше — растягивает ожидание при зависании шлюза.
+LLM_REQUEST_DEADLINE_SEC=600
+
 LLM_PROVIDER=tokenharbor
 
 TOKENHARBOR_MODEL=deepseek-v4.1-flash:free
+
+# ═══ СЛОТЫ РОЛЕЙ (stage-2: один бот-UI + два аккаунта-читателя) ════════════
+# Запросы админа читает админский аккаунт и модель ниже; всех остальных —
+# гостевой аккаунт. Слоты правит панель админа на живом процессе
+# (adm:main → «Модель и reasoning»). Это значение по умолчанию:
+# админ и гости пока работают на текущей активной модели.
+ADMIN_LLM_PROVIDER=tokenharbor
+ADMIN_MODEL=deepseek-v4.1-flash:free
+GUEST_LLM_PROVIDER=tokenharbor
+GUEST_MODEL=deepseek-v4.1-flash:free
+
+# ═══ ОБЩАЯ РЕЗЕРВНАЯ МОДЕЛЬ ════════════════════════════════════════════════
+# Куда уходит саммари, когда у провайдера слота не осталось НИ ОДНОГО живого
+# ключа: все помечены сухими до срока, который шлюз сам назвал в ответе 429
+# (Token Harbor: «next rolling 7-day period starts on …»). Резерв один для
+# админа и гостей — именно гостям он нужен первым, чтобы не ответить отказом
+# при исчерпанном бесплатном запасе. Пустые значения — резерва нет, поведение
+# прежнее (ошибка провайдера видна как раньше). Правится панелью админа:
+# adm:main → «Модель и reasoning» → «🚑 Резервная модель». Переключение
+# разовое и обратимое: как только у бесплатного ключа наступает названный
+# шлюзом срок, следующее саммари снова идёт на бесплатном.
+LLM_RESERVE_PROVIDER=opencode
+LLM_RESERVE_MODEL=glm-5.3-flash

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Скрипт для получения ID каналов
-Используется для настройки TELEGRAM_GROUP_ID в private.txt
+Используется для настройки TELEGRAM_GROUP_ID в файле секретов
 """
 
 import os
@@ -10,7 +10,7 @@ from telethon import TelegramClient
 from dotenv import load_dotenv
 
 # Загрузка переменных окружения
-load_dotenv('private.txt')
+load_dotenv(os.environ.get('CHATSUM_ENV_FILE', '/etc/chatsum/chatsum.env'))
 
 API_ID = int(os.getenv('TELEGRAM_API_ID'))
 API_HASH = os.getenv('TELEGRAM_API_HASH')
@@ -46,7 +46,7 @@ async def list_channels():
         print("💡 Создайте приватный канал в Telegram и запустите скрипт снова")
     else:
         print()
-        print("💡 Скопируйте нужный ID и добавьте в private.txt:")
+        print("💡 Скопируйте нужный ID и добавьте в файл секретов:")
         print("   TELEGRAM_GROUP_ID=-1001234567890")
         print()
     

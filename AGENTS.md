@@ -1,56 +1,74 @@
 # Project goal
-ChatSum is a Telegram bot (userbot) that produces AI summaries of chats: on owner command and on schedule. One codebase, two runtime modes (exactly one at a time): a long-lived process on VPS (`python3 main.py`) and short-run duty on GitHub Actions (cron `*/11`, leader/standby via the `state` branch).
+ChatSum is a Telegram summarizer service (stage 2): one classic bot (Bot API, aiogram) as the only DM UI for the admin and many guest users, served by a pool of **reader accounts** in one process (the owner's personal account `admin`, the guest reader slot, the other guest slots used by the campaign, and optional per-user accounts from `USER_READERS`). Point of entry: `./venv/bin/python bot_service.py`. The old modes (GitHub Actions duty, VPS userbot) are retired; the analysis core is split between `main.py` (the run layer) and `core/`.
 
 # Solution quality
 - If inputs are missing or contradictory, say so directly.
-- Rely on verifiable primary sources — documents holding first-hand information: official docs, standards, API specifications. When using secondary sources, state their type and origin explicitly.
-- Choose pragmatic solutions grounded in best practices. Prefer soundness and accuracy over ease of implementation.
+- Rely on verifiable primary sources (official docs, standards, API specs); when a source is secondary, name its type and origin.
+- Separate facts and supported conclusions from assumptions and hypotheses, and mark the latter explicitly.
+- Choose pragmatic solutions grounded in best practices; prefer soundness and accuracy over ease of implementation.
 - When alternatives exist, list them with reasoning.
-- Prefer facts and well-supported conclusions. Mark assumptions, hypotheses, and ideas explicitly. No guesswork or speculation.
 
 # Dialogue rules
-- Treat my ideas critically: do not accept them as truth without verification — I may lack expertise.
-- Push back with facts, not opinions. You are not obliged to agree — you are obliged to argue your case.
+- Treat my ideas critically: do not accept them without verification — I may lack expertise.
+- Push back with facts, not opinions; you are not obliged to agree, you are obliged to argue your case.
 - Ask clarifying questions when a request is ambiguous or lacks context.
 
 # Response rules
-- Answer in plain Russian.
-- Explain via goal, reason, and consequence.
-- Avoid jargon, loanwords, and narrow terms. If a term is necessary, define it on first use.
+- Answer first: the verdict in one or two sentences; if the premise is wrong, say so there. A few lines is the norm, one line is a valid answer.
+- Then why, and what it means for the owner: causes, consequences, decisions. The owner leads the project, not the code.
+- If more is truly needed, put the short version first and the rest under «Детали».
+- Do not restate the question or narrate what was read and checked; keep a detail only if the owner must act on it, otherwise drop it.
+- Avoid jargon, loanwords and narrow terms; define a term on first use.
 
 ## Language rules
 - Reason step by step in English.
-- Keep code, identifiers, comments, specs, plans, and audit notes in English. Do not translate them.
+- Keep code, identifiers, comments, specs, plans and audit notes in English; do not translate them.
 - Write the final answer to the user in Russian only.
 
 # Mandatory rules
-- Before starting a session, read `docs/AlgDescription.md` (design and invariants) and `docs/CONTEXT_HANDOFF.md` (live state). Stable knowledge lives only in AlgDescription, current state only in the handoff — do not duplicate between them. Do not update them unless asked.
-- Entry points are thin: `main.py` (~390 lines, VPS) and `run_once.py` (~260 lines, Actions duty); heavy code lives in the `chatsum/` package (largest modules ~1.1–1.4k lines: `llm_service.py`, `analysis.py`, `commands.py`, `summary_core.py`). Use targeted reads (grep, Read with offset/limit) for any module over ~60 KB.
-- Dependencies — `requirements.txt` (telethon, apscheduler, openai, httpx, telegraph, dotenv); reproducible pins in `requirements.lock` (dev: `requirements-dev.lock`). Python >= 3.10, env `./venv`; tests: `./venv/bin/python -m pytest -q tests/` (or legacy `./venv/bin/python tests/test_run_once.py`) — must stay green.
-- For bugfixes, do not refactor "along the way".
-- Secrets (`private.txt`, `telegram_session.txt`, `*.session` — in `.gitignore`) — never commit, print, or display.
-- Prod: the GitHub Actions schedule is disabled (manual duty only, see `.github/workflows/summarize.yml`); pushes to `main` still affect the VPS bot and the next manual run. Runtime edits (`main.py`, `run_once.py`, `chatsum/`, `.github/workflows/`) carry risk — tests must be green after changes.
-- `git commit`, `git push` — only on explicit user request.
+- This is the public snapshot of the service: personal data and the private deployment files (`docs/`, `TERMS.txt`, `READERS.txt`, `EXCLUDED_USERS.txt`, `PRIORITY_USERS.txt`, `backup/`, `outreach/`, `ops/outbox/sent/`) are not part of it. `BOT_CONFIG.txt` is included as a sanitized example. Read `README.md` for the service description and launch.
+- Read files over 60 KB in a targeted way only (Grep, rg by keyword, Read with offset/limit).
+- Dependencies — `requirements.txt` (ranges), dev tools — `requirements-dev.txt` (pytest), the exact installed set — `requirements.lock`. Python >= 3.10, env `./venv`; tests: `./venv/bin/python -m pytest -q tests/test_bot_service.py` (must stay green).
+- Prod is live on VPS: the runtime code is `bot_service.py`, `main.py`, `core/` and `service/`; edits reach the service only after a restart, and tests must be green before it.
+- The retired userbot mode keeps no backward compatibility: the analysis code is free to refactor.
+- Use subagents:
+  - for research across docs and code;
+  - for independent tasks that can run in parallel.
+- Before changing code, load the `code` skill.
 
 # Project layout
 .
-├── main.py                     # Thin VPS entry: builds ChatSumBot and starts it
-├── run_once.py                 # Thin Actions entry: leader/standby, inbox, due tasks, state
-├── chatsum/                    # Package: constants, clients, analysis, publish, duty, commands
-├── tests/
-│   └── test_run_once.py        # Unit tests (735 PASS; pytest or run from repo root)
-├── tools/                      # One-off helpers: gen_session.py, get_channel_id.py, legacy test_bot.py
-├── scripts/                    # sh: setup, start/stop (screen), push_github_secrets, systemd-unit
-├── docs/
-│   ├── AlgDescription.md       # Agent onboarding: algorithm, gate numbers, incidents (read first)
-│   ├── CONTEXT_HANDOFF.md      # Last-session context (live state)
-│   ├── CONFIG_MANAGEMENT.md    # Config formats
-│   └── audit.md                # Context audit (not a source of truth)
-├── .github/workflows/
-│   └── summarize.yml           # Manual duty (schedule disabled), timeout 150, tests step
-├── SCHEDULE.txt                # Slots `chat|HH:MM|limit` (MSK)
-├── PROMPT.txt                  # Summary prompt
-├── EXCLUDED_USERS.txt / PRIORITY_USERS.txt
-├── private.txt.example         # Secrets template (private.txt itself — local only)
-├── requirements.txt / requirements.lock (dev: requirements-dev.txt / -dev.lock)
-└── README.md                   # User docs (setup, both modes)
+├── bot_service.py        # Entry point: process wiring (config, DB, bot, readers, scheduler, loops)
+├── main.py               # Run layer: run_analysis / create_summary and the config loaders
+├── core/                 # Analysis core (shared summarizer): config, llm, generation, summary,
+│                         #   report, render, resume, telegraph, chunk, collect, commands, text,
+│                         #   files, errors
+├── service/
+│   ├── config.py         # Env + BOT_CONFIG settings (reader slots, limits; repr redacts secrets)
+│   ├── db.py, db_*.py    # SQLite/aiosqlite schema and queries (SCHEMA in db_schema.py)
+│   ├── engine.py         # resolve a chat, ensure reader membership, run a summary
+│   ├── runner*.py        # summary execution: role routing, quotas, cap, publication
+│   ├── ui*.py            # aiogram UI: routers, menus, filters, schedules, admin panel (DM only)
+│   ├── publisher.py, inline_publish.py    # delivery seams: Bot API post, inline result
+│   ├── publish*.py       # publication health: error classes, rights, pacing, statuses
+│   ├── outreach.py, outreach_report.py, plan.py, probe.py    # campaign: plan, joins, posts, report
+│   ├── alerts.py, ops.py, daily.py, topup.py, pool.py    # alerts, ops topics, campaign reporting
+│   ├── membership.py, letters.py, guest_talk.py    # joins, admin letters, guest correspondence
+│   ├── payments.py, stars.py    # Stars catalog, payments and ledger
+│   ├── i18n.py, uiformat.py     # User-facing texts (ru/en) and display formatters
+│   └── backup.py, log.py, errors.py, scheduler.py, quota.py, refs.py, mention.py,
+│       htmlsafe.py, restriction.py, records.py, digest.py, share.py, payload.py, period.py
+├── tests/test_bot_service.py    # Unit tests: no network, run from repo root, addressable groups
+├── tools/                # One-off CLI tools: find_chats, make_plan, sessions, ops, backup, probes
+├── scripts/              # setup.sh, telegram-bot-service.service.example (systemd)
+├── .github/workflows/tests.yml    # CI: runs the pytest suite; a red CI blocks a change
+├── assets/               # Tracked images
+├── MODEL_CONFIG.txt      # Provider params, two role slots and the shared reserve model
+├── BOT_CONFIG.txt        # Non-secret service settings (this file wins over the environment)
+├── PROMPT.txt            # Shared summary prompt
+├── LICENSE               # MIT
+├── chatsum.env.example   # Template for /etc/chatsum/chatsum.env (secrets stay outside the repo)
+├── requirements.txt, requirements-dev.txt, requirements.lock
+└── README.md             # User docs (launch section «Запуск: сервис»)
+
+Data: `bot_service.db` (gitignored state); in the private deployment `backup/` (tracked CSV snapshot), `outreach/` and `ops/outbox/` are work directories, `html_reports/` is gitignored output.

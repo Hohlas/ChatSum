@@ -5,7 +5,7 @@ JSON so all three efforts see exactly the same messages and chunking. Prints
 the token breakdown (prompt / completion / thinking / total) per effort and
 saves the markdown summaries for manual comparison.
 
-Usage (from repo root, venv active, private.txt present):
+Usage (from repo root, venv active, secrets file present):
     ./venv/bin/python tools/ab_reasoning_experiment.py [export.json]
 
 No Telegram calls are made: only the Gemini API is used.
@@ -28,10 +28,13 @@ except RuntimeError:
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from chatsum.app import ChatSumBot  # noqa: E402
-from chatsum.chunking import split_messages_by_chars  # noqa: E402
+# main.py no longer reads the secrets file on import (it is a library now):
+# load it here, before the import, so the module-level keys/models see it.
+from dotenv import load_dotenv  # noqa: E402
+load_dotenv(os.environ.get('CHATSUM_ENV_FILE', '/etc/chatsum/chatsum.env'),
+            override=False)
 
-bot = ChatSumBot.from_env()
+import main as bot  # noqa: E402
 
 DEFAULT_EXPORT = 'tests/export_PoN_Holders_🐋_20261008_071945.json'
 EFFORTS = os.environ.get('AB_EFFORTS', 'none,low,medium').split(',')
@@ -60,10 +63,10 @@ def count_topics(text):
     return len(re.findall(r'(?m)^💡', text))
 
 
-def run_effort(loop, effort, model, raw, meta, out_dir):
-    bot.GEMINI_REASONING_EFFORT = effort
-    cfg = bot.get_model_generation_config(model)
-    chunks = split_messages_by_chars(
+def run_effort(loop, core, effort, model, raw, meta, out_dir):
+    core.reasoning_effort['google'] = effort
+    cfg = bot.get_model_generation_config(core, model)
+    chunks = bot.split_messages_by_chars(
         raw, max_chars=cfg['chunk_max_chars'], overlap_chars=cfg['chunk_overlap_chars']
     )
 
@@ -77,6 +80,7 @@ def run_effort(loop, effort, model, raw, meta, out_dir):
             meta.get('chat_id', ''),
             model=model,
             use_reasoning=(effort != 'none'),
+            core=core,
         ))
         usage = usage or {}
         if not usage.get('errors'):
@@ -108,7 +112,8 @@ def run_effort(loop, effort, model, raw, meta, out_dir):
 def main():
     args = sys.argv[1:]
     export = DEFAULT_EXPORT
-    model = bot.GEMINI_DEFAULT_MODEL
+    core = bot.new_core()
+    model = core.default_model['google']
     for a in args:
         if a.startswith('gemini'):
             model = a
@@ -126,7 +131,8 @@ def main():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        results = [run_effort(loop, e, model, raw, meta, out_dir) for e in EFFORTS]
+        results = [run_effort(loop, core, e, model, raw, meta, out_dir)
+                   for e in EFFORTS]
     finally:
         loop.close()
 

@@ -1,0 +1,167 @@
+# systemd unit for ChatSum Bot Service (stage 2: один процесс, один бот-UI,
+# два аккаунта-читателя).
+#
+# ── Секреты (Слой 1): файл вне репозитория + отдельный пользователь ────────
+#
+# Секреты НЕ лежат рядом с кодом. Они живут в /etc/chatsum/chatsum.env
+# (формат KEY=VALUE, шаблон — chatsum.env.example). Файл читает сам systemd от имени
+# root, ещё до понижения прав, поэтому:
+#   * процессу сервиса этот файл читать не нужно;
+#   * человек или ИИ-агент, работающий под другой учёткой, не сможет открыть
+#     его вообще — барьер ставит ядро (права на файл), а не договорённость.
+#
+# Разовая подготовка (от root):
+#   useradd --system --create-home --home-dir /opt/chatsum \
+#           --shell /usr/sbin/nologin chatsum
+#   mkdir -p /etc/chatsum && chmod 750 /etc/chatsum
+#   install -o chatsum -g chatsum -m 600 chatsum.env.example \
+#           /etc/chatsum/chatsum.env
+#   chown -R chatsum:chatsum /opt/chatsum
+#   # окружение проекта поднимает сам сервисный пользователь:
+#   sudo -u chatsum -H /opt/chatsum/scripts/setup.sh
+#   # файла с секретами внутри проекта нет — они идут из юнита.
+#
+# Вариант «код в домашнем каталоге пользователя» (как на боевом сервере,
+# /home/chatsum/git/ChatPrivate). Здесь ProtectHome=read-only из [Service] НЕ
+# подходит: коду нужно писать в рабочий каталог. Дополнительно (от root):
+#   apt install -y acl
+#   setfacl -m u:chatsum:--x /home/chatsum && chmod o-x /home/chatsum  # проход, без чтения
+#   chown -R chatsum:chatsum /home/chatsum/git/ChatPrivate
+#   chmod -R g+rwX /home/chatsum/git/ChatPrivate
+#   find /home/chatsum/git/ChatPrivate -type d -exec chmod g+s {} +  # общая группа
+# и в [Service] убрать ProtectHome, задать
+#   ReadWritePaths=/home/chatsum/git/ChatPrivate
+#   UMask=0002                      # новые файлы — группово-записываемые
+#
+# Установка юнита (от root):
+#   cp scripts/telegram-bot-service.service.example \
+#      /etc/systemd/system/chatsum-bot-service.service
+#   # при необходимости поправьте User/Group/WorkingDirectory/ExecStart
+#   systemctl daemon-reload && systemctl enable --now chatsum-bot-service
+#   journalctl -u chatsum-bot-service -f
+#
+# Проверка, что секрет закрыт (должно напечатать "Permission denied"):
+#   sudo -u ВАШ_ПОЛЬЗОВАТЕЛЬ_АГЕНТА head -c 1 /etc/chatsum/chatsum.env
+#
+# ⚠️ One live session per Telegram account. Make sure the old userbot
+# (python3 main.py / telegram-bot.service) is NOT running on the same
+# admin account, and never open the admin or guest account twice. A stale
+# session_name.session from the old userbot is safe only while nothing
+# connects to it — the service never does.
+#
+# ⚠️ База от stage-1 (чаты с колонкой chat_id в таблице chats) будет
+# пересоздана при старте: продовых данных не было, чаты добавляются заново.
+
+[Unit]
+Description=ChatSum Bot Service (one bot UI + two reader accounts)
+Documentation=https://github.com/Ownerreader/ChatSum
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Отдельный непривилегированный пользователь: код, venv и рабочий каталог
+# принадлежат ему, и он НЕ совпадает с учёткой человека/агента.
+User=chatsum
+Group=chatsum
+WorkingDirectory=/opt/chatsum
+ExecStart=/opt/chatsum/venv/bin/python /opt/chatsum/bot_service.py
+
+# Секреты. systemd читает этот файл от root перед запуском процесса; значения
+# перекрывают Environment=. Отсутствующий или недоступный файл валит запуск
+# с явной ошибкой — это намеренно: без ключей сервис бесполезен.
+EnvironmentFile=/etc/chatsum/chatsum.env
+
+# ── Слой 2 (по желанию): шифрованный секрет ───────────────────────────────
+# Защита от кражи диска/снапшота/резервной копии. Зашифруйте файл и грузите
+# его как credential systemd вместо EnvironmentFile:
+#
+#   systemd-creds encrypt /etc/chatsum/chatsum.env /etc/chatsum/chatsum.env.enc
+#   shred -u /etc/chatsum/chatsum.env
+#
+# затем замените строку EnvironmentFile= выше на две:
+#
+#   LoadCredentialEncrypted=chatsum.env:/etc/chatsum/chatsum.env.enc
+#   ExecStart=/bin/sh -c 'set -a; . "$$CREDENTIALS_DIRECTORY/chatsum.env"; set +a; exec /opt/chatsum/venv/bin/python /opt/chatsum/bot_service.py'
+#
+# Ключ шифрования привязан к машине (TPM 2.0 и/или root-only файл
+# /var/lib/systemd/credential.secret); пароль при старте НЕ спрашивается,
+# расшифровка автоматическая. Отсюда и граница применимости: это защита
+# данных «в покое», а НЕ сервера, на котором у злоумышленника уже есть root —
+# такой может прочитать ключ и расшифровать секрет. Подробности — в README.
+
+# Restart policy: thundering restarts on a dead session are useless
+# (STOP on missing secret), so burst-limited like the userbot unit.
+Restart=always
+RestartSec=15
+StartLimitInterval=200
+StartLimitBurst=5
+
+# ── Остановка без потерь (обязательно) ────────────────────────────────────
+# По SIGTERM сервис сначала дожидается уже начатой работы
+# (BOT_SHUTDOWN_GRACE_SEC: код по умолчанию 300 с, в отслеживаемом
+# BOT_CONFIG.txt — 900 с) и только потом закрывает сессии.
+# Это и саммари, и публикация готового саммари в исходный чат. Без ожидания
+# перезапуск убивает прогон, на который уже потрачены токены и минуты, а гость
+# остаётся с сообщением «Начинаю анализ» и без результата; публикация же
+# грузится по частям, и оборванная на середине оставляет в чужом чате половинку
+# отчёта.
+# systemd по умолчанию ждёт 90 с и затем убивает процесс — этого мало, поэтому:
+TimeoutStopSec=960
+
+# Если юнит уже установлен, это значение добавляют drop-in'ом, а не правкой
+# самого файла в /etc/systemd/system (его перезапишет следующая установка).
+#
+#   sudo systemctl edit chatsum-bot-service
+#
+# Откроется редактор с шаблоном. В нём написано словами: «Anything between here
+# and the comment below will become the contents of the drop-in file», а ниже —
+# строка «Edits below this comment will be discarded». Всё, что под этой строкой,
+# это РАСПЕЧАТКА ТЕКУЩЕГО ЮНИТА с решётками, данная для справки: systemd её не
+# читает и в drop-in она не попадёт. Поэтому две строки вписывают в ВЕРХНЮЮ
+# часть шаблона, до строки «will be discarded»:
+#
+#   [Service]
+#   TimeoutStopSec=960
+#
+# Файл вида `.#override.conf<hex>` рядом с drop-in — это lock-файл редактора
+# (Emacs), пока буфер открыт; после сохранения он исчезает. Если выйти без
+# правок, systemd сообщит «no changes» и ничего не создаст.
+#
+# Без редактора — одна команда, ошибиться негде:
+#
+#   sudo install -d /etc/systemd/system/chatsum-bot-service.service.d
+#   printf '[Service]\nTimeoutStopSec=960\n' | sudo tee \
+#       /etc/systemd/system/chatsum-bot-service.service.d/override.conf
+#   sudo systemctl daemon-reload
+#
+# Проверка, что применилось (должно быть 16min, то есть 960 с, а не 1min 30s):
+#
+#   systemctl show chatsum-bot-service -p TimeoutStopUSec -p DropInPaths
+#
+# В логе ожидание видно строками:
+#   shutdown: waiting for N running summary(ies), up to 900s
+#   shutdown: all running summaries finished
+# (если идёт публикация в исходный чат — в первой строке появится
+#  «... and N publication(s) ...», во второй — «... and publications ...»)
+# Если первая строка есть, а второй нет и сразу начался новый запуск — systemd
+# не дал дождаться: TimeoutStopSec меньше паузы ожидания.
+
+# Environment
+Environment="PYTHONUNBUFFERED=1"
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=chatsum-bot-service
+
+# Security hardening (optional)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/chatsum
+
+[Install]
+WantedBy=multi-user.target

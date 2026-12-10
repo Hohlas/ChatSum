@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Bootstrap окружения ChatSum: venv + зависимости + заготовка private.txt.
+# Bootstrap окружения ChatSum: venv + зависимости + заготовка файла секретов.
 # Идемпотентен: безопасно запускать повторно (чинит битое venv).
-# Дальше: заполните private.txt и смотрите README «Форк за 10 минут».
+# Дальше: установите файл секретов и смотрите README.
+# Секреты живут ВНЕ репозитория — в /etc/chatsum/chatsum.env; их подаёт systemd
+# (см. README «Хранение секретов на сервере»). Внутри проекта файла с секретами нет.
 set -euo pipefail
 cd "$(dirname "$0")/.."   # корень репо (сам скрипт живёт в scripts/)
 
@@ -41,22 +43,22 @@ echo "== 3/4 Зависимости =="
 "$VENV_DIR/bin/python" -c 'import telethon, dotenv; print("✅ зависимости на месте")'
 
 echo "== 4/4 Конфигурация и gh =="
-if [ ! -f private.txt ]; then
-  cp private.txt.example private.txt
-  echo "✅ создан private.txt из примера — ОТРЕДАКТИРУЙТЕ его (ключи)"
+if [ -f /etc/chatsum/chatsum.env ]; then
+  echo "✅ файл секретов найден: /etc/chatsum/chatsum.env"
 else
-  echo "✅ private.txt уже есть (не трогаю)"
+  echo "i️  Файла секретов /etc/chatsum/chatsum.env пока нет. Установите его (от root):"
+  echo "      install -o chatsum -g chatsum -m 600 chatsum.env.example /etc/chatsum/chatsum.env"
+  echo "      sudo nano /etc/chatsum/chatsum.env   # впишите реальные ключи"
 fi
 if command -v gh >/dev/null; then
   echo "✅ gh найден: $(gh --version | head -1)"
 else
-  echo "⚠️  gh не найден — нужен только для GitHub Actions (шаг push_github_secrets.sh)."
-  echo "   Установка: https://cli.github.com/ , затем: gh auth login"
+  echo "ℹ️  gh не найден — для сервиса он не нужен (Actions-режим выведен из эксплуатации)."
 fi
 
 echo ""
 echo "Готово. Дальше:"
-echo "  1. Заполните private.txt (Telegram API + Google ключи)"
-echo "  2. VPS-профиль:  ./$VENV_DIR/bin/python main.py"
-echo "  3. Actions-сессия: ./$VENV_DIR/bin/python tools/gen_session.py   (попросит код из Telegram)"
-echo "  4. Секреты в GitHub: ./scripts/push_github_secrets.sh"
+echo "  1. Заполните /etc/chatsum/chatsum.env (Telegram API + ключи провайдера + " \
+     "ADMIN/GUEST_TELEGRAM_SESSION + BOT_API_TOKEN)"
+echo "  2. Сгенерируйте строковые сессии читателей: ./$VENV_DIR/bin/python tools/gen_reserve_session.py"
+echo "  3. Запустите сервис: ./$VENV_DIR/bin/python bot_service.py"
