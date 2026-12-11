@@ -551,24 +551,29 @@ JOIN_RETRY_HOURS = 1.0
 
 # The campaign's minimum for a post. One number serves both ends — how big a
 # post may be and how much must accumulate before one is worth making: a digest
-# is only posted when at least HALF of that ceiling has really arrived since the
-# last post, because a 10-message digest of a quiet chat shows nothing, while a
-# finished digest is what the whole campaign exists to demonstrate.
+# goes out only when the window is FULL, i.e. the newest W messages are all
+# newer than the previous post (`count_new` asks exactly that question), because
+# a 10-message digest of a quiet chat shows nothing while a finished digest is
+# what the whole campaign exists to demonstrate. (Before 21.11.2026 the bar was
+# HALF the ceiling; the code below has compared against the full window since
+# the window became one number — `outreach dispatch skipped … new=93 need=200`
+# is that comparison in the log.)
 #
 # The number comes from the panel («Потолок сообщений (вся кампания)», a hard
 # campaign-wide limit) and, while it is not set, from the chat's own `max_messages`
-# in the panel — see `window_size`. With the owner's 200 that means: a digest of
-# messages per post, at least 125 new messages before one goes out. Below the bar
-# the round is postponed to the next cadence slot and nothing is spent (no
-# tokens: the check is one read); in a chat that yields 125-250 new messages a
-# round, those are exactly what the post covers.
+# in the panel — see `window_size`. With the owner's 200 that means: a post
+# summarises 200 messages, and a post happens only once 200 new messages have
+# arrived since the previous one. Below the bar the round is postponed to the
+# next cadence slot and nothing is spent (no tokens: the check is one read). A
+# chat busier than the window posts the newest 200 and drops the older new ones
+# — they are what the next post's window will not reach back to.
 #
 # The owner's rule (20.11.2026): «реже, но содержательнее». A third produced
-# 83-message digests that read like a chat log; a half makes the post a
+# 83-message digests that read like a chat log; a full window makes the post a
 # summary of a real conversation. The cost is a longer wait in quiet chats.
 #
 # Only a COUNT window gets this rule. A time window cannot grow on its own: a
-# chat with 10 messages a day would miss a daily bar of 125 for ever, so a time
+# chat with 10 messages a day would miss a daily bar of 200 for ever, so a time
 # window keeps the plain cadence (docs/chat_select.md).
 # The window of one campaign post, used when neither the panel nor the plan
 # names a number (owner's rule, 21.11.2026).
