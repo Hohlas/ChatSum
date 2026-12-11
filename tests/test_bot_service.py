@@ -2618,8 +2618,12 @@ async def _guest_joins():
         # What the owner hears without opening the panel: only a dead end the
         # guest cannot fix himself. A mistyped name, a waiting request and the
         # same failure tapped twice stay in the list (variant 2, 20.11.2026).
+        # `unresolved` left this group on 11.12.2026: since the picker offers
+        # private chats too, an id the reader cannot open is the ordinary answer
+        # to a private pick, and the same message carries the fix (the invite
+        # link) — the row stays in the panel, the push does not happen.
         check('guest joins: only a dead end the guest cannot fix is a notice',
-              ui_mod.guest_failure_needs_notice('failed', 'unresolved')
+              not ui_mod.guest_failure_needs_notice('failed', 'unresolved')
               and ui_mod.guest_failure_needs_notice(
                   'failed', 'resolve:invite_expired')
               and ui_mod.guest_failure_needs_notice(
@@ -2628,11 +2632,14 @@ async def _guest_joins():
                   'failed', 'resolve:username_not_found')
               and not ui_mod.guest_failure_needs_notice('pending', 'unresolved')
               and not ui_mod.guest_failure_needs_notice('joined', None))
+        check('guest joins: a private pick is in the panel, and self-fixable',
+              'unresolved' in ui_mod.GUEST_SELF_FIXABLE
+              and not ui_mod.guest_failure_needs_notice('failed', 'unresolved'))
         check('guest joins: the notice is once per outcome, not per tap',
-              ui_mod.guest_failure_needs_notice('failed', 'unresolved',
+              ui_mod.guest_failure_needs_notice('failed', 'resolve:invite_expired',
                                                 previous='joined')
               and not ui_mod.guest_failure_needs_notice(
-                  'failed', 'unresolved', previous='failed'))
+                  'failed', 'resolve:invite_expired', previous='failed'))
         check('guest joins: the row reports its previous state',
               await db.upsert_guest_join(82, 'guest', '-100999', 'failed',
                                          reason='unresolved',
@@ -2664,8 +2671,10 @@ async def _guest_joins():
               notify_bot.sent)
 
         # End to end through the add itself: an id the reader cannot resolve is
-        # a dead end, so the owner hears about it once — a second tap with the
-        # same reference is not news.
+        # the ORDINARY answer to a private pick from the list (11.12.2026), and
+        # the same answer carries the fix (the invite link), so the owner gets
+        # the panel row and NOT a push. A dead end that stays pushed is covered
+        # above by the join refusal (`too_many_channels`).
         class _BlindReader:
             async def get_entity(self, ref):
                 raise ValueError('Could not find the input entity')
@@ -2690,24 +2699,23 @@ async def _guest_joins():
         row_id, awaiting = await ui_mod._add_chat(
             OPS.channel, ALERTS.service, add_message, db, cfg, _AddUser(), {'guest': _BlindReader()},
             None, 'guest', title='Соседи', chat_id=-100998, publish_cache=PUBLISH.cache)
-        # The line names the account that could not get in: «войти не удалось»
-        # without it makes the owner guess which account to fix (24.11.2026).
-        expected = i18n.t('guest_alert.join_failed', who='@example_zhora',
-                          chat='Соседи', account='guest',
-                          why=i18n.t('admin.guests_why_unresolved'))
-        check('guest joins: the failed add reports itself to the owner',
-              row_id is None and awaiting is True
-              and (77, expected) in notify_bot.sent, notify_bot.sent)
+        check('guest joins: a private pick answers without pushing',
+              row_id is None and awaiting is True and notify_bot.sent == [],
+              notify_bot.sent)
         check('guest joins: the guest is answered as before',
               any(i18n.t('add.id_unresolved', label='Соседи')
                   in text for text in add_message.answers),
               add_message.answers)
+        check('guest joins: the unanswered pick is still a panel row',
+              '-100998' in [row['ref'] for row in await db.list_guest_joins(
+                  ('pending', 'failed', 'gave_up'))],
+              [row['ref'] for row in await db.list_guest_joins()])
         notify_bot.sent.clear()
         await ui_mod._add_chat(
             OPS.channel, ALERTS.service, _AddMessage(notify_bot), db, cfg, _AddUser(),
             {'guest': _BlindReader()}, None, 'guest', title='Соседи',
             chat_id=-100998, publish_cache=PUBLISH.cache)
-        check('guest joins: the same dead end tapped again stays quiet',
+        check('guest joins: the same pick tapped again stays quiet',
               notify_bot.sent == [], notify_bot.sent)
         await db._db.execute("DELETE FROM guest_joins WHERE ref = '-100998'")
         await db._db.commit()
@@ -12171,6 +12179,13 @@ class _FakeState:
     async def set_state(self, state):
         self.state = state
 
+    async def get_state(self):
+        # The real FSMContext answers with the state STRING (or None), while
+        # `set_state` accepts a `State` object as well. The cancel handler asks
+        # which screen the press left, so the double answers like the real one
+        # instead of being more permissive.
+        return getattr(self.state, 'state', self.state)
+
     async def update_data(self, **kwargs):
         self.data.update(kwargs)
 
@@ -13906,12 +13921,30 @@ async def _onboarding_first_screen():
                       if h.callback.__name__ == 'on_cancel_reply')
         cancelled = _TextMsg('Отмена', 21)
         cancel_state = _FakeState()
+        await cancel_state.set_state(ui_mod.UI.waiting_chat_ref)
         await cancel(cancelled, cancel_state)
         check('onboarding: cancel leaves the menu, not an empty screen',
               any('Отменено' in (text or '') for text in cancelled.answered)
               and any('Главное меню' in (text or '')
                       for text in cancelled.answered)
               and cancel_state.state is None, cancelled.answered)
+        # The refusal must be readable in the journal: «arrived at the connect
+        # screen and pressed Отмена» and «pressed nothing at all» are two
+        # different funnel numbers, and a reply-key press used to leave no row.
+        events = await db.list_events(50, 0, 21)
+        check('onboarding: the cancel is journaled as a refusal',
+              any(row['kind'] == 'add_chat'
+                  and (row['detail'] or '') == 'state=cancelled'
+                  for row in events),
+              [dict(row) for row in events])
+        # «Отмена» outside the form is a stray word, not a drop-off: it must
+        # not turn an idle person into a refusal.
+        stray = _TextMsg('Отмена', 22)
+        await cancel(stray, _FakeState())
+        check('onboarding: a cancel outside the form is not a drop-off',
+              not any(row['kind'] == 'add_chat'
+                      for row in await db.list_events(50, 0, 22)),
+              [dict(row) for row in await db.list_events(50, 0, 22)])
 
         # A stray text is a signal, not silence: a short route with the sample
         # and the menu. The sender is not registered by the text itself.
@@ -14860,9 +14893,11 @@ def test_ui_helpers():
     check('ui: by default the picker carries no menu button',
           rows == [['👥 Подключить группу'], ['📢 Подключить канал'],
                    ['❌ Отмена']], rows)
-    check('ui: the picker offers only chats with a public address',
-          chat_picker_kb().keyboard[0][0].request_chat.chat_has_username is True
-          and chat_picker_kb().keyboard[1][0].request_chat.chat_has_username is True,
+    check('ui: the picker takes every chat, private ones included',
+          chat_picker_kb().keyboard[0][0].request_chat.chat_has_username is None
+          and chat_picker_kb().keyboard[1][0].request_chat.chat_has_username is None
+          and chat_picker_kb().keyboard[0][0].request_chat.request_username is True
+          and chat_picker_kb().keyboard[0][0].request_chat.request_title is True,
           [getattr(row[0].request_chat, 'chat_has_username', None)
            for row in chat_picker_kb().keyboard[:2]])
     # A novice gets one key: a channel is not what he should try first.
@@ -21017,6 +21052,44 @@ async def _screen_trail():
         await db.set_plan(8, 'blocked')
         check('trail: a blocked plan leaves the onboarding funnel',
               await db.count_start_only_users() == 0)
+
+        # The refusal, told apart from the silence: a cancel press on the
+        # connect screen is now a journal row of its own (`add_chat`,
+        # `state=cancelled`), so the two starters above stay the «pressed
+        # nothing» number while this one is the «left the connect screen» one.
+        await db.upsert_user(9, 'refused', signup_messages=100)
+        await db.log_event(9, 'start', now='2026-11-14T07:00:00+00:00')
+        await db.log_event(9, 'add_chat', 'state=cancelled',
+                           now='2026-11-14T07:01:00+00:00')
+        check('trail: a cancel on the connect screen is a refusal, not silence',
+              await db.count_start_cancel_users() == 1
+              and await db.count_start_only_users() == 0,
+              await db.count_start_cancel_users())
+        # A second cancel is the same person, not a second refusal.
+        await db.log_event(9, 'add_chat', 'state=cancelled',
+                           now='2026-11-14T07:02:00+00:00')
+        check('trail: the refusal count is per person, not per press',
+              await db.count_start_cancel_users() == 1,
+              await db.count_start_cancel_users())
+        # A real connect after the cancel means he got past onboarding: the
+        # refusal count is a funnel, not a tap counter.
+        await db.log_event(9, 'add_chat', 'Some Chat state=joined',
+                           now='2026-11-14T07:05:00+00:00')
+        check('trail: a connect after the cancel leaves the refusal count',
+              await db.count_start_cancel_users() == 0
+              and await db.count_start_only_users() == 0,
+              await db.count_start_cancel_users())
+        await db.upsert_user(10, 'blocked_refusal', signup_messages=100)
+        await db.log_event(10, 'start', now='2026-11-14T07:10:00+00:00')
+        await db.log_event(10, 'add_chat', 'state=cancelled',
+                           now='2026-11-14T07:11:00+00:00')
+        check('trail: a refusal counts before the plan moves',
+              await db.count_start_cancel_users() == 1,
+              await db.count_start_cancel_users())
+        await db.set_plan(10, 'blocked')
+        check('trail: a blocked plan leaves the refusal count too',
+              await db.count_start_cancel_users() == 0,
+              await db.count_start_cancel_users())
         check('trail: rows untouched since the cutoff are pruned',
               await db.prune_nav('2026-11-14T05:04:00+00:00') == 1,
               await db.list_nav(7))

@@ -150,13 +150,20 @@ def chat_picker_kb(channels: bool = True) -> ReplyKeyboardMarkup:
     """Picking a chat replaces the menu keyboard, so this one carries «Меню»
     too and stays persistent (it cannot be collapsed by accident).
 
-    Both requests ask for chats WITH a public address (`chat_has_username`):
-    the Bot API hands over only a number, and the reader account can open a
-    chat by that number only if it already knows it. A public name is a key any
-    account can resolve — so the picker no longer offers a private chat that
-    was guaranteed to fail right after the selection (the «⏳ choosing… —
-    private chat, send an invite link» dead end, 24.11.2026). A private chat is
-    connected by its invite link, which the screen's text says.
+    Both requests take every chat the person is in: the `chat_has_username`
+    filter (a public address only) is gone (11.12.2026). It was there to keep a
+    pick from promising a connect that cannot be made — the Bot API hands over
+    just a number, and the reader account can open a number only if it already
+    knows the chat (24.11.2026). But an empty list promises even less: a person
+    with ordinary private groups had nothing to choose. A private pick is not a
+    dead end either — the handler answers with «send its invite link» and the
+    recipe (`add.id_unresolved`), which is exactly the fix needed, and it still
+    connects right away when the chat IS open to us: a public name, an entity
+    the reader already knows, or one another reader account reads.
+
+    The title is requested too (`request_title`): a private chat is named in
+    the answer and in the panel's guest list by it, while the numeric id alone
+    is unreadable for the owner.
 
     `channels=False` hides «📢 Подключить канал»: a novice is looking for one
     chat to try the service on, and two almost identical grey keys are a choice
@@ -165,13 +172,11 @@ def chat_picker_kb(channels: bool = True) -> ReplyKeyboardMarkup:
     rows = [[KeyboardButton(text=t("add.picker_group"),
                             request_chat=KeyboardButtonRequestChat(
                                 request_id=1, chat_is_channel=False,
-                                chat_has_username=True,
                                 request_username=True, request_title=True))]]
     if channels:
         rows.append([KeyboardButton(text=t("add.picker_channel"),
                                     request_chat=KeyboardButtonRequestChat(
                                         request_id=2, chat_is_channel=True,
-                                        chat_has_username=True,
                                         request_username=True, request_title=True))])
     else:
         # A novice gets one more key here: «👀 Образец саммари 👀». It is the

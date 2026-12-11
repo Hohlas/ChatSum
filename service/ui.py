@@ -547,11 +547,22 @@ def build_router(cfg, db, readers, scheduler=None, *,
         The add screen carries a reply keyboard; cancelling removes it. Without
         the menu line that followed, the only way back was the client's bot-menu
         button, which most people never find.
+
+        A press that LEFT the add form is written to the journal (`add_chat`,
+        `state=cancelled`): a reply-key press used to land only in the screen
+        trail, so a newcomer's REFUSAL («arrived at the connect screen and
+        pressed Отмена») looked in the journal exactly like silence («pressed
+        nothing at all») — the panel's own funnel could not tell them apart
+        (11.12.2026). The state decides: «Отмена» typed outside the form is a
+        stray word, not a drop-off.
         """
+        was_picking = await state.get_state() == UI.waiting_chat_ref.state
         await state.clear()
         user = message.from_user
         row, is_admin, _may_enter, _reason = await register_and_check(
             alert_service, db, cfg, user)
+        if was_picking:
+            await _rec(db, user.id, "add_chat", "state=cancelled")
         await message.answer(t("common.cancelled"),
                              reply_markup=ReplyKeyboardRemove())
         await message.answer(t("menu.title"),
@@ -3892,6 +3903,7 @@ def build_router(cfg, db, readers, scheduler=None, *,
             completion=_fmt_int(tok_all['completion_tokens']),
             errors=_fmt_int(tok_all['errors']), events=await db.count_events(),
             idle=await db.count_start_only_users(),
+            cancelled=await db.count_start_cancel_users(),
             stars_paid=_fmt_int(stars['paid']),
             stars_refunded=_fmt_int(stars['refunded']),
             stars_balance=stars_balance,

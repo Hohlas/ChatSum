@@ -290,6 +290,11 @@ class JournalQueries:
         with no events at all (added by the admin, never opened the bot) is a
         different case and is left out, and so is a blocked plan: such an
         account cannot use the bot anymore and only inflates the funnel.
+
+        The SILENCE of the funnel: the two starters who did act are counted by
+        `count_start_cancel_users` (left the connect screen) and by the ordinary
+        counters. A cancel press is an action only since 11.12.2026 — before, a
+        reply-key press wrote no journal row and both cases looked alike here.
         """
         cur = await self._db.execute(
             """
@@ -301,6 +306,42 @@ class JournalQueries:
               AND NOT EXISTS (SELECT 1 FROM events e
                                 WHERE e.tg_user_id = u.tg_user_id
                                   AND e.kind NOT IN ('start', 'register', 'alert'))
+            """)
+        row = await cur.fetchone()
+        return int(row["n"]) if row else 0
+
+    async def count_start_cancel_users(self) -> int:
+        """Users who left the connect screen and did nothing else (a refusal).
+
+        The counterpart of `count_start_only_users`: that one counts SILENCE
+        («нажал /start и всё»), this one the REFUSAL («нажал /start, увидел
+        подключение чата и вышел по «❌ Отмена»»). Both are users who never got
+        past onboarding; the difference is whether the person acted at all, and
+        it is what the owner asked to see separately (11.12.2026) — the two
+        used to be one number, because a reply-key press left no journal row.
+
+        The cancel is the `add_chat` row with `state=cancelled` (written by
+        `ui.on_cancel_reply` when the press left the add form, not by a stray
+        word typed in the menu). Anything else — a connected chat, a typed
+        reference, a summary — takes the user out of this count, so it stays a
+        measure of the funnel and not of a single tap.
+        """
+        cur = await self._db.execute(
+            """
+            SELECT COUNT(*) AS n FROM users u
+            WHERE NOT u.is_admin AND u.plan != 'blocked'
+              AND EXISTS (SELECT 1 FROM events e
+                            WHERE e.tg_user_id = u.tg_user_id
+                              AND e.kind = 'start')
+              AND EXISTS (SELECT 1 FROM events e
+                            WHERE e.tg_user_id = u.tg_user_id
+                              AND e.kind = 'add_chat'
+                              AND e.detail LIKE '%state=cancelled%')
+              AND NOT EXISTS (SELECT 1 FROM events e
+                                WHERE e.tg_user_id = u.tg_user_id
+                                  AND e.kind NOT IN ('start', 'register', 'alert')
+                                  AND NOT (e.kind = 'add_chat'
+                                           AND e.detail LIKE '%state=cancelled%'))
             """)
         row = await cur.fetchone()
         return int(row["n"]) if row else 0

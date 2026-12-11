@@ -333,8 +333,16 @@ def _guest_link(row) -> str:
 # it is pushed to «Гости» and to the alert channel (22.11.2026: a join
 # refusal used to stay silent — the owner learned about it only by opening the
 # panel, and for the panel's own «чат для гостей» not even that).
+#
+# `unresolved` joined this list on 11.12.2026, when the picker stopped hiding
+# private chats: an id the reader cannot open is now the ORDINARY answer to a
+# private pick, and the person is told the fix in the same message (send the
+# invite link, `add.id_unresolved`). Pushing that to the owner would turn a
+# step of the flow into a queue of «problems» — the row stays in the panel's
+# list as the signal of what guests are trying to connect, the push does not
+# happen. A public pick whose username failed is the same kind of fixable.
 GUEST_SELF_FIXABLE = ("resolve:username_not_found", "resolve:username_invalid",
-                      "bad_ref")
+                      "bad_ref", "unresolved")
 
 
 def guest_failure_needs_notice(state, reason, previous=None) -> bool:
