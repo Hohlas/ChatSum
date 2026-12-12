@@ -5625,6 +5625,129 @@ async def _probe_reask():
         _drop_db(path)
 
 
+async def _probe_accounting():
+    """Campaign probes spend allowance too — the panel must see it.
+
+    `probe_chat` and `score_tick` ask the model on every chat the arithmetic
+    has not refused. Those requests used to leave no row in `token_usage`, so
+    the panel showed only summaries and understated the campaign's share of the
+    weekly free tier (12.12.2026).
+    """
+    path = DB_PATH + '.probeacct'
+    _drop_db(path)
+    db = await Database(path).connect()
+    cfg = Config.from_env({})
+    owner = 2000000001
+    cfg.outreach_owner_id = owner
+    original_execute = bot.execute_gemini_request
+    watched = ("join_tick", "verify_tick", "dispatch_tick", "leave_tick",
+               "presence_tick", "contacts_tick", "replies_tick", "ask_model")
+    originals = {name: getattr(outreach_mod, name) for name in watched}
+
+    def spend_response(text, prompt, completion, total):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content=text))],
+            usage=SimpleNamespace(prompt_tokens=prompt,
+                                  completion_tokens=completion,
+                                  total_tokens=total))
+
+    try:
+        async def spend(core, params, notify=None, provider=None):
+            return spend_response('да', 30, 12, 42)
+
+        bot.execute_gemini_request = spend
+        sink = {}
+        text = await outreach_mod.ask_model(BOT_CORE, 'вопрос',
+                                            usage_sink=sink)
+        check('probe accounting: the counters come from the provider',
+              text == 'да' and sink == {'prompt_tokens': 30,
+                                        'completion_tokens': 12,
+                                        'total_tokens': 42}, (text, sink))
+        # One retry of the same prompt reuses the caller's sink: the costs add.
+        await outreach_mod.ask_model(BOT_CORE, 'вопрос', usage_sink=sink)
+        check('probe accounting: a retry adds to the same sink',
+              sink['total_tokens'] == 84, sink)
+
+        async def no_usage(core, params, notify=None, provider=None):
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content='да'))])
+
+        bot.execute_gemini_request = no_usage
+        untouched = {}
+        await outreach_mod.ask_model(BOT_CORE, 'вопрос', usage_sink=untouched)
+        check('probe accounting: an answer without usage writes nothing',
+              untouched == {}, untouched)
+
+        bot.execute_gemini_request = spend
+        ask = outreach_mod.probe_asker(BOT_CORE, db, cfg)
+        first = await ask('вопрос', 10)
+        row = await db.get_token_usage(tg_user_id=owner, day=quota.day_key())
+        check('probe accounting: the spend is booked under the campaign owner',
+              first == 'да' and row['total_tokens'] == 42
+              and row['prompt_tokens'] == 30 and row['runs'] == 0, row)
+        await ask('вопрос')
+        row = await db.get_token_usage(tg_user_id=owner, day=quota.day_key())
+        check('probe accounting: a second probe adds to the same day',
+              row['total_tokens'] == 84 and row['runs'] == 0, row)
+
+        # Bookkeeping must never cost the campaign its answer.
+        class _BrokenDb:
+            async def add_token_usage(self, *args, **kwargs):
+                raise RuntimeError('db down')
+
+        broken = outreach_mod.probe_asker(BOT_CORE, _BrokenDb(), cfg)
+        check('probe accounting: a failed write does not lose the answer',
+              await broken('вопрос') == 'да')
+
+        # The pass builds its ask through the recording factory: the probe a
+        # tick makes lands in the same row.
+        async def fake_ask_model(core, prompt, max_tokens=None,
+                                 usage_sink=None):
+            if usage_sink is not None:
+                for name, value in (('prompt_tokens', 5),
+                                    ('completion_tokens', 1),
+                                    ('total_tokens', 6)):
+                    usage_sink[name] = usage_sink.get(name, 0) + value
+            return ''
+
+        def stub(name, result, probe=False):
+            real = getattr(outreach_mod, name + "_tick")
+
+            async def inner(*args, **kwargs):
+                if probe:
+                    await kwargs["ask"]("вопрос")
+                return result
+            return _mirrors(real, inner)
+
+        outreach_mod.ask_model = fake_ask_model
+        outreach_mod.join_tick = stub("join", {"joined": 0, "failed": 0,
+                                               "reason": None})
+        outreach_mod.verify_tick = stub("verify", {
+            "checked": 0, "joined": 0, "blocked": 0, "waiting": 0,
+            "rejected": 0, "reason": None}, probe=True)
+        outreach_mod.leave_tick = stub("leave", {"left": 0})
+        outreach_mod.presence_tick = stub("presence", {"gone": 0})
+        outreach_mod.contacts_tick = stub("contacts", {"contacts": 0})
+        outreach_mod.replies_tick = stub("replies", {"reported": 0})
+        outreach_mod.dispatch_tick = stub("dispatch", {
+            "posted": 0, "failed": 0, "blocked": 0, "skipped": 0,
+            "reason": None})
+        tick = await outreach_mod.campaign_tick(
+            BOT_CORE, OUTREACH.state, OPS.channel, ALERTS.service,
+            RUNNER.state, cfg, db, object(), {"guest": SimpleNamespace()},
+            publish_cache=PUBLISH.cache, inline_cache=INLINE.cache)
+        row = await db.get_token_usage(tg_user_id=owner, day=quota.day_key())
+        check('probe accounting: a probe made inside the pass is booked',
+              tick["paused"] is False and row['total_tokens'] == 90, row)
+    finally:
+        bot.execute_gemini_request = original_execute
+        for name, saved in originals.items():
+            setattr(outreach_mod, name, saved)
+        await db.close()
+        _drop_db(path)
+
+
 async def _pool_pending_is_per_account():
     """A pass of one account must not close another account's join request.
 
@@ -23975,6 +24098,7 @@ TEST_SEQUENCE = (
     _joined_report,
     _joined_report_delta,
     _probe_reask,
+    _probe_accounting,
     _pool_pending_is_per_account,
     _stale_reader_is_not_rejoined,
     _topic_choice,

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import asyncio
 import csv
-import functools
 import hashlib
 import json
 import os
@@ -841,7 +840,7 @@ async def campaign_tick(core, outreach_state, ops_channel, alert_service, runner
                 "left": 0, "gone": 0, "replies": 0, "posted": 0, "blocked": 0,
                 "skipped": 0, "reason": "paused"}
     joined = await join_tick(outreach_state, alert_service, cfg, db, readers, engine_state=engine_state)
-    ask = functools.partial(ask_model, core)
+    ask = probe_asker(core, db, cfg)
     checked = await verify_tick(outreach_state, cfg, db, readers, ask=ask,
                                 publish_cache=publish_cache)
     left = await leave_tick(outreach_state, cfg, db, readers)
@@ -860,13 +859,19 @@ async def campaign_tick(core, outreach_state, ops_channel, alert_service, runner
             "skipped": posted["skipped"], "reason": posted["reason"]}
 
 
-async def ask_model(core, prompt: str, max_tokens: Optional[int] = None) -> str:
+async def ask_model(core, prompt: str, max_tokens: Optional[int] = None,
+                    usage_sink: Optional[dict] = None) -> str:
     """One short request to the active model, for the ambiguous middle only.
 
     Deliberately small: a few hundred characters of answer, no reasoning
     budget, no retries of its own (`execute_gemini_request` already rotates
     keys and backs off). A failure is a failure of the probe, never of the
     campaign: the caller falls back to its own arithmetic.
+
+    `usage_sink` — a dict that receives the prompt/completion/total counters of
+    this answer, summed into whatever it already holds (a caller may retry the
+    same prompt once). The caller books them: a probe costs real allowance and
+    must not be invisible in `token_usage` (12.12.2026).
     """
     params = {"model": core.current_model,
               "messages": [{"role": "user", "content": prompt}],
@@ -874,10 +879,52 @@ async def ask_model(core, prompt: str, max_tokens: Optional[int] = None) -> str:
               "max_completion_tokens": int(max_tokens or PROBE_MAX_TOKENS)}
     response = await asyncio.wait_for(
         main.execute_gemini_request(core, params), timeout=PROBE_TIMEOUT_SEC)
+    if usage_sink is not None:
+        numbers = getattr(response, "usage", None)
+        if numbers is not None:
+            for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                try:
+                    value = int(getattr(numbers, name, 0) or 0)
+                except (TypeError, ValueError):
+                    value = 0
+                usage_sink[name] = int(usage_sink.get(name, 0) or 0) + value
     choices = getattr(response, "choices", None) or []
     if not choices:
         return ""
     return str(getattr(getattr(choices[0], "message", None), "content", "") or "")
+
+
+def probe_asker(core, db, cfg):
+    """The campaign's model call, with the tokens it spends written down.
+
+    `probe_chat` asks the model about every chat its arithmetic has not already
+    refused, and `score_tick` asks for a digest-fit score: both are real
+    requests against the free allowance. Until 12.12.2026 they left no row in
+    `token_usage`, so the panel showed only summaries and understated what the
+    campaign really costs.
+
+    The row goes under the campaign owner and the same MSK day the runner uses
+    (`quota.day_key`). `runs` stays 0: a probe is a request, not a summary.
+    Accounting is bookkeeping and never breaks the campaign — a failed write is
+    logged and the answer still reaches the probe.
+    """
+    owner_id = int(getattr(cfg, "outreach_owner_id", 0) or 0)
+
+    async def ask(prompt, max_tokens=None):
+        usage = {}
+        answer = await ask_model(core, prompt, max_tokens, usage_sink=usage)
+        if owner_id and usage.get("total_tokens"):
+            try:
+                await db.add_token_usage(
+                    owner_id, quota.day_key(),
+                    int(usage.get("prompt_tokens") or 0),
+                    int(usage.get("completion_tokens") or 0),
+                    int(usage.get("total_tokens") or 0))
+            except Exception as exc:            # noqa: BLE001
+                ev(f"outreach probe accounting failed: {type(exc).__name__}")
+        return answer
+
+    return ask
 
 
 async def probe_chat(client, chat_id: int, ask=None,
@@ -1387,7 +1434,7 @@ async def probe_rescan_tick(core, ops_channel, cfg, db, readers, ask=None) -> Di
                 else None)
     verdict, note = await probe_chat(
         client, int(target["chat_id"]),
-        ask=ask or functools.partial(ask_model, core),
+        ask=ask or probe_asker(core, db, cfg),
         forum_topic_id=topic_id, title=target["title"] or "")
     await db.mark_outreach_probe(target_id, verdict, note)
     if verdict in UNSUITABLE_VERDICTS:
@@ -1477,7 +1524,7 @@ async def probe_reask_tick(core, cfg, db, readers, ask=None) -> Dict[str, Any]:
                 else None)
     verdict, note = await probe_chat(
         client, int(target["chat_id"]),
-        ask=ask or functools.partial(ask_model, core),
+        ask=ask or probe_asker(core, db, cfg),
         forum_topic_id=topic_id, title=target["title"] or "")
     await db.mark_outreach_probe(target_id, verdict, note)
     if verdict in UNSUITABLE_VERDICTS:
