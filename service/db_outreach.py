@@ -14,6 +14,13 @@ from typing import Optional
 from service.db_common import _utcnow_iso
 from service.log import ev
 
+# States in which a target still takes part in the campaign. `detached`,
+# `dropped`, `left` and the verdicts (`rejected`, `blocked`) are already out of
+# the rotation and keep their own meaning — a rule-driven detach must not erase
+# a verdict that a human still reads in the report.
+ROTATING_STATES = ("new", "failed", "pending", "checking", "verify", "gate",
+                   "joined")
+
 
 class OutreachQueries:
     # ── outreach campaigns (docs/chat_select.md, docs/chat_select.md) ─────────────────
@@ -183,6 +190,58 @@ class OutreachQueries:
         """
         cur = await self._db.execute(
             "SELECT ref, username FROM outreach_targets")
+        return await cur.fetchall()
+
+    async def detach_personal_targets(self, owner_id: int) -> int:
+        """Takes the owner's targets out of the campaign for chats he serves himself.
+
+        A manual add already detaches the targets it finds (`add_chat`), and a
+        SCHEDULE is the same statement about a chat («это мой чат»). But a
+        target created or re-linked AFTER the chat was claimed slipped back in:
+        the live case is @example_startup — claimed by hand 17.11.2026,
+        refilled into `wave-2` on 1.12, and posting there beside the owner's
+        Monday schedule. Only rotating states are touched; a verdict and
+        `dropped` keep their meaning. Returns how many targets changed.
+        """
+        marks = ",".join("?" * len(ROTATING_STATES))
+        cur = await self._db.execute(
+            "UPDATE outreach_targets SET join_state = 'detached', "
+            "  next_run_at = NULL, updated_at = ? "
+            "WHERE owner_id = ? AND chat_id IS NOT NULL "
+            f"  AND join_state IN ({marks}) "
+            "  AND (EXISTS (SELECT 1 FROM schedules s "
+            "               WHERE s.owner_id = outreach_targets.owner_id "
+            "                 AND s.chat_id = outreach_targets.chat_id) "
+            "       OR EXISTS (SELECT 1 FROM chats c "
+            "                  WHERE c.owner_id = outreach_targets.owner_id "
+            "                    AND c.chat_id = outreach_targets.chat_id "
+            "                    AND c.campaign IS NULL))",
+            (_utcnow_iso(), int(owner_id), *ROTATING_STATES))
+        changed = max(int(cur.rowcount or 0), 0)
+        await self._db.commit()
+        return changed
+
+    async def personal_chat_refs(self, owner_id: Optional[int] = None) -> list:
+        """Names of chats the service already serves personally.
+
+        Scheduled chats and chats claimed by hand (`chats.campaign IS NULL`).
+        The pool top-up and the daily pool count subtract them exactly as they
+        subtract every campaign chat (`list_outreach_refs`): refilling a
+        campaign with them would re-join a chat the owner serves himself, which
+        is the overlap `detach_personal_targets` exists to stop.
+        """
+        if owner_id is None:
+            sql = ("SELECT username AS ref, username FROM schedules "
+                   "UNION SELECT username AS ref, username FROM chats "
+                   "WHERE campaign IS NULL")
+            args = ()
+        else:
+            sql = ("SELECT username AS ref, username FROM schedules "
+                   "WHERE owner_id = ? "
+                   "UNION SELECT username AS ref, username FROM chats "
+                   "WHERE campaign IS NULL AND owner_id = ?")
+            args = (int(owner_id), int(owner_id))
+        cur = await self._db.execute(sql, args)
         return await cur.fetchall()
 
     async def list_outreach_targets(self, campaign: Optional[str] = None,

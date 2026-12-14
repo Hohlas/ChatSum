@@ -236,10 +236,12 @@ async def run(ops_channel, cfg, db, now: Optional[datetime] = None,
             return {"ran": False, "reason": "recent", "untried": untried,
                     "wait": round(gap_min * 60 - waited, 1)}
     before = plan_size(plan_path)
-    # Everything the service already has, all campaigns: a chat is not «new
-    # material» for the next campaign, and a duplicate row bypasses both the
+    # Everything the service already has, all campaigns — plus the chats the
+    # owner serves himself (a schedule, a chat claimed by hand): a chat is not
+    # «new material» for the campaign, and a duplicate row bypasses both the
     # admin's refusal and the «one account per chat» rule (see `command`).
-    exclude_path = exclusion_file(await db.list_outreach_refs())
+    exclude_path = exclusion_file(
+        await db.list_outreach_refs() + await db.personal_chat_refs())
     try:
         argv = command(cfg, sys.executable, pool, campaign, exclude_path)
         out, err, code = await _execute(argv, launch)

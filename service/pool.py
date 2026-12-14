@@ -107,8 +107,14 @@ async def count(cfg, db, min_online_abs: int = 100) -> Optional[dict]:
         # unknown», and the report says so instead of scaring the owner with a
         # warning about an empty pool.
         return None
-    tried = {ref_key(row["username"]) or ref_key(row["ref"])
-             for row in await db.list_outreach_refs()}
+    # Every chat the service already has: all campaigns (a chat refused by one
+    # is not a discovery of the next) AND the chats the owner serves himself
+    # (a schedule, a chat claimed by hand) — the same set the top-up excludes,
+    # so the number read here and the number the campaign takes cannot differ.
+    rows = await db.list_outreach_refs()
+    rows += await db.personal_chat_refs(
+        int(getattr(cfg, "outreach_owner_id", 0) or 0) or None)
+    tried = {ref_key(row["username"]) or ref_key(row["ref"]) for row in rows}
     tried.discard("")
     # ~2.5 s of regular expressions over eighteen thousand rows: in a thread,
     # so the loop keeps answering Telegram while the number is counted. It runs

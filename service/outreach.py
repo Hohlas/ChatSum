@@ -835,6 +835,16 @@ async def campaign_tick(core, outreach_state, ops_channel, alert_service, runner
     # The panel's overrides are re-read even while paused: the owner changes a
     # value, resumes, and the very next pass uses it.
     await load_runtime(outreach_state, db)
+    # Chats the owner serves himself — a schedule, or a chat claimed by hand —
+    # are out of the campaign, whatever the plan says: a target that entered
+    # AFTER the claim (`add_chat` only detaches the rows it finds then) would
+    # otherwise post beside the owner's own digest. Runs before the pause check:
+    # the state must be right even while the campaign is switched off.
+    owner_id = int(cfg.outreach_owner_id or 0)
+    if owner_id:
+        personal = await db.detach_personal_targets(owner_id)
+        if personal:
+            ev(f"outreach detached personal chats={personal} owner={owner_id}")
     if await paused(db):
         return {"paused": True, "joined": 0, "checked": 0, "rejected": 0,
                 "left": 0, "gone": 0, "replies": 0, "posted": 0, "blocked": 0,

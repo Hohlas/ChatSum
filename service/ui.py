@@ -3768,6 +3768,12 @@ def build_router(cfg, db, readers, scheduler=None, *,
                 uid, chat_id, hhmm, limit_token, username=username, title=title,
                 days=days_value, min_messages=need_value)
             if row_id_new:
+                # A schedule is the owner saying «это мой чат»: exactly like a
+                # manual add, it takes the chat out of the running campaigns.
+                # The campaign's own sweep (`detach_personal_targets`) would
+                # catch it a minute later; doing it here keeps the two paths one
+                # gesture, and the target leaves before the next pass.
+                await db.detach_outreach_target(uid, chat_id)
                 ev(f"schedule added user_id={uid} chat_id={chat_id} "
                    f"hhmm={hhmm} limit={limit_token} days={days_value or '*'}"
                    f" min={need_value or 0}")

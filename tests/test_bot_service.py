@@ -1548,6 +1548,9 @@ async def _topup():
                     {"ref": "@b", "username": "B"},
                     {"ref": "", "username": ""}]
 
+        async def personal_chat_refs(self, owner_id=None):
+            return [{"ref": "@self", "username": "self"}]
+
     calls = []
     excludes = []
 
@@ -1575,7 +1578,7 @@ async def _topup():
           and topup_mod.DAY_KEY not in db.settings,
           (result, db.settings))
     check('topup: the merge is given every chat the service already has',
-          excludes and sorted(excludes[0][1]) == ["a", "b"],
+          excludes and sorted(excludes[0][1]) == ["a", "b", "self"],
           (calls, excludes))
     check('topup: the exclusion file does not outlive the call',
           excludes and not os.path.exists(excludes[0][0]), excludes)
@@ -2548,6 +2551,88 @@ async def _outreach_db():
               refused is not None and len(refused) >= 2, refused)
         os.remove(plan_file)
         os.remove(bad_file)
+    finally:
+        await db.close()
+        _drop_db(path)
+
+
+async def _campaign_skips_personal_chats():
+    """A chat the owner serves himself is out of the campaign.
+
+    A manual add detaches the targets it finds, but a target created AFTER the
+    claim slipped back in — the live case @example_startup: claimed by hand
+    17.11.2026, refilled into a plan on 1.12, and posting beside the owner's own
+    Monday schedule. A schedule is the same statement about a chat, so it
+    detaches too; and the pool top-up must never hand such a chat back.
+    """
+    from service import topup as topup_mod
+
+    path = DB_PATH + '.personal'
+    _drop_db(path)
+    db = await Database(path).connect()
+    try:
+        owner = 4242
+        # The owner already serves two chats himself — one by schedule, one
+        # claimed by hand — BEFORE the campaign ever learns about them. This is
+        # the ordering `add_chat` cannot cover: its detach only sees the targets
+        # that exist at that moment.
+        await db.add_schedule(owner, -101, "07:15", "since",
+                              username="scheduled", title="Расписание")
+        await db.add_chat(owner, -102, "claimed")
+
+        plan = plan_mod.parse_plan({
+            "version": 1, "campaign": "wave-x",
+            "created_at": "2026-12-01T10:00:00+03:00",
+            "tool": {"source": "pool.csv"}, "replace": False,
+            "defaults": {"period": "24h", "first_period": "7d",
+                         "interval_hours": 24, "max_messages": 200},
+            "chats": [
+                {"ref": "@scheduled", "chat_id": -101, "title": "Расписание"},
+                {"ref": "@claimed", "chat_id": -102, "title": "Личный"},
+                {"ref": "@free_chat", "chat_id": -103, "title": "Свободный"},
+                {"ref": "@verdict", "chat_id": -104, "title": "Отложенный"},
+            ]})
+        await db.upsert_outreach_targets(
+            "wave-x", owner, [outreach_mod.target_row(t) for t in plan.chats])
+        by_ref = {t["ref"]: t["id"]
+                  for t in await db.list_outreach_targets(campaign="wave-x")}
+        for ref in ("@scheduled", "@claimed", "@free_chat"):
+            await db.mark_outreach_join(
+                by_ref[ref], "joined", joined_at="2026-12-01T00:00:00",
+                next_run_at="2026-12-01T00:00:00")
+        await db.mark_outreach_join(by_ref["@verdict"], "blocked",
+                                    error="publish_blocked", count=False)
+
+        changed = await db.detach_personal_targets(owner)
+        left = {ref: await db.get_outreach_target(by_ref[ref])
+                for ref in ("@scheduled", "@claimed", "@free_chat", "@verdict")}
+        check('campaign: a scheduled chat leaves the campaign',
+              changed == 2
+              and left["@scheduled"]["join_state"] == "detached"
+              and left["@scheduled"]["next_run_at"] is None,
+              dict(left["@scheduled"]))
+        check('campaign: a chat claimed by hand leaves the campaign',
+              left["@claimed"]["join_state"] == "detached",
+              dict(left["@claimed"]))
+        check('campaign: a free chat stays in the campaign',
+              left["@free_chat"]["join_state"] == "joined", dict(left["@free_chat"]))
+        check('campaign: a verdict is not erased by the rule',
+              left["@verdict"]["join_state"] == "blocked",
+              dict(left["@verdict"]))
+        check('campaign: the sweep is idempotent',
+              await db.detach_personal_targets(owner) == 0)
+
+        refs = {str(row["ref"]).lower()
+                for row in await db.personal_chat_refs(owner)}
+        check('campaign: personal refs name the chats the owner serves',
+              refs == {"scheduled", "claimed"}, refs)
+        excluded = topup_mod.exclusion_file(
+            await db.list_outreach_refs() + await db.personal_chat_refs(owner))
+        with open(excluded, encoding="utf-8") as handle:
+            written = set(handle.read().split())
+        os.remove(excluded)
+        check('campaign: the top-up excludes personal chats too',
+              {"scheduled", "claimed"} <= written, sorted(written))
     finally:
         await db.close()
         _drop_db(path)
@@ -24084,6 +24169,7 @@ TEST_SEQUENCE = (
     test_ui_helpers,
     _db_quota,
     _outreach_db,
+    _campaign_skips_personal_chats,
     _outreach_joins,
     _join_restricted_account,
     _delete_user,
