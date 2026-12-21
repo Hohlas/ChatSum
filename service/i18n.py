@@ -2067,7 +2067,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert.body_guest_pending": (
             "{who}: заявка на «{chat}» ждёт одобрения — аккаунт {reader}."
         ),
-        "alert.body_llm": "Провайдер: {provider} · модель: {model} · ключ: {api_key}.",
+        "alert.body_llm": "Провайдер: {provider} · модель: {model}.",
         "alert.body_crash": "Чат: {chat} · период: {period}.",
         "alert.body_startup": "Слоты без ключа: {slots}.",
         "alert.kind_backup_push_failed": "Копия состояния не ушла на GitHub",
@@ -3939,7 +3939,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "{who}: a request to join «{chat}» is waiting for approval — "
             "account {reader}."
         ),
-        "alert.body_llm": "Provider: {provider} · model: {model} · key: {api_key}.",
+        "alert.body_llm": "Provider: {provider} · model: {model}.",
         "alert.body_crash": "Chat: {chat} · period: {period}.",
         "alert.body_startup": "Slots without a key: {slots}.",
         "alert.kind_backup_push_failed": "The state copy did not reach GitHub",

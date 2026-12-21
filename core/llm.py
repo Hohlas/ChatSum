@@ -251,6 +251,7 @@ async def _report_key_recovery(core, provider, key, index, count, model=''):
         return
     try:
         await core.key_event_hook({'provider': provider, 'key': mask_api_key(key),
+                              'fingerprint': _key_fingerprint(key),
                               'index': index, 'count': count,
                               'reason': 'recovered', 'model': str(model or ''),
                               'error': '', 'dry': dry_key_stats(core, provider),
@@ -279,6 +280,14 @@ async def _report_key_event(core, provider, key, index, count, reason, error='',
     """
     text = ' '.join(str(error or '').split())
     masked = mask_api_key(key)
+    fingerprint = _key_fingerprint(key)
+    redacted = '[redacted]'
+    # The provider's wording may echo the key ("Incorrect API key ..."):
+    # never store it, neither in the error text nor in the raw body. Short
+    # test keys are left alone so replacing one letter cannot mangle the text.
+    secret_key = str(key or '') if len(str(key or '')) > 12 else ''
+    if secret_key:
+        text = text.replace(secret_key, redacted)
     # Headers and status travel with the event so the service can write the
     # provider's raw answer into the journal (28.11.2026: the journal kept
     # only 300 chars of the alert, so the body looked empty).
@@ -294,8 +303,8 @@ async def _report_key_event(core, provider, key, index, count, reason, error='',
         if not raw_body:
             raw_body = str(error_obj)
         # The body may echo the key ("Incorrect API key ..."): never store it.
-        if key:
-            raw_body = raw_body.replace(str(key), masked)
+        if secret_key:
+            raw_body = raw_body.replace(secret_key, redacted)
         raw_body = raw_body[:4000]
     # A named rolling period beats the short Retry-After: the header speaks
     # for the rate window, the body for the weekly allowance (see
@@ -344,6 +353,7 @@ async def _report_key_event(core, provider, key, index, count, reason, error='',
         return
     try:
         await core.key_event_hook({'provider': provider, 'key': masked,
+                              'fingerprint': fingerprint,
                               'index': index, 'count': count,
                               'reason': reason, 'model': str(model or ''),
                               'error': text[:2000], 'dry': stats,
@@ -1282,15 +1292,16 @@ def dry_key_stats(core, provider, now=None):
         until = _key_dry_until(core, provider, key, now)
         if until:
             state = _key_state(core, provider, key) or {}
-            dry.append((until, mask_api_key(key),
+            dry.append((until, mask_api_key(key), _key_fingerprint(key),
                         state.get('basis') or 'provider',
                         state.get('level') or 0))
     dry.sort()
     return {'count': len(dry), 'total': len(keys),
             'next': _format_utc(dry[0][0]) if dry else '',
-            'keys': [{'key': masked, 'until': _format_utc(until),
+            'keys': [{'key': masked, 'fingerprint': fingerprint,
+                      'until': _format_utc(until),
                       'basis': basis, 'level': level}
-                     for until, masked, basis, level in dry]}
+                     for until, masked, fingerprint, basis, level in dry]}
 
 
 def provider_has_live_keys(core, provider):

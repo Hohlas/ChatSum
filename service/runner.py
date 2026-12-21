@@ -1333,9 +1333,7 @@ async def _run_for_owner(core, ops_channel, alert_service, runner_state, cfg, db
                 f"llm_{llm_error_class(error_texts)}", user_id=owner_id,
                 user_label=subject, dedup_key=f"llm:{provider or 'unknown'}",
                 fields={"provider": provider or "?",
-                        "model": usage.get("model") or "?",
-                        "api_key": main.get_active_llm_key_masked(core, provider)
-                                   if provider else "?"},
+                        "model": usage.get("model") or "?"},
                 diagnostics=_diagnostics([
                     ("chat", chat_name),
                     ("chat_id", chat_id),
@@ -1344,8 +1342,6 @@ async def _run_for_owner(core, ops_channel, alert_service, runner_state, cfg, db
                     ("reader", reader_key),
                     ("provider", provider),
                     ("model", usage.get("model")),
-                    ("key", main.get_active_llm_key_masked(core, provider)
-                            if provider else ""),
                     ("errors", len(error_texts)),
                 ]) + "\n\n" + "\n---\n".join(error_texts[:5]))
 

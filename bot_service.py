@@ -421,6 +421,12 @@ async def _run() -> None:
                 ev(f"dry keys save failed: {type(exc).__name__}")
             if reason == "recovered":
                 return
+            # Key values and their fragments never reach the journal or the
+            # alert: only a non-reversible fingerprint identifies a key.
+            key_ref = event.get("fingerprint")
+            if not key_ref and event.get("key"):
+                key_ref = main._key_fingerprint(event.get("key"))
+            key_ref = key_ref or "?"
             # Raw provider answer into the journal, not the alert: the alert's
             # diagnostics are capped at 300 chars, which once hid the body
             # entirely and made a refusal look like an empty response
@@ -428,7 +434,7 @@ async def _run() -> None:
             # the evidence needed when a key keeps coming back.
             try:
                 detail = (
-                    f"llm_key_response api_key={event.get('key') or '?'} "
+                    f"llm_key_response key={key_ref} "
                     f"provider={event.get('provider') or '?'} "
                     f"model={event.get('model') or '?'} "
                     f"position={event.get('index')}/{event.get('count')} "
@@ -454,15 +460,17 @@ async def _run() -> None:
                     if item.get("basis") == "backoff":
                         suffix = f" (quarantine, step " \
                                  f"{int(item.get('level') or 0) + 1})"
-                    lines.append(f"  · {item.get('key')} until "
+                    item_ref = item.get("fingerprint")
+                    if not item_ref and item.get("key"):
+                        item_ref = main._key_fingerprint(item.get("key"))
+                    lines.append(f"  · {item_ref or '?'} until "
                                  f"{item.get('until')}{suffix}")
             lines.append(f"provider response: {event.get('error') or '-'}")
             await alert_service.notify(
                 kind,
-                dedup_key=f"llm_key:{event.get('provider')}:{event.get('key')}",
+                dedup_key=f"llm_key:{event.get('provider')}:{key_ref}",
                 fields={"provider": event.get("provider") or "?",
-                        "model": event.get("model") or "?",
-                        "api_key": event.get("key") or "?"},
+                        "model": event.get("model") or "?"},
                 diagnostics="\n".join(lines))
 
         core.key_event_hook = _key_event

@@ -17513,6 +17513,18 @@ async def _alert_service():
           db.events and db.events[-1][0] == 9 and db.events[-1][1] == 'alert'
           and key in db.events[-1][2], db.events)
 
+    adm_bot.sent.clear()
+    await service.notify('llm_auth', dedup_key='llm:key-test',
+                         fields={'provider': 'p', 'model': 'm',
+                                 'api_key': 'thk_live_secretvalue123456'},
+                         diagnostics='key position: 1/1')
+    check('alerts: api_key never reaches the message or the journal',
+          adm_bot.sent and 'thk_live' not in adm_bot.sent[-1][1]
+          and 'api_key' not in adm_bot.sent[-1][1]
+          and 'api_key=' not in db.events[-1][2]
+          and 'thk_live' not in db.events[-1][2],
+          (adm_bot.sent[-1], db.events[-1]))
+
     # A failure notice about a chat is one screen in the shape the owner asked
     # for (30.11.2026): the chat name with its link, the account that
     # publishes, the class and the reason — no diagnostics block repeating it.
@@ -17815,9 +17827,14 @@ async def _alerts_in_runner():
         check('alerts: the cap numbers and the provider are in the message',
               'урезано' in texts and '20' in texts and '120' in texts
               and 'Провайдер: tokenharbor' in texts, texts)
-        kinds = [event['kind'] for event in await db.list_events(30, 0)]
+        journal = await db.list_events(30, 0)
+        kinds = [event['kind'] for event in journal]
         check('alerts: both signals are journaled',
               kinds.count('alert') == 2 and 'summary_done' in kinds, kinds)
+        check('alerts: the runner\'s LLM alert journals no api_key=',
+              all('api_key=' not in (event['detail'] or '')
+                  for event in journal),
+              [event['detail'] for event in journal if event['kind'] == 'alert'])
     finally:
         engine.run_summary = original
         ALERTS.reset()
@@ -19586,6 +19603,10 @@ async def _summary_key_spread():
               stats['count'] == 1 and stats['total'] == 2
               and stats['next'] == bot._format_utc(weekly_until)
               and stats['keys'][0]['key'] == bot.mask_api_key('a'), stats)
+        check('keys: the event and dry stats carry a non-secret fingerprint',
+              events[0].get('fingerprint') == bot._key_fingerprint('a')
+              and stats['keys'][0].get('fingerprint')
+              == bot._key_fingerprint('a'), events[0])
 
         # The dry key is skipped until that moment, then it is back in the
         # rotation: the mark is not "poisoned until restart".
@@ -19761,7 +19782,11 @@ async def _summary_key_spread():
                                     error_obj=leak_error)
         check('keys: the raw answer never stores the key',
               leak_key not in (events[-1].get('response') or '')
-              and 'bad key' in (events[-1].get('response') or ''),
+              and leak_key not in (events[-1].get('error') or '')
+              and 'bad key' in (events[-1].get('response') or '')
+              and '[redacted]' in (events[-1].get('response') or '')
+              and events[-1].get('fingerprint')
+              == bot._key_fingerprint(leak_key),
               events[-1])
 
         # No named reset: quarantine, and every failed probe doubles the pause.

@@ -168,7 +168,7 @@ BODY_DEFAULTS = {
     "alert.body_join_account": {"reader": "?", "until": "?"},
     "alert.body_guest_joined": {"who": "?", "chat": "?", "reader": "?"},
     "alert.body_guest_pending": {"who": "?", "chat": "?", "reader": "?"},
-    "alert.body_llm": {"provider": "?", "model": "?", "api_key": "?"},
+    "alert.body_llm": {"provider": "?", "model": "?"},
     "alert.body_llm_reserve": {"provider": "?", "model": "?",
                                "from_provider": "?"},
     "alert.body_crash": {"chat": "?", "period": "?"},
@@ -449,8 +449,9 @@ class AlertService:
         detail = kind
         if fields:
             pairs = " ".join(f"{name}={value}" for name, value in
-                             sorted(fields.items()))
-            detail = f"{kind} {pairs}"
+                             sorted(fields.items()) if name != "api_key")
+            if pairs:
+                detail = f"{kind} {pairs}"
         if dedup_key:
             detail += f" key={dedup_key}"
         if failed:
