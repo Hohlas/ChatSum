@@ -80,3 +80,32 @@ BOT_LETTERS_MIN_SCORE=4
 BOT_LETTERS_SILENCE_DAYS=7
 BOT_LETTERS_MAX_ATTEMPTS=2
 BOT_LETTERS_TICK_SEC=60
+
+# ── RAG по архиву чатов (локальные эмбеддинги ONNX) ────────────────────────
+# Фича выключена по умолчанию. Модель и её профиль (идентификатор, вариант
+# ONNX, размерность, лимит токенов, префиксы) живут в MODEL_CONFIG.txt,
+# здесь — каталог файлов, лимиты и флаги доступа.
+BOT_RAG_ENABLED=0
+BOT_RAG_ADMIN_ONLY=1
+BOT_RAG_MODEL_DIR=models/multilingual-e5-small
+# Потоки ONNX Runtime: 1 (максимум 2), чтобы не блокировать цикл Telegram.
+BOT_RAG_THREADS=1
+# Размер батча эмбеддинга (чанков за вызов модели) и пачки индексации.
+BOT_RAG_BATCH_SIZE=16
+BOT_RAG_INDEX_BATCH_SIZE=16
+# Потолок сообщений, собираемых одним заданием индексации.
+BOT_RAG_MAX_INDEX_MESSAGES=2000
+# Геометрия чанка: целевой размер в токенах, максимум сообщений, перехлёст.
+BOT_RAG_CHUNK_TARGET_TOKENS=375
+BOT_RAG_CHUNK_MAX_MESSAGES=20
+BOT_RAG_CHUNK_OVERLAP_MESSAGES=2
+# Поиск: сколько кандидатов берёт каждый луч, сколько чанков идёт в ответ.
+BOT_RAG_LEXICAL_TOP=50
+BOT_RAG_VECTOR_TOP=50
+BOT_RAG_FINAL_CHUNKS=10
+# Расширение контекста: окно соседних сообщений и общий лимит знаков.
+BOT_RAG_CONTEXT_WINDOW=2
+BOT_RAG_MAX_CONTEXT_CHARS=20000
+# Жёсткие лимиты вопроса и ответа.
+BOT_RAG_MAX_QUERY_CHARS=500
+BOT_RAG_MAX_ANSWER_TOKENS=1200

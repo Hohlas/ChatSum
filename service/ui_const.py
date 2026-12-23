@@ -23,7 +23,7 @@ DELIVERY_CHOICES = [
 ]
 
 HELP_SECTIONS = ("addchat", "chatmenu", "topic", "format", "schedule", "priority",
-                 "limits", "share", "mention", "contact")
+                 "limits", "share", "mention", "rag", "contact")
 
 HISTORY_PAGE = 6
 RECENT_LIMIT = 10

@@ -117,7 +117,8 @@ def _ui_source(ui_mod):
              "ui_flow.py", "ui_connect.py",
              "ui_add_chat.py",
              "ui_summary.py",
-             "ui_middleware.py")
+             "ui_middleware.py",
+             "ui_rag.py")
     return "".join(open(_os.path.join(folder, n), encoding="utf-8").read()
                    for n in names if _os.path.exists(_os.path.join(folder, n)))
 from service import outreach as outreach_mod  # noqa: E402
@@ -24126,6 +24127,1169 @@ def test_no_mutable_module_state():
           'ui_module.UiState(' in entry and 'ui_module.STATE' not in entry)
 
 
+
+# ── RAG: config, chunking, embeddings, DB, retrieval, indexing, answers ───
+def test_rag_config():
+    from service import ui_rag
+    from service.config import Config, SERVICE_SETTING_KEYS
+    from core.config import MODEL_CONFIG_FILE
+    from core.generation import load_model_config, save_model_config
+    from service.ui_keyboards import main_menu_kb
+    from service.ui_chats import _chat_settings_kb
+
+    cfg = Config.from_env({}, settings_file='')
+    check('rag config: disabled and admin-only by default',
+          cfg.rag_enabled is False and cfg.rag_admin_only is True
+          and cfg.rag_threads == 1 and cfg.rag_batch_size == 16,
+          (cfg.rag_enabled, cfg.rag_admin_only))
+    cfg2 = Config.from_env({
+        'BOT_RAG_ENABLED': '1', 'BOT_RAG_ADMIN_ONLY': '0',
+        'BOT_RAG_MODEL_DIR': 'x/models', 'BOT_RAG_THREADS': '9',
+        'BOT_RAG_BATCH_SIZE': '4', 'BOT_RAG_MAX_QUERY_CHARS': '120',
+    }, settings_file='')
+    check('rag config: env overrides and hard thread cap',
+          cfg2.rag_enabled and not cfg2.rag_admin_only
+          and cfg2.rag_threads == 2 and cfg2.rag_batch_size == 4
+          and cfg2.rag_max_query_chars == 120 and cfg2.rag_model_dir == 'x/models',
+          cfg2)
+    check('rag config: every tracked key is in the allowlist',
+          all(f'BOT_RAG_{name}' in SERVICE_SETTING_KEYS for name in (
+              'ENABLED', 'ADMIN_ONLY', 'MODEL_DIR', 'THREADS', 'BATCH_SIZE',
+              'LEXICAL_TOP', 'VECTOR_TOP', 'FINAL_CHUNKS')))
+    check('rag config: repr names the feature without secrets',
+          'rag=off' in repr(cfg) and 'rag=on' in repr(cfg2), repr(cfg2))
+
+    work = tempfile.mkdtemp(prefix='chatsum-ragcfg-')
+    try:
+        model_path = os.path.join(work, 'MODEL.txt')
+        with open(model_path, 'w', encoding='utf-8') as handle:
+            handle.write(
+                'LLM_PROVIDER=tokenharbor\nTOKENHARBOR_MODEL=old\n'
+                'RAG_EMBEDDING_MODEL=test/model\n'
+                'RAG_EMBEDDING_REVISION=rev42\n'
+                'RAG_EMBEDDING_ONNX_VARIANT=model_O4.onnx\n'
+                'RAG_EMBEDDING_DIM=384\nRAG_EMBEDDING_MAX_TOKENS=512\n'
+                'RAG_EMBEDDING_QUERY_PREFIX=query:\n'
+                'RAG_EMBEDDING_PASSAGE_PREFIX=passage:\n'
+                'RAG_EMBEDDING_POOLING=mean\nRAG_EMBEDDING_NORMALIZE=1\n'
+                'RAG_CHUNKER_VERSION=7\n')
+        test_core = bot.new_core()
+        load_model_config(test_core, model_path)
+        check('rag config: model profile read from MODEL_CONFIG',
+              test_core.rag_embedding_model == 'test/model'
+              and test_core.rag_embedding_onnx_variant == 'model_O4.onnx'
+              and test_core.rag_embedding_dim == 384
+              and test_core.rag_embedding_max_tokens == 512
+              and test_core.rag_embedding_pooling == 'mean'
+              and test_core.rag_chunker_version == '7',
+              (test_core.rag_embedding_model, test_core.rag_chunker_version))
+        save_model_config(test_core, model_path, 'new-model', False, True,
+                          provider='tokenharbor')
+        with open(model_path, encoding='utf-8') as handle:
+            saved = handle.read()
+        check('rag config: /model rewrite preserves the RAG profile',
+              'RAG_EMBEDDING_MODEL=test/model' in saved
+              and 'RAG_EMBEDDING_ONNX_VARIANT=model_O4.onnx' in saved
+              and 'RAG_CHUNKER_VERSION=7' in saved, saved)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    check('rag config: tracked MODEL_CONFIG.txt carries the profile keys',
+          'RAG_EMBEDDING_MODEL=' in open(MODEL_CONFIG_FILE, encoding='utf-8').read()
+          and 'RAG_EMBEDDING_QUERY_PREFIX=query:' in open(
+              MODEL_CONFIG_FILE, encoding='utf-8').read())
+    check('rag ui: menu button is hidden unless allowed',
+          'rag:ask' not in [b.callback_data for row in main_menu_kb(
+              True).inline_keyboard for b in row]
+          and 'rag:ask' in [b.callback_data for row in main_menu_kb(
+              True, rag=True).inline_keyboard for b in row])
+    check('rag ui: chat settings carry the index action only when enabled',
+          'rag:index:7' not in [b.callback_data for row in _chat_settings_kb(
+              7).inline_keyboard for b in row]
+          and 'rag:index:7' in [b.callback_data for row in _chat_settings_kb(
+              7, rag_enabled=True).inline_keyboard for b in row])
+    check('rag ui: /ask is not added to the global command menu',
+          [name for name, _ in ui_module.MENU_COMMANDS] == [
+              'menu', 'start', 'help', 'language', 'terms', 'paysupport'])
+    check('rag ui: admin-only gate follows the flag and role',
+          not ui_rag.rag_allowed(cfg, 1)
+          and ui_rag.rag_allowed(cfg2, 1)
+          and not ui_rag.rag_allowed(type('C', (), {
+              'rag_enabled': True, 'rag_admin_only': True,
+              'is_admin': lambda self, uid: False})(), 1)
+          and ui_rag.rag_allowed(type('C', (), {
+              'rag_enabled': True, 'rag_admin_only': False,
+              'is_admin': lambda self, uid: False})(), 1))
+
+
+async def test_rag_chunking():
+    from core.rag.chunking import (SourceMessage, chunk_messages,
+                                   message_content_hash)
+    from service.rag_index import normalize_archive_messages
+
+    def msg(mid, text):
+        return SourceMessage(mid, f'2026-01-{mid:02d} 10:00:00', 10,
+                             'Автор', text, message_content_hash(text))
+
+    count = lambda text: max(1, len(str(text).split()))
+    messages = [msg(i, ' '.join([f'слово{i}'] * 7)) for i in range(1, 9)]
+    chunks = chunk_messages(
+        messages, count_tokens=count, max_tokens=90, target_tokens=60,
+        max_messages=20, overlap_messages=2, passage_prefix='passage:',
+        chunker_version='v1')
+    check('rag chunking: creates multiple bounded chunks',
+          len(chunks) > 1 and all(
+              count('passage: ' + chunk.text) <= 90 for chunk in chunks),
+          [count('passage: ' + c.text) for c in chunks])
+    check('rag chunking: overlap of two messages keeps continuity',
+          all(set(a.message_ids) & set(b.message_ids)
+              for a, b in zip(chunks, chunks[1:])),
+          [(a.message_ids, b.message_ids)
+           for a, b in zip(chunks, chunks[1:])])
+    long_text = ' '.join(f'длинноеслово{i}' for i in range(1, 80))
+    long_chunks = chunk_messages(
+        [msg(99, long_text)], count_tokens=count, max_tokens=70,
+        target_tokens=50, max_messages=20, overlap_messages=2,
+        passage_prefix='passage:', chunker_version='v1')
+    check('rag chunking: a long message splits into continuation pieces',
+          len(long_chunks) > 1 and all(
+              c.message_ids == [99] and count('passage: ' + c.text) <= 70
+              for c in long_chunks)
+          and '[99 p2]' in '\n'.join(c.text for c in long_chunks),
+          [c.text[:60] for c in long_chunks])
+    again = chunk_messages(messages, count_tokens=count, max_tokens=90,
+                           target_tokens=60, max_messages=20,
+                           overlap_messages=2, passage_prefix='passage:',
+                           chunker_version='v1')
+    other_version = chunk_messages(
+        messages, count_tokens=count, max_tokens=90, target_tokens=60,
+        max_messages=20, overlap_messages=2, passage_prefix='passage:',
+        chunker_version='v2')
+    check('rag chunking: hashes are stable and version-separated',
+          [c.content_hash for c in chunks] == [c.content_hash for c in again]
+          and chunks[0].content_hash != other_version[0].content_hash)
+    changed = [msg(1, 'другое содержание'), msg(2, 'второе сообщение')]
+    check('rag chunking: message content changes the chunk hash',
+          chunk_messages(changed, count_tokens=count, max_tokens=60,
+                         target_tokens=40, overlap_messages=0
+                         )[0].content_hash
+          != chunk_messages(
+              [msg(1, 'первое содержание'), msg(2, 'второе сообщение')],
+              count_tokens=count, max_tokens=60, target_tokens=40,
+              overlap_messages=0)[0].content_hash)
+    many = [msg(i + 100, f'текст{i}') for i in range(30)]
+    capped = chunk_messages(many, count_tokens=count, max_tokens=500,
+                            target_tokens=490, max_messages=20,
+                            overlap_messages=0)
+    check('rag chunking: at most 20 messages per chunk',
+          all(len(c.message_ids) <= 20 for c in capped),
+          [len(c.message_ids) for c in capped])
+    raw = [
+        {'message_id': 1, 'sender_name': 'Спамер', 'text': 'реклама',
+         'sent_at': '2026-01-01 10:00:00', 'reply_to': None,
+         'permalink': 'u1', 'topic_id': 5},
+        {'message_id': 2, 'sender_name': 'Аня', 'text': 'ок',
+         'sent_at': '2026-01-01 10:01:00', 'reply_to': 1,
+         'permalink': 'u2', 'topic_id': 5},
+    ]
+    normalized = normalize_archive_messages(raw, ['спамер'])
+    check('rag normalize: skips excluded users and keeps short raw evidence',
+          [row['message_id'] for row in normalized] == [2]
+          and normalized[0]['text'] == 'ок'
+          and normalized[0]['reply_to'] == 1
+          and normalized[0]['content_hash'] == message_content_hash('ок'),
+          normalized)
+    # Archive collector: structured fields, min_id cursor, no parent reload.
+    from core.collect import collect_archive_messages
+    from datetime import timezone as _tz
+    class _FakeMsg:
+        def __init__(self, mid, text):
+            self.id = mid
+            self.text = text
+            self.message = text
+            self.sender_id = 10 + mid % 2
+            self.date = datetime(2026, 1, 1, 10, mid, tzinfo=_tz.utc)
+            self.reply_to = type('R', (), {
+                'reply_to_msg_id': 1 if mid == 3 else None,
+                'forum_topic': False, 'reply_to_top_id': None})()
+        async def get_sender(self):
+            return type('S', (), {'id': self.sender_id, 'first_name': 'Аня',
+                                   'last_name': ''})()
+    class _FakeClient:
+        def __init__(self):
+            self.parents_loaded = False
+        async def get_entity(self, chat_id):
+            return type('E', (), {'username': 'public_chat'})()
+        def iter_messages(self, chat_id):
+            async def gen():
+                for msg in (_FakeMsg(3, 'третье'), _FakeMsg(2, 'второе'),
+                            _FakeMsg(1, 'первое')):
+                    yield msg
+            return gen()
+        async def get_messages(self, *args, **kwargs):
+            self.parents_loaded = True
+            return []
+    client = _FakeClient()
+    archive = await collect_archive_messages(
+        SimpleNamespace(), -1001, min_id=1, client=client, topic_id=7)
+    check('rag collector: cursor, structured fields and no parent auto-load',
+          [row['message_id'] for row in archive] == [2, 3]
+          and archive[0]['permalink'] == 'https://t.me/public_chat/2?thread=7'
+          and archive[0]['topic_id'] == 7
+          and archive[0]['sender_id'] == 10
+          and archive[0]['sender_name'] == 'Аня'
+          and archive[1]['reply_to'] == 1
+          and not client.parents_loaded,
+          archive)
+
+
+async def test_rag_embeddings():
+    from core.embeddings import (EmbeddingError, EmbeddingProfile, LocalEmbedder,
+                                 pack_vector, unpack_vector, validate_model_dir,
+                                 write_manifest)
+
+    class _Tok:
+        def __init__(self):
+            self.seen = []
+            self.active = 0
+            self.max_active = 0
+            self.lock = __import__('threading').Lock()
+        def encode(self, text, add_special_tokens=True):
+            import time as _time
+            with self.lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            self.seen.append(text)
+            _time.sleep(0.01)
+            with self.lock:
+                self.active -= 1
+            ids = [3] + [ord(ch) % 50 + 5 for ch in text[:20]] + [2]
+            return type('E', (), {'ids': ids})()
+        def token_to_id(self, token):
+            return 0
+
+    class _Sess:
+        def __init__(self, tok, fail_shape=False):
+            self.tok = tok
+            self.fail_shape = fail_shape
+            self.feeds = []
+        def get_inputs(self):
+            return [type('I', (), {'name': name})()
+                    for name in ('input_ids', 'attention_mask', 'token_type_ids')]
+        def run(self, _outputs, feed):
+            import numpy as np
+            self.feeds.append({k: v.shape for k, v in feed.items()})
+            ids = feed['input_ids']
+            mask = feed['attention_mask']
+            batch, seq = ids.shape
+            if self.fail_shape:
+                return [np.zeros((batch, seq, 2), dtype=np.float32)]
+            hidden = np.zeros((batch, seq, 4), dtype=np.float32)
+            for b in range(batch):
+                for t in range(seq):
+                    if mask[b, t]:
+                        hidden[b, t] = np.array([1.0, 2.0, 3.0, 4.0],
+                                                dtype=np.float32)
+                    else:
+                        hidden[b, t] = np.array([99.0, 99.0, 99.0, 99.0],
+                                                dtype=np.float32)
+            return [hidden]
+
+    work = tempfile.mkdtemp(prefix='chatsum-ragemb-')
+    try:
+        profile = EmbeddingProfile(
+            model_id='test/e5-small', revision='rev1',
+            onnx_variant='model.onnx', dimension=4, max_tokens=64,
+            query_prefix='query:', passage_prefix='passage:',
+            pooling='mean', normalize=True, chunker_version='1')
+        for name, body in (('model.onnx', b'fake-onnx'),
+                           ('tokenizer.json', b'{}'),
+                           ('config.json', b'{"hidden_size": 4, '
+                                           b'"max_position_embeddings": 64}')):
+            with open(os.path.join(work, name), 'wb') as handle:
+                handle.write(body)
+        write_manifest(work, profile)
+        tok = _Tok()
+        sess = _Sess(tok)
+        embedder = LocalEmbedder(
+            profile, work, threads=1, batch_size=2,
+            session_factory=lambda path, threads: sess,
+            tokenizer_factory=lambda path: tok)
+        check('rag embed: E5 prefixes are applied for query and passage',
+              embedder.prepare_text('query', 'вопрос') == 'query: вопрос'
+              and embedder.prepare_text('passage', 'текст') == 'passage: текст')
+        batch = embedder.embed_sync(['текст 1', 'текст 2'], kind='passage')
+        check('rag embed: mean pooling, mask and L2 normalization',
+              len(batch.vectors) == 2 and batch.dimension == 4
+              and all(abs(sum(v * v for v in vec) - 1.0) < 1e-5
+                      and vec[0] > 0 for vec in batch.vectors)
+              and all(shape[1] <= 64 for shape in sess.feeds[0].values())
+              and tok.seen[0].startswith('passage: '),
+              (batch.vectors, sess.feeds))
+        check('rag embed: vector pack/unpack round-trips',
+              unpack_vector(pack_vector([0.25, -0.5])).tolist()
+              == [0.25, -0.5])
+        tok.seen.clear()
+        embedder.embed_sync(['вопрос'], kind='query')
+        check('rag embed: query instruction prefix reaches tokenizer',
+              tok.seen and tok.seen[0].startswith('query: '), tok.seen)
+        async def concurrent():
+            return await asyncio.gather(
+                embedder.embed_passages(['a']),
+                embedder.embed_passages(['b']))
+        tok.max_active = 0
+        await concurrent()
+        check('rag embed: one worker runs embedding jobs serially',
+              tok.max_active == 1, tok.max_active)
+        bad = LocalEmbedder(
+            profile, work, session_factory=lambda p, t: _Sess(tok,
+                                                              fail_shape=True),
+            tokenizer_factory=lambda p: tok)
+        try:
+            bad.embed_sync(['x'], kind='passage')
+            failed = False
+        except EmbeddingError:
+            failed = True
+        check('rag embed: validates output shape and dimension', failed)
+
+        empty = os.path.join(work, 'empty')
+        os.makedirs(empty)
+        missing = LocalEmbedder(profile, empty)
+        try:
+            await missing.warm_up()
+            rejected = False
+        except EmbeddingError:
+            rejected = True
+        except RuntimeError:
+            rejected = True
+        check('rag embed: missing model falls back with a clear error',
+              rejected)
+        # A changed manifest/model identity is refused.
+        bad_dir = os.path.join(work, 'bad')
+        shutil.copytree(work, bad_dir)
+        with open(os.path.join(bad_dir, 'model.onnx'), 'wb') as handle:
+            handle.write(b'tampered')
+        try:
+            validate_model_dir(bad_dir, profile)
+            tamper_rejected = False
+        except EmbeddingError:
+            tamper_rejected = True
+        check('rag embed: checksum mismatch is refused', tamper_rejected)
+        embedder.close()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def test_rag_db():
+    from core.embeddings import pack_vector
+    from service.db import Database
+    from service.db_schema import RAG_FTS_SCHEMA, fts5_available
+
+    db = await Database(':memory:').connect()
+    try:
+        check('rag db: FTS5 is available in this SQLite build',
+              db.rag_fts_enabled and fts5_available(sqlite3.connect(':memory:')))
+        await db.add_chat(1, -1001, 'chat_a')
+        await db.add_chat(2, -1001, 'chat_b')
+        await db.enable_rag_chat(1, -1001, 5)
+        await db.enable_rag_chat(2, -1001, None)
+        messages = [
+            {'message_id': 10, 'topic_id': 5,
+             'sent_at': '2026-01-01 10:00:00', 'sender_id': 1,
+             'sender_name': 'Аня', 'text': 'релиз назначен на пятницу',
+             'reply_to': None, 'permalink': 'https://t.me/chat_a/10',
+             'content_hash': 'h10'},
+        ]
+        chunks = [
+            {'topic_id': 5, 'chunker_version': '1',
+             'embedding_model': 'm1', 'embedding_fingerprint': 'f1',
+             'embedding_dim': 2, 'first_message_id': 10,
+             'last_message_id': 10, 'message_ids': [10],
+             'sent_from': '2026-01-01 10:00:00',
+             'sent_to': '2026-01-01 10:00:00',
+             'text': '[10] 2026-01-01 10:00:00 Аня: релиз назначен на пятницу',
+             'content_hash': 'c1', 'embedding': pack_vector([1.0, 0.0])},
+        ]
+        await db.store_rag_batch(1, -1001, 1, messages, chunks,
+                                 cursor_message_id=10)
+        await db.swap_rag_generation(
+            1, -1001, 1, embedding_model='m1',
+            embedding_fingerprint='f1', chunker_version='1',
+            last_message_id=10)
+        await db.store_rag_batch(
+            2, -1001, 1,
+            [{'message_id': 10, 'topic_id': None,
+              'sent_at': '2026-01-01 10:00:00', 'sender_id': 2,
+              'sender_name': 'Боб', 'text': 'чужой секрет',
+              'reply_to': None, 'permalink': 'u', 'content_hash': 'hb'}],
+            [{'topic_id': None, 'chunker_version': '1',
+              'embedding_model': 'm1', 'embedding_fingerprint': 'f1',
+              'embedding_dim': 2, 'first_message_id': 10,
+              'last_message_id': 10, 'message_ids': [10],
+              'sent_from': '2026-01-01 10:00:00',
+              'sent_to': '2026-01-01 10:00:00',
+              'text': '[10] чужой секрет', 'content_hash': 'cb',
+              'embedding': pack_vector([0.0, 1.0])}],
+            cursor_message_id=10)
+        await db.swap_rag_generation(
+            2, -1001, 1, embedding_model='m1',
+            embedding_fingerprint='f1', chunker_version='1',
+            last_message_id=10)
+        lex1 = await db.rag_lexical_candidates(
+            1, '"релиз"', chat_ids=[-1001], limit=10)
+        lex2 = await db.rag_lexical_candidates(
+            2, '"релиз"', chat_ids=[-1001], limit=10)
+        vec1 = await db.rag_vector_candidates(1, chat_ids=[-1001])
+        vec2 = await db.rag_vector_candidates(2, chat_ids=[-1001])
+        check('rag db: lexical query is isolated per owner',
+              len(lex1) == 1 and len(lex2) == 0, (len(lex1), len(lex2)))
+        check('rag db: vector candidates are isolated per owner',
+              len(vec1) == 1 and len(vec2) == 1
+              and vec1[0]['owner_id'] == 1 and vec2[0]['owner_id'] == 2)
+        check('rag db: lexical date filter and chat filter work',
+              len(await db.rag_lexical_candidates(
+                  1, '"релиз"', chat_ids=[-1001],
+                  date_from='2025-12-31 00:00:00', limit=10)) == 1
+              and len(await db.rag_lexical_candidates(
+                  1, '"релиз"', chat_ids=[-1001],
+                  date_to='2025-12-31 00:00:00', limit=10)) == 0)
+        # FTS operator characters in the user question are treated as text.
+        from core.rag.retrieval import build_fts_query
+        expr = build_fts_query('релиз OR "bad*" NOT (x) : y')
+        check('rag db: FTS operators from user input are quoted',
+              expr and ' OR ' in expr and 'bad*' not in expr
+              and '"OR"' in expr and '"NOT"' in expr, expr)
+        try:
+            await db.rag_lexical_candidates(1, expr, limit=10)
+            fts_ok = True
+        except Exception:
+            fts_ok = False
+        check('rag db: sanitized FTS expression is accepted', fts_ok)
+        # Stale model fingerprint excludes vectors but lexical still works.
+        await db.swap_rag_generation(
+            1, -1001, 1, embedding_model='old', embedding_fingerprint='oldf',
+            chunker_version='1', last_message_id=10)
+        check('rag db: stale model skips vectors, lexical still works',
+              len(await db.rag_lexical_candidates(1, '"релиз"')) == 1
+              and not await db.rag_vector_candidates(
+                  1, embedding_model='new',
+                  embedding_fingerprint='newf', chunker_version='1')
+              and not await db.rag_vector_candidates(
+                  1, embedding_model='m1',
+                  embedding_fingerprint='f1', chunker_version='2'))
+        # Generation swap keeps old rows until swap and drops them after.
+        await db.store_rag_batch(
+            1, -1001, 2, [],
+            [{'topic_id': 5, 'chunker_version': '1',
+              'embedding_model': 'm1', 'embedding_fingerprint': 'f1',
+              'embedding_dim': 2, 'first_message_id': 10,
+              'last_message_id': 10, 'message_ids': [10],
+              'sent_from': '2026-01-01 10:00:00',
+              'sent_to': '2026-01-01 10:00:00', 'text': 'new text',
+              'content_hash': 'c2', 'embedding': pack_vector([1.0, 0.0])}])
+        check('rag db: rebuild generation does not disturb active generation',
+              (await db.rag_coverage(1, -1001))['chunks'] == 1)
+        await db.swap_rag_generation(
+            1, -1001, 2, embedding_model='m1', embedding_fingerprint='f1',
+            chunker_version='1', last_message_id=10)
+        cur = await db._db.execute(
+            "SELECT generation FROM rag_chunks WHERE owner_id = 1")
+        gens = [row[0] for row in await cur.fetchall()]
+        check('rag db: atomic swap leaves only the new generation',
+              gens == [2], gens)
+        fts_count = (await (await db._db.execute(
+            "SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid IN "
+            "(SELECT id FROM rag_chunks WHERE owner_id = 1)")).fetchone())[0]
+        check('rag db: FTS rows follow the swap', fts_count == 1, fts_count)
+        # Archive delete removes state, messages, chunks and FTS rows.
+        await db.delete_rag_archive(1, -1001)
+        cur = await db._db.execute(
+            "SELECT (SELECT COUNT(*) FROM rag_chat_state WHERE owner_id=1), "
+            "(SELECT COUNT(*) FROM rag_messages WHERE owner_id=1), "
+            "(SELECT COUNT(*) FROM rag_chunks WHERE owner_id=1), "
+            "(SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid NOT IN "
+            " (SELECT id FROM rag_chunks))")
+        counts = tuple(await cur.fetchone())
+        check('rag db: archive delete clears state, messages, chunks and FTS',
+              counts == (0, 0, 0, 0), counts)
+    finally:
+        await db.close()
+
+    # Privacy cleanup paths (topic change/clear, chat deletion paths, backup).
+    work = tempfile.mkdtemp(prefix='chatsum-ragdb-')
+    try:
+        path = os.path.join(work, 'state.db')
+        db = await Database(path).connect()
+        async def seed(owner_id, chat_id, topic=None):
+            await db.add_chat(owner_id, chat_id, f'chat{chat_id}')
+            if topic is not None:
+                await db.set_chat_topic(owner_id, chat_id, topic)
+            await db.enable_rag_chat(owner_id, chat_id, topic)
+            await db.store_rag_batch(
+                owner_id, chat_id, 1,
+                [{'message_id': 1, 'topic_id': topic,
+                  'sent_at': '2026-01-01 10:00:00', 'sender_id': 1,
+                  'sender_name': 'A', 'text': 'секрет',
+                  'reply_to': None, 'permalink': 'u', 'content_hash': 'h'}],
+                [{'topic_id': topic, 'chunker_version': '1',
+                  'embedding_model': 'm', 'embedding_fingerprint': 'f',
+                  'embedding_dim': 2, 'first_message_id': 1,
+                  'last_message_id': 1, 'message_ids': [1],
+                  'sent_from': '2026-01-01 10:00:00',
+                  'sent_to': '2026-01-01 10:00:00', 'text': 'секрет',
+                  'content_hash': f'c{owner_id}{chat_id}',
+                  'embedding': pack_vector([1.0, 0.0])}])
+            await db.swap_rag_generation(
+                owner_id, chat_id, 1, embedding_model='m',
+                embedding_fingerprint='f', chunker_version='1',
+                last_message_id=1)
+        async def rag_counts(owner_id, chat_id):
+            cur = await db._db.execute(
+                "SELECT "
+                "(SELECT COUNT(*) FROM rag_chat_state WHERE owner_id=? AND chat_id=?),"
+                "(SELECT COUNT(*) FROM rag_messages WHERE owner_id=? AND chat_id=?),"
+                "(SELECT COUNT(*) FROM rag_chunks WHERE owner_id=? AND chat_id=?),"
+                "(SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid IN "
+                " (SELECT id FROM rag_chunks WHERE owner_id=? AND chat_id=?))",
+                (owner_id, chat_id, owner_id, chat_id, owner_id, chat_id,
+                 owner_id, chat_id))
+            return tuple(await cur.fetchone())
+        await seed(1, -1001, 5)
+        await db.set_chat_topic(1, -1001, 6, 'new')
+        check('rag db: topic change invalidates archive',
+              await rag_counts(1, -1001) == (0, 0, 0, 0))
+        await seed(1, -1002, 5)
+        await db.set_chat_topic(1, -1002, None)
+        check('rag db: clearing topic invalidates archive',
+              await rag_counts(1, -1002) == (0, 0, 0, 0))
+        await seed(1, -1007, None)
+        await db.set_chat_topic(1, -1007, 9, 'topic')
+        check('rag db: setting a topic after indexing invalidates archive',
+              await rag_counts(1, -1007) == (0, 0, 0, 0))
+        # delete_chat path
+        await seed(1, -1003)
+        row_id = await db.chat_row_id(1, -1003)
+        await db.delete_chat(row_id, 1)
+        check('rag db: delete_chat removes RAG rows and FTS',
+              await rag_counts(1, -1003) == (0, 0, 0, 0))
+        # campaign target deletion path
+        await seed(1, -1004)
+        await db._db.execute(
+            "UPDATE chats SET campaign = 'c1' WHERE owner_id = 1 "
+            "AND chat_id = -1004")
+        await db._db.execute(
+            "INSERT INTO outreach_targets (campaign, owner_id, ref, chat_id, "
+            "username, title, interval_hours, period, first_period, "
+            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ('c1', 1, '@x', -1004, 'x', 'X', 24, '1d', '1d',
+             '2026-01-01', '2026-01-01'))
+        await db._db.commit()
+        await db.delete_outreach_target('c1', '@x')
+        check('rag db: campaign target deletion removes RAG rows and FTS',
+              await rag_counts(1, -1004) == (0, 0, 0, 0))
+        # user deletion path
+        await db._db.execute(
+            "INSERT INTO users (tg_user_id, plan, msg_limit, msg_used, "
+            "created_at) VALUES (?,?,?,?,?)",
+            (1, 'quota', 0, 0, '2026-01-01'))
+        await db._db.commit()
+        await seed(1, -1005)
+        await db.delete_user(1)
+        check('rag db: user deletion removes RAG rows and FTS',
+              await rag_counts(1, -1005) == (0, 0, 0, 0))
+
+        # backup: no rag_* files in snapshot; force restore clears existing RAG.
+        await seed(1, -1006)
+        out = os.path.join(work, 'backup')
+        backup.export(path, out)
+        state_files = os.listdir(os.path.join(out, 'state'))
+        check('rag db: backup contains no rag_* snapshot files',
+              not any(name.startswith('rag_') for name in state_files))
+        # restore into a fresh DB creates empty RAG tables
+        fresh = os.path.join(work, 'fresh.db')
+        backup.restore(out, fresh)
+        con = sqlite3.connect(fresh)
+        tables = {row[0] for row in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        con.close()
+        check('rag db: fresh restore creates empty RAG tables and FTS',
+              {'rag_chat_state', 'rag_messages', 'rag_chunks',
+               'rag_chunks_fts'} <= tables)
+        # restore --force into an existing DB with RAG rows clears them
+        await seed(2, -2001)
+        backup.restore(out, path, force=True)
+        cur = await db._db.execute(
+            "SELECT (SELECT COUNT(*) FROM rag_chat_state), "
+            "(SELECT COUNT(*) FROM rag_messages), "
+            "(SELECT COUNT(*) FROM rag_chunks), "
+            "(SELECT COUNT(*) FROM rag_chunks_fts)")
+        counts = tuple(await cur.fetchone())
+        check('rag db: restore --force clears old RAG rows and FTS',
+              counts == (0, 0, 0, 0), counts)
+        # FTS-unavailable behaviour: lexical query degrades to empty, no crash.
+        await db._db.execute("DROP TABLE rag_chunks_fts")
+        await db._db.commit()
+        check('rag db: missing FTS table degrades to empty lexical candidates',
+              not await db.rag_fts_available()
+              and await db.rag_lexical_candidates(1, '"x"') == [])
+        await db.close()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def test_rag_retrieval():
+    from core.rag.retrieval import (RRF_K, cap_context_messages, chunk_message_ids,
+                                    dedupe_overlapping, diversify_by_chat,
+                                    rank_vectors, reciprocal_rank_fusion)
+    from core.embeddings import pack_vector
+
+    fused = reciprocal_rank_fusion([[1, 2, 3], [2, 4]])
+    check('rag retrieval: RRF sums reciprocal ranks',
+          fused[0][0] == 2 and abs(fused[0][1] - (
+              1 / (RRF_K + 2) + 1 / (RRF_K + 1))) < 1e-9,
+          fused)
+    rows = [
+        {'id': 1, 'embedding': pack_vector([1.0, 0.0])},
+        {'id': 2, 'embedding': pack_vector([0.0, 1.0])},
+        {'id': 3, 'embedding': pack_vector([0.8, 0.6])},
+    ]
+    ranked = rank_vectors(rows, [1.0, 0.0], top_k=2)
+    check('rag retrieval: cosine ranking returns the true top N',
+          [int(row['id']) for row, _ in ranked] == [1, 3]
+          and ranked[0][1] > ranked[1][1], ranked)
+    dedupe_rows = {
+        1: {'id': 1, 'message_ids': '[1,2,3,4,5]'},
+        2: {'id': 2, 'message_ids': '[1,2,3,4]'},
+        3: {'id': 3, 'message_ids': '[9,10]'},
+    }
+    kept = dedupe_overlapping([1, 2, 3], dedupe_rows)
+    check('rag retrieval: overlapping chunks are deduplicated',
+          kept == [1, 3], kept)
+    diversity_rows = {
+        i: {'id': i, 'chat_id': (-1001 if i < 6 else -1002)}
+        for i in range(1, 9)
+    }
+    picked = diversify_by_chat(list(range(1, 9)), diversity_rows, 4)
+    check('rag retrieval: one busy chat cannot fill the whole context',
+          len(picked) == 4 and any(
+              int(diversity_rows[i]['chat_id']) == -1002 for i in picked),
+          picked)
+    capped = cap_context_messages(
+        [{'text': 'a' * 100}, {'text': 'b' * 100}, {'text': 'c' * 100}], 250)
+    check('rag retrieval: context expansion respects the character cap',
+          len(capped) == 1, len(capped))
+    check('rag retrieval: message id JSON helper is forgiving',
+          chunk_message_ids({'message_ids': '[1, "2", "bad"]'}) == {1, 2})
+
+
+async def test_rag_indexing():
+    from service import rag_index, rag_query, runner as runner_mod
+    from service.db import Database
+    from core.embeddings import EmbeddingBatch, EmbeddingProfile
+    from core.rag.answer import validate_answer
+
+    profile = EmbeddingProfile(
+        model_id='m', revision='r', onnx_variant='model.onnx',
+        dimension=2, max_tokens=80, query_prefix='query:',
+        passage_prefix='passage:', pooling='mean', normalize=True,
+        chunker_version='1')
+    cfg = Config.from_env({'BOT_ADMIN_IDS': '1'}, settings_file='')
+    cfg.rag_chunk_target_tokens = 40
+    cfg.rag_chunk_max_messages = 20
+    cfg.rag_chunk_overlap_messages = 1
+    cfg.rag_batch_size = 2
+    cfg.rag_index_batch_size = 1
+    cfg.rag_max_index_messages = 100
+    cfg.rag_lexical_top = 10
+    cfg.rag_vector_top = 10
+    cfg.rag_final_chunks = 5
+    cfg.rag_context_window = 1
+    cfg.rag_max_context_chars = 5000
+    core = bot.new_core()
+
+    class FakeEmbedder:
+        def __init__(self):
+            self.calls = 0
+            self.fail_text = None
+        def count_tokens(self, text):
+            return max(1, len(str(text).split()))
+        async def embed_passages(self, texts):
+            self.calls += 1
+            if self.fail_text and any(self.fail_text in text for text in texts):
+                raise RuntimeError('embedding failure')
+            return EmbeddingBatch(
+                [[1.0, 0.0] for _ in texts], 10, 1, 0.01, 2)
+        async def embed_query(self, text):
+            return EmbeddingBatch([[1.0, 0.0]], 2, 1, 0.01, 2)
+
+    orig_resolve = engine.resolve_by_id
+    orig_member = engine.check_membership
+    async def fake_resolve(chat_id, client):
+        return object()
+    async def fake_member(client, chat_id, username=None):
+        return True
+    engine.resolve_by_id = fake_resolve
+    engine.check_membership = fake_member
+    db = await Database(':memory:').connect()
+    state = runner_mod.RunnerState()
+    embedder = FakeEmbedder()
+    try:
+        await db.add_chat(1, -1001, 'chat')
+        await db.add_filter(1, -1001, 'excluded', 'Спамер')
+        raw_messages = [
+            {'message_id': 1, 'sender_name': 'Аня', 'text': 'короткий ок',
+             'sent_at': '2026-01-01 10:00:00', 'sender_id': 10,
+             'reply_to': None, 'permalink': 'p1', 'topic_id': None},
+            {'message_id': 2, 'sender_name': 'Спамер', 'text': 'реклама',
+             'sent_at': '2026-01-01 10:01:00', 'sender_id': 11,
+             'reply_to': None, 'permalink': 'p2', 'topic_id': None},
+            {'message_id': 3, 'sender_name': 'Борис',
+             'text': 'релиз будет в пятницу после обеда',
+             'sent_at': '2026-01-01 10:02:00', 'sender_id': 12,
+             'reply_to': None, 'permalink': 'p3', 'topic_id': None},
+        ]
+        calls = []
+        async def collector(core_, chat_id, *, client=None, forum_topic_id=None,
+                            min_id=None, limit=None, **kwargs):
+            calls.append(min_id)
+            if min_id:
+                return []
+            return raw_messages
+        out = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=collector)
+        check('rag indexing: first run builds generation and counts',
+              out.ok and out.mode == 'rebuild' and out.messages == 2
+              and out.chunks >= 1, out.as_dict())
+        st = await db.get_rag_state(1, -1001)
+        coverage = await db.rag_coverage(1, -1001)
+        check('rag indexing: state points at active generation and cursor',
+              st['active_generation'] == out.generation
+              and st['last_message_id'] == 3 and st['status'] == 'idle'
+              and st['embedding_model'] == 'm'
+              and st['embedding_fingerprint'] == profile.fingerprint
+              and coverage['messages'] == 2, (dict(st), coverage))
+        # Lexical retrieval works and answer validation rules accept refusal.
+        lex = await db.rag_lexical_candidates(1, '"релиз"')
+        check('rag indexing: lexical retrieval finds indexed chunk',
+              len(lex) == 1, len(lex))
+        # Incremental run with no new messages keeps cursor and generation.
+        async def collector_new(core_, chat_id, *, client=None,
+                                forum_topic_id=None, min_id=None, limit=None,
+                                **kwargs):
+            calls.append(('inc', min_id))
+            if min_id == 3:
+                return [{'message_id': 4, 'sender_name': 'Аня',
+                         'text': 'новое сообщение про деплой',
+                         'sent_at': '2026-01-02 10:00:00', 'sender_id': 10,
+                         'reply_to': None, 'permalink': 'p4',
+                         'topic_id': None}]
+            return []
+        inc = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=collector_new)
+        check('rag indexing: incremental run reuses the active generation',
+              inc.ok and inc.mode == 'incremental'
+              and inc.generation == out.generation
+              and (await db.get_rag_state(1, -1001))['last_message_id'] == 4,
+              inc.as_dict())
+        # Failure keeps the cursor at the last committed batch; retry resumes.
+        async def collector_more(core_, chat_id, *, client=None,
+                                 forum_topic_id=None, min_id=None, limit=None,
+                                 **kwargs):
+            all_more = [
+                {'message_id': 5, 'sender_name': 'Аня',
+                 'text': 'первое новое', 'sent_at': '2026-01-03 10:00:00',
+                 'sender_id': 10, 'reply_to': None, 'permalink': 'p5',
+                 'topic_id': None},
+                {'message_id': 6, 'sender_name': 'Аня',
+                 'text': 'FAIL второе новое', 'sent_at': '2026-01-03 10:01:00',
+                 'sender_id': 10, 'reply_to': None, 'permalink': 'p6',
+                 'topic_id': None},
+            ]
+            floor = int(min_id or 0)
+            return [row for row in all_more if row['message_id'] > floor]
+        embedder.fail_text = 'FAIL'
+        failed = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=collector_more)
+        st_failed = await db.get_rag_state(1, -1001)
+        check('rag indexing: failed batch keeps committed cursor and old index',
+              not failed.ok and st_failed['status'] == 'failed'
+              and st_failed['last_message_id'] == 5
+              and st_failed['active_generation'] == out.generation
+              and len(await db.rag_lexical_candidates(1, '"релиз"')) == 1,
+              (failed.as_dict(), dict(st_failed)))
+        embedder.fail_text = None
+        resumed = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=collector_more)
+        check('rag indexing: retry resumes from the committed cursor',
+              resumed.ok and resumed.mode == 'incremental'
+              and (await db.get_rag_state(1, -1001))['last_message_id'] == 6
+              and (await db.get_rag_state(1, -1001))['status'] == 'idle',
+              resumed.as_dict())
+        async def collector_boom(core_, chat_id, *, client=None,
+                                 forum_topic_id=None, min_id=None, limit=None,
+                                 **kwargs):
+            raise RuntimeError('collect failed')
+        boom = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=collector_boom)
+        st_boom = await db.get_rag_state(1, -1001)
+        check('rag indexing: incremental collect failure ends as failed',
+              not boom.ok and st_boom['status'] == 'failed'
+              and 'collect failed' in (st_boom['last_error'] or '')
+              and st_boom['active_generation'] == out.generation,
+              (boom.as_dict(), dict(st_boom)))
+        # Rebuild: a failure discards the new generation and leaves old active.
+        async def collector_rebuild(core_, chat_id, *, client=None,
+                                    forum_topic_id=None, min_id=None, limit=None,
+                                    **kwargs):
+            return [{'message_id': 7, 'sender_name': 'Аня',
+                     'text': 'FAIL новая пересборка',
+                     'sent_at': '2026-01-04 10:00:00', 'sender_id': 10,
+                     'reply_to': None, 'permalink': 'p7', 'topic_id': None}]
+        old_gen = out.generation
+        embedder.fail_text = 'FAIL'
+        rebuild_fail = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=collector_rebuild, reindex=True)
+        st_after_fail = await db.get_rag_state(1, -1001)
+        fail_cov = await db.rag_coverage(1, -1001)
+        cur = await db._db.execute(
+            "SELECT 1 FROM rag_messages WHERE owner_id=1 AND chat_id=-1001 "
+            "AND message_id=7")
+        leaked_message = await cur.fetchone()
+        check('rag indexing: failed reindex keeps old generation and messages',
+              not rebuild_fail.ok
+              and st_after_fail['active_generation'] == old_gen
+              and fail_cov['messages'] == 5 and leaked_message is None,
+              (rebuild_fail.as_dict(), dict(st_after_fail), fail_cov))
+        embedder.fail_text = None
+        rebuild_ok = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=collector_rebuild, reindex=True)
+        st_after = await db.get_rag_state(1, -1001)
+        cur = await db._db.execute(
+            "SELECT COUNT(*) FROM rag_chunks WHERE owner_id=1 "
+            "AND chat_id=-1001 AND generation != ?", (st_after['active_generation'],))
+        leftovers = (await cur.fetchone())[0]
+        check('rag indexing: successful reindex swaps atomically and drops old',
+              rebuild_ok.ok and rebuild_ok.mode == 'rebuild'
+              and st_after['active_generation'] != old_gen
+              and st_after['last_message_id'] == 7 and leftovers == 0,
+              (rebuild_ok.as_dict(), dict(st_after), leftovers))
+        # Concurrency: per-chat slot and per-reader lock reject a second job.
+        state.index_in_flight.add((1, -1001))
+        try:
+            await rag_index.run_index_job(
+                core, cfg, db, {'admin': object()}, state, 1, -1001,
+                embedder=embedder, profile=profile, client=object(),
+                collector=collector_rebuild)
+            busy_rejected = False
+        except rag_index.RagIndexBusy:
+            busy_rejected = True
+        finally:
+            state.index_in_flight.discard((1, -1001))
+        lock = asyncio.Lock()
+        await lock.acquire()
+        state.index_reader_locks['admin'] = lock
+        try:
+            await rag_index.run_index_job(
+                core, cfg, db, {'admin': object()}, state, 1, -1001,
+                embedder=embedder, profile=profile, client=object(),
+                collector=collector_rebuild)
+            reader_rejected = False
+        except rag_index.RagIndexBusy:
+            reader_rejected = True
+        finally:
+            lock.release()
+            state.index_reader_locks.pop('admin', None)
+        check('rag indexing: one job per chat and per reader is enforced',
+              busy_rejected and reader_rejected)
+        # Shutdown drain waits for indexing without touching summary slots.
+        state.in_flight.clear()
+        state.active_summaries.clear()
+        state.index_in_flight.add((1, -1001))
+        counts = runner_mod.in_flight_counts(state)
+        async def finish_index():
+            await asyncio.sleep(0.1)
+            state.index_in_flight.discard((1, -1001))
+        task = asyncio.create_task(finish_index())
+        left = await runner_mod.wait_for_running(state, 2, step=0.01)
+        await task
+        check('rag indexing: shutdown drain waits for index_in_flight',
+              counts[0] == 1 and left == 0
+              and not state.in_flight and not state.active_summaries,
+              (counts, left))
+        # Usage: local indexing writes no token_usage rows.
+        usage = await db.get_token_usage(1)
+        check('rag indexing: local embeddings write no token_usage rows',
+              usage['runs'] == 0 and usage['total_tokens'] == 0
+              and usage['prompt_tokens'] == 0, usage)
+    finally:
+        engine.resolve_by_id = orig_resolve
+        engine.check_membership = orig_member
+        await db.close()
+
+
+async def test_rag_answer():
+    from core.rag.answer import (build_request_messages, build_sources,
+                                 validate_answer, source_url)
+    from core.embeddings import pack_vector
+    from service.db import Database
+    from service.rag_index import run_index_job
+    from core.embeddings import EmbeddingBatch, EmbeddingProfile
+    from service import rag_query, runner as runner_mod, i18n
+
+    refusal_ru = i18n.text('ru', 'rag.refusal')
+    refusal_en = i18n.text('en', 'rag.refusal')
+    check('rag answer: refusal wording is localized',
+          refusal_ru != refusal_en and 'недостаточно' in refusal_ru
+          and 'not enough' in refusal_en, (refusal_ru, refusal_en))
+    accepted = validate_answer(refusal_ru, 2, refusal_ru)
+    check('rag answer: exact localized refusal is accepted without citation',
+          accepted.refused and not accepted.rejected
+          and accepted.text == refusal_ru, accepted)
+    uncited = validate_answer('Факт без источника', 2, refusal_ru)
+    check('rag answer: non-refusal answer without citations is rejected',
+          uncited.rejected and uncited.refused
+          and uncited.text == refusal_ru, uncited)
+    mixed = validate_answer('Факт [S1] и выдумка [S9].', 2, refusal_ru)
+    check('rag answer: unknown citation markers are removed',
+          not mixed.rejected and mixed.text == 'Факт [S1] и выдумка .'
+          and mixed.valid_citations == [1] and mixed.removed_markers == 1,
+          mixed)
+    rows = [{'chat_id': -1001, 'message_id': 7, 'sent_at': '2026-01-01',
+             'sender_name': 'Аня', 'text': '<script>alert(1)</script>',
+             'permalink': 'https://t.me/chat/7'}]
+    sources = build_sources(rows, {-1001: 'Чат <b>'})
+    msgs = build_request_messages('вопрос?', sources, lang='ru',
+                                  refusal_text=refusal_ru)
+    check('rag prompt: evidence carries source number, id and untrusted rule',
+          len(msgs) == 2 and '[S1]' in msgs[1]['content']
+          and 'message_id=7' in msgs[1]['content']
+          and refusal_ru in msgs[0]['content']
+          and 'untrusted' in msgs[0]['content'].lower()
+          and 'Russian' in msgs[0]['content'], msgs)
+    outcome = rag_query.AskOutcome(
+        True, 'answered', answer='Ответ [S1] <b>x</b>',
+        sources=sources, coverage={'sent_from': '2026-01-01 00:00:00',
+                                   'sent_to': '2026-01-02 00:00:00',
+                                   'messages': 1})
+    html = rag_query.render_answer_html(outcome, 'ru')
+    check('rag render: model and chat text are HTML-escaped and link built in code',
+          '&lt;b&gt;x&lt;/b&gt;' in html
+          and '<script' not in html and '<b>x</b>' not in html
+          and 'Чат &lt;b&gt;' in html
+          and 'href="https://t.me/chat/7"' in html
+          and 'Проиндексировано' in html
+          and 'не вся история' in html, html)
+    check('rag render: source link falls back to stored ids',
+          source_url(None, -100123, 9) == 'https://t.me/c/123/9')
+    check('rag render: localized coverage is English when asked',
+          'Indexed from' in rag_query.render_answer_html(outcome, 'en'))
+    check('rag answer: public splitter splits long HTML lines',
+          len(bot.split_telegram_html('a' * 9000, limit=4000)) == 3)
+
+    # End-to-end: empty archive returns no_evidence without calling the model.
+    async def fail_call(msgs, max_tokens):
+        raise AssertionError('model must not be called without evidence')
+    db = await Database(':memory:').connect()
+    try:
+        empty = await rag_query.ask_archive(
+            BOT_CORE, Config.from_env({}, settings_file=''), db, None, 1,
+            'вопрос', answer_call=fail_call, lang='ru')
+        check('rag answer: no evidence makes no model call',
+              empty.ok and empty.status == 'no_evidence'
+              and empty.answer == refusal_ru, empty.as_dict())
+    finally:
+        await db.close()
+
+    # Stale vectors fall back to lexical and uncited output is refused.
+    profile = EmbeddingProfile('m', 'r', 'model.onnx', 2, 80,
+                               query_prefix='query:', passage_prefix='passage:',
+                               chunker_version='1')
+    cfg = Config.from_env({}, settings_file='')
+    cfg.rag_chunk_target_tokens = 40
+    cfg.rag_chunk_overlap_messages = 0
+    cfg.rag_final_chunks = 3
+    cfg.rag_context_window = 0
+    cfg.rag_max_context_chars = 5000
+    cfg.rag_max_query_chars = 50
+    db = await Database(':memory:').connect()
+    orig_resolve = engine.resolve_by_id
+    orig_member = engine.check_membership
+    async def ok_resolve(chat_id, client):
+        return object()
+    async def ok_member(client, chat_id, username=None):
+        return True
+    engine.resolve_by_id = ok_resolve
+    engine.check_membership = ok_member
+    try:
+        await db.add_chat(1, -1001, 'chat')
+        await db.enable_rag_chat(1, -1001, None)
+        await db.store_rag_batch(
+            1, -1001, 1,
+            [{'message_id': 10, 'topic_id': None,
+              'sent_at': '2026-01-01 10:00:00', 'sender_id': 1,
+              'sender_name': 'Аня', 'text': 'релиз в пятницу',
+              'reply_to': None, 'permalink': 'https://t.me/c/1/10',
+              'content_hash': 'h'}],
+            [{'topic_id': None, 'chunker_version': '1',
+              'embedding_model': 'old', 'embedding_fingerprint': 'old',
+              'embedding_dim': 2, 'first_message_id': 10,
+              'last_message_id': 10, 'message_ids': [10],
+              'sent_from': '2026-01-01 10:00:00',
+              'sent_to': '2026-01-01 10:00:00',
+              'text': '[10] 2026-01-01 10:00:00 Аня: релиз в пятницу',
+              'content_hash': 'c', 'embedding': pack_vector([1.0, 0.0])}],
+            cursor_message_id=10)
+        await db.swap_rag_generation(
+            1, -1001, 1, embedding_model='old',
+            embedding_fingerprint='old', chunker_version='1',
+            last_message_id=10)
+        class NoEmbed:
+            async def embed_query(self, text):
+                raise AssertionError('stale vectors must not be embedded')
+        # Stale state with profile mismatch; lexical still answers via fake.
+        async def cited_call(msgs, max_tokens):
+            return ('The release is on Friday [S1].', {'prompt_tokens': 1},
+                    'm', 'p')
+        res = await rag_query.ask_archive(
+            core=BOT_CORE, cfg=cfg, db=db, embedder=NoEmbed(), owner_id=1,
+            question='когда релиз?', lang='en', answer_call=cited_call)
+        check('rag answer: stale vectors are skipped, lexical still answers',
+              res.ok and res.status == 'answered'
+              and res.diagnostics.get('vector_skipped_stale_chats')
+              and 'The release is on Friday' in res.answer, res.as_dict())
+        async def uncited_call(msgs, max_tokens):
+            return ('The release is on Friday.', {}, 'm', 'p')
+        rej = await rag_query.ask_archive(
+            core=BOT_CORE, cfg=cfg, db=db, embedder=NoEmbed(), owner_id=1,
+            question='когда релиз?', lang='ru', answer_call=uncited_call)
+        check('rag answer: uncited model output becomes refusal with sources',
+              rej.status == 'refused_uncited' and rej.answer == refusal_ru
+              and len(rej.sources) == 1, rej.as_dict())
+        long_q = await rag_query.ask_archive(
+            core=BOT_CORE, cfg=cfg, db=db, embedder=NoEmbed(), owner_id=1,
+            question='x' * 100, lang='en', answer_call=cited_call)
+        check('rag answer: query length is capped',
+              not long_q.ok and long_q.error == 'question_too_long')
+    finally:
+        engine.resolve_by_id = orig_resolve
+        engine.check_membership = orig_member
+        await db.close()
+
+
+async def test_rag_usage():
+    from service import rag_query, quota
+    from service.db import Database
+
+    class _Usage:
+        def __init__(self, prompt=0, completion=0, total=0):
+            self.prompt_tokens = prompt
+            self.completion_tokens = completion
+            self.total_tokens = total
+
+    class _Response:
+        def __init__(self, text, usage=None):
+            self.choices = [type('C', (), {'message': type(
+                'M', (), {'content': text})()})()]
+            if usage is not None:
+                self.usage = usage
+
+    used = rag_query.usage_from_response(
+        _Response('hello', _Usage(11, 7, 18)), 100, 5)
+    check('rag usage: provider counters are recorded as-is',
+          used == {'prompt_tokens': 11, 'completion_tokens': 7,
+                   'total_tokens': 18, 'estimated': False}, used)
+    est = rag_query.usage_from_response(_Response('hello', None), 30, 6)
+    check('rag usage: missing provider counters fall back to a marked estimate',
+          est['estimated'] and est['prompt_tokens'] == 10
+          and est['completion_tokens'] == 2 and est['total_tokens'] == 12,
+          est)
+
+    db = await Database(':memory:').connect()
+    orig = (bot.resolve_model_with_reserve,
+            bot.select_api_key_for_new_summary,
+            bot.get_model_generation_config,
+            bot.provider_temperature,
+            bot.execute_gemini_request)
+    async def fake_execute(core, params, notify=None, provider=None):
+        return fake_execute.response
+    bot.resolve_model_with_reserve = lambda core, role=None: (
+        'tokenharbor', 'model-x', 'none', 100, None)
+    bot.select_api_key_for_new_summary = lambda core, provider=None: 'mask'
+    bot.get_model_generation_config = lambda core, model, provider=None: {
+        'output_max_tokens': 500}
+    bot.provider_temperature = lambda core, provider=None: 0
+    bot.execute_gemini_request = fake_execute
+    cfg = Config.from_env({}, settings_file='')
+    try:
+        fake_execute.response = _Response('ok', _Usage(20, 5, 25))
+        text, usage, model, provider = await rag_query.generate_grounded_answer(
+            BOT_CORE, cfg, db, 42, 'admin',
+            [{'role': 'user', 'content': 'hi'}], 100)
+        row = await db.get_token_usage(42, quota.day_key())
+        check('rag usage: answer tokens are recorded with runs=0',
+              text == 'ok' and usage['estimated'] is False
+              and row['runs'] == 0 and row['prompt_tokens'] == 20
+              and row['completion_tokens'] == 5
+              and row['total_tokens'] == 25, (usage, row))
+        fake_execute.response = _Response('ok', None)
+        _text, usage2, _m, _p = await rag_query.generate_grounded_answer(
+            BOT_CORE, cfg, db, 42, 'admin',
+            [{'role': 'user', 'content': 'hi'}], 100)
+        row2 = await db.get_token_usage(42, quota.day_key())
+        check('rag usage: omitted provider usage records a logged estimate',
+              usage2['estimated'] and row2['runs'] == 0
+              and row2['total_tokens'] > 25, (usage2, row2))
+    finally:
+        (bot.resolve_model_with_reserve,
+         bot.select_api_key_for_new_summary,
+         bot.get_model_generation_config,
+         bot.provider_temperature,
+         bot.execute_gemini_request) = orig
+        await db.close()
+
+
+async def _rag_local_smoke():
+    """Opt-in smoke test against the real local ONNX model (no network).
+
+    Skipped unless BOT_RAG_LOCAL_SMOKE=1 (the model files are downloaded on the
+    deployment host, not committed to git).
+    """
+    if os.environ.get('BOT_RAG_LOCAL_SMOKE') != '1':
+        return
+    from core.embeddings import LocalEmbedder, profile_from_core
+    profile = profile_from_core(BOT_CORE)
+    model_dir = os.environ.get('BOT_RAG_MODEL_DIR',
+                               'models/multilingual-e5-small')
+    embedder = LocalEmbedder(profile, model_dir, threads=1, batch_size=2)
+    try:
+        query = await embedder.embed_query('когда выйдет релиз?')
+        passages = await embedder.embed_passages([
+            'Релиз выйдет в пятницу после обеда.',
+            'Обсуждали рецепт борща и покупку продуктов.',
+        ])
+        import numpy as np
+        query_vec = np.asarray(query.vectors[0], dtype=np.float32)
+        scores = [float(np.dot(query_vec, np.asarray(v, dtype=np.float32)))
+                  for v in passages.vectors]
+        check('rag local smoke: real model ranks the relevant passage first',
+              len(query.vectors[0]) == profile.dimension
+              and scores[0] > scores[1], scores)
+    finally:
+        embedder.close()
+
 # The suite's groups, in the original order. `main(only=…)` runs only the
 # entries whose name contains one of the `only` substrings: a targeted run
 # costs seconds instead of the whole pass. Selected from pytest with
@@ -24326,6 +25490,15 @@ TEST_SEQUENCE = (
     _mention_ping_line,
     _daily_look_queue,
     _mention_bot,
+    test_rag_config,
+    test_rag_chunking,
+    test_rag_embeddings,
+    test_rag_db,
+    test_rag_retrieval,
+    test_rag_indexing,
+    test_rag_answer,
+    test_rag_usage,
+    _rag_local_smoke,
 )
 
 

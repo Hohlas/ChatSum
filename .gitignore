@@ -249,3 +249,6 @@ outreach/report*.csv
 outreach/report*.json
 outreach/manual*.csv
 outreach/topics_rescan*.csv
+
+# Local RAG embedding models (downloaded at deployment, never committed)
+models/

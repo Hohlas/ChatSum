@@ -308,7 +308,8 @@ async def _send_history_item(message, bot, owner_id: int, chat_row,
             ev(f"history file send failed: {type(exc).__name__}")
 
 
-def _chat_settings_kb(chat_row_id: int, topic_title: str = None) -> InlineKeyboardMarkup:
+def _chat_settings_kb(chat_row_id: int, topic_title: str = None,
+                      rag_enabled: bool = False) -> InlineKeyboardMarkup:
     """«Настройки саммари» одного чата: удалить, расписание, формат, приоритет.
 
     Одна дверь для редких действий: они не заслоняют частый выбор периода на
@@ -337,6 +338,9 @@ def _chat_settings_kb(chat_row_id: int, topic_title: str = None) -> InlineKeyboa
         # «Приоритет сообщений» is per chat now: its two lists belong to this chat.
         [InlineKeyboardButton(text=t("settings.priority"),
                               callback_data=f"chatprio:{chat_row_id}")],
+        *([[InlineKeyboardButton(text=t("rag.index_button"),
+                                 callback_data=f"rag:index:{chat_row_id}")]]
+          if rag_enabled else []),
         [InlineKeyboardButton(text=t("common.back"),
                               callback_data=f"chat:{chat_row_id}")],
     ])

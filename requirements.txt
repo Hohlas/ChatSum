@@ -7,4 +7,7 @@ apscheduler>=3.10.0
 aiogram==3.31.0
 aiosqlite>=0.19
 qrcode>=8.0
-
+# Local RAG embeddings (ONNX Runtime on CPU; no torch/transformers)
+onnxruntime>=1.20
+tokenizers>=0.20,<1
+numpy>=2.0

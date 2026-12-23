@@ -17,7 +17,7 @@ from service.db_common import (DELIVERY_FORMATS, DEFAULT_DELIVERY,  # noqa: F401
                                USER_ORDERS, DEFAULT_USER_ORDER, USER_FILTERS,
                                _user_filter_sql, _utcnow_iso, _msknow_iso,
                                EVENT_DETAIL_MAX)
-from service.db_schema import SCHEMA  # noqa: F401  (re-export facade)
+from service.db_schema import (SCHEMA, RAG_FTS_SCHEMA, RAG_CLEANUP_SCHEMA)  # noqa: F401  (re-export facade)
 from service.db_users import UsersQueries
 from service.db_payments import PaymentsQueries
 from service.db_invites import InvitesQueries
@@ -31,12 +31,14 @@ from service.db_schedules import ScheduleQueries
 from service.db_journal import JournalQueries
 from service.db_settings import SettingsQueries
 from service.db_outreach import OutreachQueries
+from service.db_rag import RagQueries
 
 
-class Database(UsersQueries, PaymentsQueries, InvitesQueries, ChatQueries, SummaryQueries, PublicationQueries, ShareQueries, PrefsQueries, MembershipQueries, ScheduleQueries, JournalQueries, SettingsQueries, OutreachQueries):
+class Database(UsersQueries, PaymentsQueries, InvitesQueries, ChatQueries, SummaryQueries, PublicationQueries, ShareQueries, PrefsQueries, MembershipQueries, ScheduleQueries, JournalQueries, SettingsQueries, OutreachQueries, RagQueries):
     def __init__(self, path: str = "bot_service.db"):
         self.path = path
         self._db: Optional[aiosqlite.Connection] = None
+        self.rag_fts_enabled: bool = False
 
     # ── lifecycle ──────────────────────────────────────────────────────────
     async def connect(self) -> "Database":
@@ -44,8 +46,43 @@ class Database(UsersQueries, PaymentsQueries, InvitesQueries, ChatQueries, Summa
         self._db.row_factory = aiosqlite.Row
         await self._migrate_legacy_schema()
         await self._db.executescript(SCHEMA)
+        # FTS5 is optional at the SQLite build level: the base schema never
+        # creates a virtual table, so a build without FTS5 still starts. Only
+        # the FTS table and its cleanup triggers (or the no-FTS cleanup
+        # triggers) are added after probing support.
+        self.rag_fts_enabled = await self._probe_fts5()
+        # Recreate cleanup triggers every connect: a DB first opened on a
+        # no-FTS SQLite build must not keep the no-FTS trigger body after a
+        # later move to an FTS-enabled build (and vice versa).
+        await self._db.executescript(
+            "DROP TRIGGER IF EXISTS rag_chats_delete;"
+            "DROP TRIGGER IF EXISTS rag_chats_topic_update;")
+        await self._db.executescript(
+            RAG_FTS_SCHEMA if self.rag_fts_enabled else RAG_CLEANUP_SCHEMA)
         await self._db.commit()
         return self
+
+    async def _probe_fts5(self) -> bool:
+        try:
+            cur = await self._db.execute(
+                "SELECT sqlite_compileoption_used('ENABLE_FTS5')")
+            row = await cur.fetchone()
+            if row and int(row[0] or 0):
+                return True
+        except Exception:
+            pass
+        try:
+            await self._db.execute(
+                "CREATE VIRTUAL TABLE temp.__rag_fts5_probe USING fts5(x)")
+            await self._db.execute("DROP TABLE temp.__rag_fts5_probe")
+            return True
+        except Exception:
+            try:
+                await self._db.execute(
+                    "DROP TABLE IF EXISTS temp.__rag_fts5_probe")
+            except Exception:
+                pass
+            return False
 
     async def _table_columns(self, name: str) -> Optional[set]:
         """Column names of a table, or None if the table does not exist."""

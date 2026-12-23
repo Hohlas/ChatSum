@@ -374,6 +374,25 @@ async def _run() -> None:
         ui_state = ui_module.UiState()
         outreach_state = outreach.CampaignState()
         runner_state = runner.RunnerState()
+        rag_embedder = None
+        if cfg.rag_enabled:
+            from core.embeddings import LocalEmbedder, profile_from_core
+            rag_profile = profile_from_core(core)
+            rag_embedder = LocalEmbedder(
+                rag_profile, cfg.rag_model_dir, threads=cfg.rag_threads,
+                batch_size=cfg.rag_batch_size)
+            try:
+                await rag_embedder.warm_up()
+                ev(f"rag: local embedding model ready "
+                   f"model={rag_profile.model_id} "
+                   f"variant={rag_profile.onnx_variant} "
+                   f"dim={rag_profile.dimension} "
+                   f"threads={rag_embedder.threads}")
+            except Exception as exc:          # noqa: BLE001
+                ev(f"rag: embedding model unavailable: "
+                   f"{type(exc).__name__}: {exc}")
+                rag_embedder.close()
+                rag_embedder = None
         scheduler = ScheduleRunner(core, ops_channel, cfg, db, bot, readers,
                                    publish_cache=publish_cache,
                                    inline_cache=inline_cache,
@@ -388,7 +407,8 @@ async def _run() -> None:
                          ops_channel=ops_channel,
                          outreach_state=outreach_state,
                          alert_service=alert_service,
-                         runner_state=runner_state))
+                         runner_state=runner_state,
+                         rag_embedder=rag_embedder))
         # Every unhandled handler error goes to the journal (kind='error') and
         # to the file log with a traceback (`service/errors.py`).
         install_error_handler(dp, db)
@@ -1215,6 +1235,11 @@ async def _run() -> None:
                 pass
         try:
             await core.http_client.aclose()
+        except Exception:
+            pass
+        try:
+            if rag_embedder is not None:
+                rag_embedder.close()
         except Exception:
             pass
         await db.close()

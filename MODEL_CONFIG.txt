@@ -145,3 +145,21 @@ GUEST_MODEL=deepseek-v4.1-flash:free
 # шлюзом срок, следующее саммари снова идёт на бесплатном.
 LLM_RESERVE_PROVIDER=opencode
 LLM_RESERVE_MODEL=glm-5.3-flash
+
+# ═══ ЛОКАЛЬНЫЕ ЭМБЕДДИНГИ ДЛЯ RAG (ONNX, CPU) ══════════════════════════════
+# Модель, вариант ONNX, размерность, лимит токенов и префиксы инструкций.
+# Файлы модели лежат вне git в BOT_RAG_MODEL_DIR (скачивает tools/rag_model.py);
+# fingerprint = model + revision/variant + dimension хранится с поколением
+# индекса, поэтому смена любого поля помечает индекс «нужна переиндексация».
+# Префиксы E5 — без хвостового пробела; пробел добавляется при сборке текста
+# (пустое значение = модель без префиксов, например MiniLM).
+RAG_EMBEDDING_MODEL=intfloat/multilingual-e5-small
+RAG_EMBEDDING_REVISION=614241f622f53c4eeff9890bdc4f31cfecc418b3
+RAG_EMBEDDING_ONNX_VARIANT=model.onnx
+RAG_EMBEDDING_DIM=384
+RAG_EMBEDDING_MAX_TOKENS=512
+RAG_EMBEDDING_QUERY_PREFIX=query:
+RAG_EMBEDDING_PASSAGE_PREFIX=passage:
+RAG_EMBEDDING_POOLING=mean
+RAG_EMBEDDING_NORMALIZE=1
+RAG_CHUNKER_VERSION=1

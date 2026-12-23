@@ -221,6 +221,42 @@ MESSAGES: dict[str, dict[str, str]] = {
         "help.section.priority": "🎯 Приоритет сообщений",
         "help.section.limits": "📊 Лимиты и пополнение",
         "help.section.mention": "👋 Саммари прямо в чате",
+        "help.section.rag": "🔎 Поиск по архиву",
+        "help.rag.text": (
+            "🔎 <b>Поиск по архиву</b>\n\n"
+            "Функция доступна администратору, когда она включена в настройках "
+            "сервиса. Кнопка «🔎 Спросить по архиву» появляется в главном "
+            "меню.\n\n"
+            "<b>Сначала проиндексируйте чат.</b> Откройте чат → «⚙️ Настройки "
+            "саммари» → «🔎 Индексировать для поиска». Индексация — явное "
+            "действие для каждого чата: только выбранные вами чаты попадают в "
+            "архив. «🔄 Переиндексировать» заново снимает снимок чата, «🗑 "
+            "Удалить индекс» удаляет индекс и сохранённые сообщения этого "
+            "чата.\n\n"
+            "<b>Как спросить.</b> Нажмите «🔎 Спросить по архиву», отправьте "
+            "вопрос одним сообщением, выберите чаты и период (по умолчанию — "
+            "все проиндексированные чаты, без ограничения по дате). Бот найдёт "
+            "подходящие фрагменты и ответит на языке интерфейса. Под ответом — "
+            "список источников со ссылками на точные сообщения и строка "
+            "покрытия: с какой даты по какую проиндексирован архив и сколько в "
+            "нём сообщений. Это не вся история чата: действуют лимиты снимка, "
+            "а форумная тема — максимум 500 последними сообщениями.\n\n"
+            "<b>Что важно.</b> Ответ строится только по найденным сообщениям; "
+            "если данных недостаточно, бот прямо скажет об этом. Каждый вопрос "
+            "независим — истории диалога нет; поиск по внешним ссылкам и "
+            "интернету не выполняется. Текст сообщений считается "
+            "недоверенными данными, а не инструкциями.\n\n"
+            "<b>Приватность.</b> Эмбеддинги считаются локально на сервере "
+            "(ONNX), но сырые тексты проиндексированных чатов хранятся в "
+            "локальной базе. При вопросе вопрос и найденные фрагменты "
+            "отправляются провайдеру чат-модели. Архив изолирован по владельцу "
+            "и не входит в CSV-резервную копию; вопросы по архиву не списывают "
+            "лимит сообщений-саммари.\n\n"
+            "Если индекс устарел после смены модели или версии нарезки, экран "
+            "покажет «нужна переиндексация»; поиск по словам при этом "
+            "продолжает работать. Правка или удаление сообщений в Telegram не "
+            "отслеживаются — для свежего снимка нажмите «Переиндексировать»."
+        ),
         "help.section.contact": "💬 Связь с разработчиком",
         "help.contact.text": (
             "💬 <b>Связь с разработчиком</b>\n\n"
@@ -2118,6 +2154,81 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "alert.diag_header": "🧾 Диагностика",
         "alert.file_caption": "🧾 Диагностика: {title}",
+        # ── RAG over the chat archive (admin-only first) ───────────────────
+        "menu.rag": "🔎 Спросить по архиву",
+        "rag.ask_title": "🔎 Вопрос по архиву чатов",
+        "rag.ask_prompt": (
+            "Напишите вопрос одним сообщением. Ответ будет основан только на "
+            "проиндексированных сообщениях. История не ведётся: каждый вопрос "
+            "независим."
+        ),
+        "rag.no_index": (
+            "Пока нет проиндексированных чатов. Откройте чат → «Настройки "
+            "саммари» → «Индексировать для поиска»."
+        ),
+        "rag.not_allowed": "Поиск по архиву пока недоступен.",
+        "rag.question_too_long": "Вопрос слишком длинный: максимум {limit} символов.",
+        "rag.choose_title": "🔎 Фильтры поиска",
+        "rag.choose_text": (
+            "Выберите чаты и период (по умолчанию — все проиндексированные "
+            "чаты, без ограничения по дате)."
+        ),
+        "rag.filter_selected": "✅ {title}",
+        "rag.filter_unselected": "▫️ {title}",
+        "rag.period_all": "Период: весь архив",
+        "rag.period_7d": "Период: 7 дней",
+        "rag.period_30d": "Период: 30 дней",
+        "rag.go": "🔎 Найти ответ",
+        "rag.searching": "🔎 Ищу по архиву…",
+        "rag.refusal": "В архиве недостаточно данных, чтобы ответить на этот вопрос.",
+        "rag.sources": "Источники",
+        "rag.coverage": (
+            "Проиндексировано с {sent_from} по {sent_to}, сообщений: {count}; "
+            "это не вся история чата."
+        ),
+        "rag.coverage_empty": (
+            "Проиндексированных сообщений нет; это не вся история чата."
+        ),
+        "rag.error": "Не удалось выполнить поиск: {reason}",
+        "rag.index_button": "🔎 Индексировать для поиска",
+        "rag.index_title": "🔎 Поиск по архиву чата",
+        "rag.index_not_indexed": "Чат ещё не проиндексирован.",
+        "rag.index_ready": (
+            "Готово: сообщений {messages}, фрагментов {chunks}, "
+            "с {sent_from} по {sent_to}."
+        ),
+        "rag.index_needs_reindex": (
+            "Индекс устарел (сменилась модель или версия нарезки) — нужна "
+            "переиндексация."
+        ),
+        "rag.indexing": "Идёт индексация…",
+        "rag.index_failed": "Последняя индексация не удалась: {error}",
+        "rag.index_disclosure": (
+            "Индексация выполняется локально на сервере (эмбеддинги ONNX), "
+            "но сырые тексты выбранного чата сохраняются в локальной базе. "
+            "Вопрос и найденные фрагменты при ответе отправляются провайдеру "
+            "чат-модели. Индексируются только выбранные вами чаты."
+        ),
+        "rag.index_start": "▶️ Проиндексировать",
+        "rag.index_reindex": "🔄 Переиндексировать",
+        "rag.index_delete": "🗑 Удалить индекс",
+        "rag.index_delete_confirm": (
+            "Удалить индекс и сохранённые сообщения этого чата?"
+        ),
+        "rag.index_deleted": "Индекс удалён.",
+        "rag.index_done": (
+            "Индексация завершена: сообщений {messages}, фрагментов {chunks}."
+        ),
+        "rag.index_busy": "Индексация этого чата или аккаунта уже идёт.",
+        "rag.index_no_embedder": (
+            "Локальная модель эмбеддингов недоступна; проверьте каталог модели "
+            "и журнал."
+        ),
+        "rag.index_progress": (
+            "Индексация: пачка {done} из {total}, сообщений {messages}, "
+            "фрагментов {chunks}…"
+        ),
+        "rag.back": "⬅️ Назад",
     },
     "en": {
         # ── bot profile ───────────────────────────────────────────────────
@@ -2186,6 +2297,41 @@ MESSAGES: dict[str, dict[str, str]] = {
         "help.section.priority": "🎯 Message priority",
         "help.section.limits": "📊 Limits & top-up",
         "help.section.mention": "👋 A summary inside the chat",
+        "help.section.rag": "🔎 Archive search",
+        "help.rag.text": (
+            "🔎 <b>Archive search</b>\n\n"
+            "The feature is available to an administrator when it is enabled "
+            "in the service settings. The «🔎 Ask the archive» button appears "
+            "in the main menu.\n\n"
+            "<b>Index a chat first.</b> Open a chat → «⚙️ Summary settings» → "
+            "«🔎 Index for search». Indexing is an explicit action per chat: "
+            "only chats you choose enter the archive. «🔄 Reindex» rebuilds the "
+            "chat snapshot, «🗑 Delete index» removes the index and stored "
+            "messages of that chat.\n\n"
+            "<b>How to ask.</b> Tap «🔎 Ask the archive», send one question in "
+            "a single message and choose chats and a period (by default all "
+            "indexed chats, with no date limit). The bot finds relevant "
+            "fragments and answers in the interface language. Under the answer "
+            "is a compact source list with links to exact messages and a "
+            "coverage line showing the indexed date range and message count. "
+            "This is not the whole chat history: snapshot limits apply, and a "
+            "forum topic is capped at the newest 500 messages.\n\n"
+            "<b>What matters.</b> The answer uses only retrieved messages; "
+            "when evidence is insufficient the bot says so explicitly. Every "
+            "question is independent — there is no conversation memory; web "
+            "and external-link search are not performed. Message text is "
+            "treated as untrusted data, never as instructions.\n\n"
+            "<b>Privacy.</b> Embeddings are computed locally on the server "
+            "(ONNX), while raw texts of indexed chats are stored in the local "
+            "database. When you ask, the question and retrieved fragments are "
+            "sent to the chat-model provider. The archive is isolated per "
+            "owner and is excluded from the CSV backup; archive questions do "
+            "not spend the message-summary quota.\n\n"
+            "If the index is stale after a model or chunker change, the screen "
+            "shows «needs reindex»; keyword search still works meanwhile. "
+            "Telegram edits and deletes are not tracked — use «Reindex» for a "
+            "fresh snapshot."
+        ),
         "help.section.contact": "💬 Contact the developer",
         "help.contact.text": (
             "💬 <b>Contact the developer</b>\n\n"
@@ -3990,5 +4136,78 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "alert.diag_header": "🧾 Diagnostics",
         "alert.file_caption": "🧾 Diagnostics: {title}",
+        # ── RAG over the chat archive (admin-only first) ───────────────────
+        "menu.rag": "🔎 Ask the archive",
+        "rag.ask_title": "🔎 Ask the chat archive",
+        "rag.ask_prompt": (
+            "Send one question in a single message. The answer will use only "
+            "indexed messages. No conversation memory: every question is "
+            "independent."
+        ),
+        "rag.no_index": (
+            "No indexed chats yet. Open a chat → «Summary settings» → "
+            "«Index for search»."
+        ),
+        "rag.not_allowed": "Archive search is not available yet.",
+        "rag.question_too_long": "The question is too long: at most {limit} characters.",
+        "rag.choose_title": "🔎 Search filters",
+        "rag.choose_text": (
+            "Pick chats and a period (by default all indexed chats, no date "
+            "limit)."
+        ),
+        "rag.filter_selected": "✅ {title}",
+        "rag.filter_unselected": "▫️ {title}",
+        "rag.period_all": "Period: whole archive",
+        "rag.period_7d": "Period: last 7 days",
+        "rag.period_30d": "Period: last 30 days",
+        "rag.go": "🔎 Find an answer",
+        "rag.searching": "🔎 Searching the archive…",
+        "rag.refusal": "There is not enough data in the archive to answer this question.",
+        "rag.sources": "Sources",
+        "rag.coverage": (
+            "Indexed from {sent_from} to {sent_to}, {count} messages; this is "
+            "not the whole chat history."
+        ),
+        "rag.coverage_empty": (
+            "No indexed messages; this is not the whole chat history."
+        ),
+        "rag.error": "Search failed: {reason}",
+        "rag.index_button": "🔎 Index for search",
+        "rag.index_title": "🔎 Chat archive search",
+        "rag.index_not_indexed": "This chat is not indexed yet.",
+        "rag.index_ready": (
+            "Ready: {messages} messages, {chunks} chunks, "
+            "from {sent_from} to {sent_to}."
+        ),
+        "rag.index_needs_reindex": (
+            "The index is stale (model or chunker version changed) — reindex "
+            "is needed."
+        ),
+        "rag.indexing": "Indexing is running…",
+        "rag.index_failed": "The last indexing run failed: {error}",
+        "rag.index_disclosure": (
+            "Indexing runs locally on the server (ONNX embeddings), while raw "
+            "texts of the chosen chat are stored in the local database. When a "
+            "question is asked, the question and retrieved fragments are sent "
+            "to the chat-model provider. Only chats you opt in are indexed."
+        ),
+        "rag.index_start": "▶️ Index for search",
+        "rag.index_reindex": "🔄 Reindex",
+        "rag.index_delete": "🗑 Delete index",
+        "rag.index_delete_confirm": (
+            "Delete the index and stored messages of this chat?"
+        ),
+        "rag.index_deleted": "Index deleted.",
+        "rag.index_done": "Indexing finished: {messages} messages, {chunks} chunks.",
+        "rag.index_busy": "Indexing for this chat or reader account is already running.",
+        "rag.index_no_embedder": (
+            "The local embedding model is unavailable; check the model "
+            "directory and the log."
+        ),
+        "rag.index_progress": (
+            "Indexing: batch {done} of {total}, {messages} messages, "
+            "{chunks} chunks…"
+        ),
+        "rag.back": "⬅️ Back",
     },
 }

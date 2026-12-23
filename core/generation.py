@@ -779,9 +779,20 @@ def load_model_config(core, filename):
                              'OPENROUTER_CHUNK_MAX_CHARS', 'NVIDIA_CHUNK_MAX_CHARS',
                              'OPENCODE_CHUNK_MAX_CHARS', 'TOKENHARBOR_CHUNK_MAX_CHARS',
                              'LLM_CHUNK_PARALLEL', 'LLM_CHUNK_DELAY_SEC',
-                             'LLM_REQUEST_DEADLINE_SEC'):
-                    if value:
-                        new_value = (value.strip().lower() if 'REASONING' in key
+                             'LLM_REQUEST_DEADLINE_SEC',
+                             'RAG_EMBEDDING_MODEL', 'RAG_EMBEDDING_REVISION',
+                             'RAG_EMBEDDING_ONNX_VARIANT', 'RAG_EMBEDDING_DIM',
+                             'RAG_EMBEDDING_MAX_TOKENS',
+                             'RAG_EMBEDDING_QUERY_PREFIX',
+                             'RAG_EMBEDDING_PASSAGE_PREFIX',
+                             'RAG_EMBEDDING_POOLING', 'RAG_EMBEDDING_NORMALIZE',
+                             'RAG_CHUNKER_VERSION'):
+                    is_prefix = key.endswith('_PREFIX')
+                    if value or is_prefix:
+                        lowered = ('REASONING' in key
+                                   or key in ('RAG_EMBEDDING_POOLING',
+                                              'RAG_EMBEDDING_NORMALIZE'))
+                        new_value = (value.strip().lower() if lowered
                                      else value.strip())
                         prev_value = seen_values.get(key)
                         if prev_value is not None and prev_value != new_value:
@@ -790,12 +801,13 @@ def load_model_config(core, filename):
                                   f"действует последняя строка")
                         seen_values[key] = new_value
                         vals[key] = new_value
-                        if key == 'REASONING_EFFORT':
-                            file_effort_generic = value.strip().lower()
-                        elif key == 'CHUNK_MAX_CHARS':
-                            file_chunk_generic = value.strip()
-                        elif key == 'TEMPERATURE':
-                            file_temp_generic = value.strip()
+                        if not key.startswith('RAG_'):
+                            if key == 'REASONING_EFFORT':
+                                file_effort_generic = value.strip().lower()
+                            elif key == 'CHUNK_MAX_CHARS':
+                                file_chunk_generic = value.strip()
+                            elif key == 'TEMPERATURE':
+                                file_temp_generic = value.strip()
                 elif key == 'USE_REASONING':
                     use_reasoning = value.lower() in ('true', 'yes', '1', 'on')
                 elif key == 'USE_HTML_EXPORT':
@@ -961,6 +973,45 @@ def load_model_config(core, filename):
                 print(f"⚠️  Неверное значение LLM_REQUEST_DEADLINE_SEC: "
                       f"{raw_deadline}. Ожидается число секунд > 0. "
                       f"Остаётся {DEFAULT_LLM_REQUEST_DEADLINE_SEC:g}с.")
+        # RAG embedding profile (MODEL_CONFIG.txt section). Bad values keep the
+        # previous value and warn; an empty prefix is valid (models without
+        # instructions, e.g. the MiniLM comparison profile).
+        for key, attr, allow_empty in (
+                ('RAG_EMBEDDING_MODEL', 'rag_embedding_model', False),
+                ('RAG_EMBEDDING_REVISION', 'rag_embedding_revision', False),
+                ('RAG_EMBEDDING_ONNX_VARIANT', 'rag_embedding_onnx_variant', False),
+                ('RAG_EMBEDDING_QUERY_PREFIX', 'rag_embedding_query_prefix', True),
+                ('RAG_EMBEDDING_PASSAGE_PREFIX', 'rag_embedding_passage_prefix', True),
+                ('RAG_EMBEDDING_POOLING', 'rag_embedding_pooling', False),
+                ('RAG_CHUNKER_VERSION', 'rag_chunker_version', False)):
+            if key not in seen_keys:
+                continue
+            value = vals.get(key, '')
+            if value or allow_empty:
+                setattr(core, attr, value)
+            else:
+                print(f"⚠️  Пустое значение {key} in {filename}; "
+                      f"оставляю {getattr(core, attr)!r}")
+        for key, attr in (('RAG_EMBEDDING_DIM', 'rag_embedding_dim'),
+                          ('RAG_EMBEDDING_MAX_TOKENS', 'rag_embedding_max_tokens')):
+            if key in seen_keys:
+                try:
+                    parsed_dim = int(vals.get(key, ''))
+                except (TypeError, ValueError):
+                    parsed_dim = 0
+                if parsed_dim > 0:
+                    setattr(core, attr, parsed_dim)
+                else:
+                    print(f"⚠️  Неверное значение {key}={vals.get(key)!r} "
+                          f"in {filename}; оставляю {getattr(core, attr)}")
+        if 'RAG_EMBEDDING_NORMALIZE' in seen_keys:
+            core.rag_embedding_normalize = vals.get(
+                'RAG_EMBEDDING_NORMALIZE', '1').lower() not in (
+                    '0', 'false', 'no', 'off', 'нет')
+        if core.rag_embedding_pooling not in ('mean', 'cls'):
+            print(f"⚠️  Неверное значение RAG_EMBEDDING_POOLING="
+                  f"{core.rag_embedding_pooling!r}; использую mean")
+            core.rag_embedding_pooling = 'mean'
         # Общее переопределение для активного провайдера (обратная совместимость).
         if vals.get('MODEL'):
             if core.llm_provider == 'openrouter':

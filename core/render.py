@@ -325,6 +325,24 @@ def _truncate_html_safe(html, limit=4000, suffix="\n\n⚠️ Сообщение 
     return truncated + suffix
 
 
+def split_telegram_html(html, header_len=0, limit=4000):
+    """Public Telegram-safe splitter: lines first, then hard-split overflow.
+
+    A line longer than the limit is cut into pieces of at most `limit` chars
+    instead of being dropped; callers that send HTML keep the SafeBot fallback
+    for a cut tag (see service.htmlsafe).
+    """
+    chunks = _split_telegram_html(html, header_len, limit=limit)
+    result = []
+    for chunk in chunks:
+        if len(chunk) <= limit:
+            result.append(chunk)
+        else:
+            for start in range(0, len(chunk), limit):
+                result.append(chunk[start:start + limit])
+    return result or [""]
+
+
 def _split_telegram_html(html, header_len, limit=4000):
     lines = html.split('\n')
     chunks = []

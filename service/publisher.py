@@ -546,17 +546,7 @@ class BotApiPublisher:
     def _split(self, text: str) -> list:
         if len(text) <= TELEGRAM_TEXT_LIMIT:
             return [text]
-        chunks = main._split_telegram_html(text, 0, limit=TELEGRAM_TEXT_LIMIT)
-        result = []
-        for chunk in chunks:
-            if len(chunk) <= TELEGRAM_TEXT_LIMIT:
-                result.append(chunk)
-            else:
-                # A single line longer than the limit: hard-split instead of
-                # dropping it (HTML may break; the fallback path then repairs).
-                for start in range(0, len(chunk), TELEGRAM_TEXT_LIMIT):
-                    result.append(chunk[start:start + TELEGRAM_TEXT_LIMIT])
-        return result or [""]
+        return main.split_telegram_html(text, 0, limit=TELEGRAM_TEXT_LIMIT)
 
     async def _send_chunk(self, chunk: str, parse_mode: Optional[str],
                           reply_markup=None) -> None:

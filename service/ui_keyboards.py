@@ -20,7 +20,8 @@ from service.ui_const import (CUSTOM_UNITS, DELIVERY_CHOICES, FIXED_PERIODS,
 from service.uiformat import last_period_label, question_button
 
 
-def main_menu_kb(is_admin: bool, novice: bool = False) -> InlineKeyboardMarkup:
+def main_menu_kb(is_admin: bool, novice: bool = False,
+                 rag: bool = False) -> InlineKeyboardMarkup:
     # Сетка 2 + 2 + 1: строки по две кнопки — меню компактнее, «📚 Чаты»
     # остаётся последней и отдельной, то есть во всю ширину у нижнего края —
     # ближе всего к большому пальцу. Важно: в Telegram кнопки одной строки
@@ -56,6 +57,9 @@ def main_menu_kb(is_admin: bool, novice: bool = False) -> InlineKeyboardMarkup:
         # need the screen (a novice is «no finished summary yet»).
         rows.append([InlineKeyboardButton(text=t("menu.recent"),
                                           callback_data="menu:recent")])
+    if rag:
+        rows.append([InlineKeyboardButton(text=t("menu.rag"),
+                                          callback_data="rag:ask")])
     rows.append([InlineKeyboardButton(text=t("menu.chats"), callback_data="menu:chats")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

@@ -112,6 +112,23 @@ SERVICE_SETTING_KEYS = (
     "BOT_ALERT_TRUNCATION_SILENT_ONLY",
     "BOT_ALERT_CHAT_ID",
     "BOT_OPS_CHAT_ID",
+    "BOT_RAG_ENABLED",
+    "BOT_RAG_ADMIN_ONLY",
+    "BOT_RAG_MODEL_DIR",
+    "BOT_RAG_THREADS",
+    "BOT_RAG_BATCH_SIZE",
+    "BOT_RAG_INDEX_BATCH_SIZE",
+    "BOT_RAG_MAX_INDEX_MESSAGES",
+    "BOT_RAG_CHUNK_TARGET_TOKENS",
+    "BOT_RAG_CHUNK_MAX_MESSAGES",
+    "BOT_RAG_CHUNK_OVERLAP_MESSAGES",
+    "BOT_RAG_LEXICAL_TOP",
+    "BOT_RAG_VECTOR_TOP",
+    "BOT_RAG_FINAL_CHUNKS",
+    "BOT_RAG_CONTEXT_WINDOW",
+    "BOT_RAG_MAX_CONTEXT_CHARS",
+    "BOT_RAG_MAX_QUERY_CHARS",
+    "BOT_RAG_MAX_ANSWER_TOKENS",
 )
 
 # Alert classes the admin can switch on/off (`BOT_ALERT_KINDS`). The same names
@@ -682,6 +699,26 @@ class Config:
     # The id belongs in BOT_CONFIG.txt, never in the secrets file: agents
     # and tools may read it.
     ops_chat_id: str = ""
+    # RAG over opted-in chat archives (local ONNX embeddings). Off by default;
+    # the first rollout is admin-only. The model profile itself (identity,
+    # variant, dimension, token limit, prefixes) lives in MODEL_CONFIG.txt.
+    rag_enabled: bool = False
+    rag_admin_only: bool = True
+    rag_model_dir: str = "models/multilingual-e5-small"
+    rag_threads: int = 1
+    rag_batch_size: int = 16
+    rag_index_batch_size: int = 16
+    rag_max_index_messages: int = 2000
+    rag_chunk_target_tokens: int = 375
+    rag_chunk_max_messages: int = 20
+    rag_chunk_overlap_messages: int = 2
+    rag_lexical_top: int = 50
+    rag_vector_top: int = 50
+    rag_final_chunks: int = 10
+    rag_context_window: int = 2
+    rag_max_context_chars: int = 20000
+    rag_max_query_chars: int = 500
+    rag_max_answer_tokens: int = 1200
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None,
@@ -843,6 +880,38 @@ class Config:
             alert_bot_token=(values.get("BOT_ALERT_BOT_TOKEN") or "").strip(),
             ops_chat_id=parse_alert_chat_id(values.get("BOT_OPS_CHAT_ID"),
                                             key="BOT_OPS_CHAT_ID"),
+            rag_enabled=_bool_env(values, "BOT_RAG_ENABLED", False),
+            rag_admin_only=_bool_env(values, "BOT_RAG_ADMIN_ONLY", True),
+            rag_model_dir=(values.get("BOT_RAG_MODEL_DIR")
+                           or "models/multilingual-e5-small").strip(),
+            rag_threads=min(2, max(1, _int_env(
+                values, "BOT_RAG_THREADS", 1))),
+            rag_batch_size=max(1, _int_env(
+                values, "BOT_RAG_BATCH_SIZE", 16)),
+            rag_index_batch_size=max(1, _int_env(
+                values, "BOT_RAG_INDEX_BATCH_SIZE", 16)),
+            rag_max_index_messages=max(1, _int_env(
+                values, "BOT_RAG_MAX_INDEX_MESSAGES", 2000)),
+            rag_chunk_target_tokens=max(32, _int_env(
+                values, "BOT_RAG_CHUNK_TARGET_TOKENS", 375)),
+            rag_chunk_max_messages=max(1, _int_env(
+                values, "BOT_RAG_CHUNK_MAX_MESSAGES", 20)),
+            rag_chunk_overlap_messages=max(0, _int_env(
+                values, "BOT_RAG_CHUNK_OVERLAP_MESSAGES", 2)),
+            rag_lexical_top=max(1, _int_env(
+                values, "BOT_RAG_LEXICAL_TOP", 50)),
+            rag_vector_top=max(1, _int_env(
+                values, "BOT_RAG_VECTOR_TOP", 50)),
+            rag_final_chunks=max(1, _int_env(
+                values, "BOT_RAG_FINAL_CHUNKS", 10)),
+            rag_context_window=max(0, _int_env(
+                values, "BOT_RAG_CONTEXT_WINDOW", 2)),
+            rag_max_context_chars=max(1000, _int_env(
+                values, "BOT_RAG_MAX_CONTEXT_CHARS", 20000)),
+            rag_max_query_chars=max(1, _int_env(
+                values, "BOT_RAG_MAX_QUERY_CHARS", 500)),
+            rag_max_answer_tokens=max(64, _int_env(
+                values, "BOT_RAG_MAX_ANSWER_TOKENS", 1200)),
         )
 
     def validate(self) -> list:
@@ -933,6 +1002,9 @@ class Config:
             f"{self.alert_chat_id or 'admins'}), "
             f"alert_bot={'set' if self.alert_bot_token else 'main'}, "
             f"ops_chat={self.ops_chat_id or 'off'}, "
+            f"rag={'on' if self.rag_enabled else 'off'}"
+            f"{' admin-only' if self.rag_admin_only else ''} "
+            f"(model_dir={self.rag_model_dir!r}, threads={self.rag_threads}), "
             f"user_reader_sessions={len(self.user_sessions)}, "
             f"user_reader_ids={sorted(self.user_readers)}, "
             f"token={'set' if self.bot_api_token else 'missing'}, "

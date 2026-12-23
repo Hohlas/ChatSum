@@ -1,0 +1,442 @@
+"""Indexing orchestration for the RAG archive.
+
+Flow: resolve the chat/reader/membership through `service.engine`, read the
+forum topic from `chats.topic_id`, collect through the archive collector, apply
+an explicit normalization/filter stage, chunk with the model tokenizer, embed
+locally in batches and commit messages + chunks + FTS rows + cursor atomically.
+A full rebuild writes a new generation and swaps it only after every batch
+succeeds; a failed rebuild discards the new generation and leaves the old one
+active. An incremental run advances `last_message_id` only on committed batches.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass
+
+from service import engine
+from service.log import ev
+from core.embeddings import EmbeddingError, pack_vector, profile_from_core
+from core.rag.chunking import (SourceMessage, chunk_messages,
+                               message_content_hash)
+
+
+class RagIndexBusy(RuntimeError):
+    """Another indexing job holds this chat or the reader account."""
+
+
+@dataclass
+class IndexOutcome:
+    ok: bool
+    mode: str = "incremental"       # rebuild | incremental
+    generation: int = 0
+    messages: int = 0
+    chunks: int = 0
+    error: str = ""
+    last_message_id: int = 0
+
+    def as_dict(self) -> dict:
+        return {
+            "ok": self.ok, "mode": self.mode,
+            "generation": self.generation, "messages": self.messages,
+            "chunks": self.chunks, "error": self.error,
+            "last_message_id": self.last_message_id,
+        }
+
+
+def normalize_archive_messages(raw_messages: list, excluded_users=None) -> list:
+    """Filter/normalize archive rows before they reach `rag_messages`.
+
+    Excluded users are dropped by sender name (case-insensitive), matching the
+    summary filter semantics; a referenced parent is never loaded or stored
+    here (only its id stays in `reply_to`). The summary `is_noise_message`
+    filter is deliberately NOT applied: the archive is raw evidence and short
+    factual messages can matter.
+    """
+    excluded = {str(name).strip().casefold()
+                for name in (excluded_users or ())
+                if str(name).strip()}
+    result = []
+    for raw in raw_messages or ():
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            continue
+        sender_name = str(raw.get("sender_name") or "").strip()
+        if sender_name and sender_name.casefold() in excluded:
+            continue
+        message_id = int(raw["message_id"])
+        result.append({
+            "message_id": message_id,
+            "topic_id": raw.get("topic_id"),
+            "sent_at": raw.get("sent_at") or raw.get("date") or "",
+            "sender_id": raw.get("sender_id"),
+            "sender_name": sender_name or "Unknown",
+            "text": text,
+            "reply_to": raw.get("reply_to"),
+            "permalink": raw.get("permalink"),
+            "content_hash": message_content_hash(text),
+        })
+    return result
+
+
+async def load_excluded_users(core, db, owner_id: int, chat_id: int) -> list:
+    """Per-chat excluded names from `filters`, falling back to the global list."""
+    values = await db.list_filters(owner_id, chat_id, "excluded")
+    if values:
+        return list(values)
+    return list(getattr(core, "excluded_users", None) or ())
+
+
+def rag_state_needs_reindex(state, profile) -> bool:
+    """Derived, never stored: model/fingerprint/chunker mismatch = stale index."""
+    if state is None:
+        return True
+    if state["active_generation"] is None:
+        return True
+    return (str(state["embedding_model"] or "") != str(profile.model_id)
+            or str(state["embedding_fingerprint"] or "") != profile.fingerprint
+            or str(state["chunker_version"] or "") != str(profile.chunker_version))
+
+
+def _source_messages(rows: list) -> list:
+    return [SourceMessage(
+        message_id=int(row["message_id"]),
+        sent_at=str(row.get("sent_at") or ""),
+        sender_id=row.get("sender_id"),
+        sender_name=str(row.get("sender_name") or "Unknown"),
+        text=str(row["text"]),
+        content_hash=str(row["content_hash"]),
+        reply_to=row.get("reply_to"),
+        permalink=row.get("permalink"),
+        topic_id=row.get("topic_id")) for row in rows]
+
+
+def _chunks_for_rows(rows: list, *, cfg, profile, embedder) -> list:
+    source = _source_messages(rows)
+    chunks = chunk_messages(
+        source,
+        count_tokens=embedder.count_tokens,
+        max_tokens=profile.max_tokens,
+        target_tokens=cfg.rag_chunk_target_tokens,
+        max_messages=cfg.rag_chunk_max_messages,
+        overlap_messages=cfg.rag_chunk_overlap_messages,
+        passage_prefix=profile.passage_prefix,
+        chunker_version=profile.chunker_version)
+    return chunks
+
+
+async def _chunks_for_rows_async(rows: list, *, cfg, profile, embedder) -> list:
+    """Chunk on the embedder's worker: tokenization/lazy load stay off the loop."""
+    run_blocking = getattr(embedder, "run_blocking", None)
+    if callable(run_blocking):
+        return await run_blocking(
+            _chunks_for_rows, rows, cfg=cfg, profile=profile, embedder=embedder)
+    return _chunks_for_rows(rows, cfg=cfg, profile=profile, embedder=embedder)
+
+
+async def _embed_chunks(chunks: list, *, cfg, profile, embedder) -> list:
+    if not chunks:
+        return []
+    vectors = []
+    tokens = 0
+    batches = 0
+    duration = 0.0
+    batch_size = max(1, int(cfg.rag_batch_size))
+    # Embed outside the DB transaction, in bounded batches, yielding to the
+    # event loop between them so Telegram stays responsive.
+    for offset in range(0, len(chunks), batch_size):
+        batch = chunks[offset:offset + batch_size]
+        result = await embedder.embed_passages([chunk.text for chunk in batch])
+        if len(result.vectors) != len(batch):
+            raise EmbeddingError(
+                f"vector count {len(result.vectors)} != chunk count {len(batch)}")
+        for vector in result.vectors:
+            if len(vector) != int(profile.dimension):
+                raise EmbeddingError("embedding dimension mismatch")
+        vectors.extend(result.vectors)
+        tokens += int(result.tokens)
+        batches += int(result.batches)
+        duration += float(result.duration_sec)
+        await asyncio.sleep(0)
+    ev(f"rag embed model={profile.model_id} chunks={len(chunks)} "
+       f"batches={batches} tokens={tokens} duration_s={duration:.2f}")
+    return vectors
+
+
+async def _store_batch(db, owner_id, chat_id, generation, rows, chunks,
+                       vectors, *, profile, topic_id=None,
+                       cursor_message_id=None, commit_cursor: bool = True):
+    stored_chunks = []
+    for chunk, vector in zip(chunks, vectors):
+        stored_chunks.append({
+            "topic_id": (rows[0].get("topic_id") if rows
+                         else topic_id),
+            "chunker_version": profile.chunker_version,
+            "embedding_model": profile.model_id,
+            "embedding_fingerprint": profile.fingerprint,
+            "embedding_dim": profile.dimension,
+            "first_message_id": chunk.first_message_id,
+            "last_message_id": chunk.last_message_id,
+            "message_ids": chunk.message_ids,
+            "sent_from": chunk.sent_from,
+            "sent_to": chunk.sent_to,
+            "text": chunk.text,
+            "content_hash": chunk.content_hash,
+            "embedding": pack_vector(vector),
+        })
+    return await db.store_rag_batch(
+        owner_id, chat_id, generation, rows, stored_chunks,
+        cursor_message_id=(cursor_message_id if commit_cursor else None))
+
+
+async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
+                        chat_id: int, *, embedder, reindex: bool = False,
+                        profile=None, client=None, collector=None,
+                        period: dict = None, progress=None,
+                        now=None) -> IndexOutcome:
+    """Build or extend one chat's RAG archive. Never logs message text."""
+    owner, chat = int(owner_id), int(chat_id)
+    key = (owner, chat)
+    profile = profile or profile_from_core(core)
+    if embedder is None:
+        return IndexOutcome(False, error="embedding model is not available")
+    embedder_profile = getattr(embedder, "profile", None)
+    if embedder_profile is not None and embedder_profile != profile:
+        return IndexOutcome(
+            False, error="embedding model profile changed; restart the service")
+    locks = getattr(runner_state, "index_reader_locks", None)
+    in_flight = getattr(runner_state, "index_in_flight", None)
+    if in_flight is not None and key in in_flight:
+        raise RagIndexBusy("chat is already indexing")
+    if in_flight is not None:
+        in_flight.add(key)
+    reader_key = ""
+    reader_lock = None
+    acquired_reader_lock = False
+    try:
+        row_id = await db.chat_row_id(owner, chat)
+        chat_row = (await db.get_chat_for_owner(row_id, owner)
+                    if row_id is not None else None)
+        if chat_row is None:
+            return IndexOutcome(False, error="chat is not in the owner's list")
+        username = chat_row["username"] if chat_row["username"] else None
+        topic_id, _ = await db.get_chat_topic(owner, chat)
+        reader_key = await engine.reader_for_chat(cfg, db, owner, chat)
+        if locks is not None:
+            reader_lock = locks.setdefault(reader_key, asyncio.Lock())
+            if reader_lock.locked():
+                raise RagIndexBusy("reader is already indexing")
+            await reader_lock.acquire()
+            acquired_reader_lock = True
+        if client is None:
+            client = (readers or {}).get(reader_key)
+        if client is None:
+            return _fail_status(db, owner, chat, "reader account is unavailable")
+        try:
+            await engine.resolve_by_id(chat, client)
+            member = await engine.check_membership(client, chat, username)
+        except Exception:
+            member = False
+        if not member:
+            return _fail_status(db, owner, chat, "reader is not in the chat")
+
+        state = await db.get_rag_state(owner, chat)
+        stale = rag_state_needs_reindex(state, profile)
+        full = bool(reindex or stale or state is None
+                    or (state is not None
+                        and not state["enabled"]))
+        mode = "rebuild" if full else "incremental"
+        await db.enable_rag_chat(owner, chat, topic_id)
+        await db.set_rag_status(owner, chat, "indexing",
+                                error=None)
+        state = await db.get_rag_state(owner, chat)
+
+        if full:
+            generation = await db.next_rag_generation(owner, chat)
+            last_committed = 0
+            total_messages = 0
+            total_chunks = 0
+            normalized = []
+            try:
+                excluded = await load_excluded_users(core, db, owner, chat)
+                collect_fn = collector or _default_collector()
+                period_args = dict(period or {})
+                raw = await collect_fn(
+                    core, chat, client=client, forum_topic_id=topic_id,
+                    limit=cfg.rag_max_index_messages, **period_args)
+                max_raw_id = max((int(item["message_id"]) for item in raw),
+                                 default=0)
+                normalized = normalize_archive_messages(raw, excluded)
+                total_messages = len(normalized)
+                batches = _split_batches(normalized, cfg.rag_index_batch_size)
+                for index, batch in enumerate(batches):
+                    chunks = await _chunks_for_rows_async(
+                        batch, cfg=cfg, profile=profile, embedder=embedder)
+                    vectors = await _embed_chunks(
+                        chunks, cfg=cfg, profile=profile, embedder=embedder)
+                    # Messages are staged in memory and written atomically at
+                    # swap time; a failed rebuild must not touch rag_messages.
+                    await _store_batch(
+                        db, owner, chat, generation, [], chunks, vectors,
+                        profile=profile, topic_id=topic_id,
+                        cursor_message_id=None, commit_cursor=False)
+                    total_chunks += len(chunks)
+                    last_committed = max(
+                        last_committed,
+                        max(int(row["message_id"]) for row in batch))
+                    _notify_progress(progress, index + 1, len(batches),
+                                     total_messages, total_chunks)
+                if not normalized and raw:
+                    last_committed = max_raw_id
+                await db.swap_rag_generation(
+                    owner, chat, generation,
+                    embedding_model=profile.model_id,
+                    embedding_fingerprint=profile.fingerprint,
+                    chunker_version=profile.chunker_version,
+                    last_message_id=max_raw_id or last_committed,
+                    indexed_at=None,
+                    messages=normalized)
+                ev(f"rag index done mode=rebuild owner={owner} chat={chat} "
+                   f"gen={generation} messages={total_messages} "
+                   f"chunks={total_chunks}")
+                return IndexOutcome(True, mode, generation, total_messages,
+                                    total_chunks, "",
+                                    max_raw_id or last_committed)
+            except Exception as exc:
+                await db.discard_rag_generation(owner, chat, generation)
+                return await _fail_status(
+                    db, owner, chat, _short_error(exc),
+                    generation=generation, mode=mode)
+        # ── incremental: append to the active generation ───────────────────
+        generation = int(state["active_generation"])
+        cursor = int(state["last_message_id"] or 0)
+        try:
+            excluded = await load_excluded_users(core, db, owner, chat)
+            collect_fn = collector or _default_collector()
+            period_args = dict(period or {})
+            new_raw = await collect_fn(
+                core, chat, client=client, forum_topic_id=topic_id,
+                min_id=cursor, limit=cfg.rag_max_index_messages,
+                oldest_first=True, **period_args)
+        except Exception as exc:
+            return await _fail_status(
+                db, owner, chat, _short_error(exc), generation=generation,
+                mode=mode)
+        if not new_raw:
+            await db.set_rag_status(owner, chat, "idle", error=None)
+            return IndexOutcome(True, mode, generation, 0, 0, "", cursor)
+        normalized = normalize_archive_messages(new_raw, excluded)
+        max_raw_id = max((int(item["message_id"]) for item in new_raw),
+                         default=cursor)
+        if not normalized:
+            await db.store_rag_batch(
+                owner, chat, generation, [], [],
+                cursor_message_id=max_raw_id, status="idle", error=None)
+            return IndexOutcome(True, mode, generation, 0, 0, "",
+                                max_raw_id)
+        total_messages = 0
+        total_chunks = 0
+        batches = _split_batches(normalized, cfg.rag_index_batch_size)
+        try:
+            for index, batch in enumerate(batches):
+                chunks = await _chunks_for_rows_async(
+                    batch, cfg=cfg, profile=profile, embedder=embedder)
+                vectors = await _embed_chunks(
+                    chunks, cfg=cfg, profile=profile, embedder=embedder)
+                cursor_batch = max(int(row["message_id"]) for row in batch)
+                await _store_batch(
+                    db, owner, chat, generation, batch, chunks, vectors,
+                    profile=profile, topic_id=topic_id,
+                    cursor_message_id=cursor_batch, commit_cursor=True)
+                total_messages += len(batch)
+                total_chunks += len(chunks)
+                cursor = max(cursor, cursor_batch)
+                _notify_progress(progress, index + 1, len(batches),
+                                 total_messages, total_chunks)
+            if max_raw_id > cursor:
+                await db.store_rag_batch(
+                    owner, chat, generation, [], [],
+                    cursor_message_id=max_raw_id, status="idle", error=None)
+                cursor = max_raw_id
+            else:
+                await db.set_rag_status(owner, chat, "idle", error=None)
+            ev(f"rag index done mode=incremental owner={owner} chat={chat} "
+               f"gen={generation} messages={total_messages} "
+               f"chunks={total_chunks}")
+            return IndexOutcome(True, mode, generation, total_messages,
+                                total_chunks, "", cursor)
+        except Exception as exc:
+            return await _fail_status(
+                db, owner, chat, _short_error(exc), generation=generation,
+                mode=mode)
+    except RagIndexBusy:
+        raise
+    finally:
+        if in_flight is not None:
+            in_flight.discard(key)
+        if (reader_lock is not None and acquired_reader_lock
+                and reader_lock.locked()):
+            reader_lock.release()
+
+
+def _default_collector():
+    from core.collect import collect_archive_messages
+
+    async def _collect(core, chat_id, *, client=None, forum_topic_id=None,
+                       min_id=None, limit=None, oldest_first=False, **period):
+        return await collect_archive_messages(
+            core, chat_id, min_id=min_id, limit=limit, client=client,
+            forum_topic_id=forum_topic_id, topic_id=forum_topic_id,
+            oldest_first=oldest_first, **period)
+    return _collect
+
+
+def _split_batches(rows: list, size: int) -> list:
+    size = max(1, int(size or 1))
+    return [rows[i:i + size] for i in range(0, len(rows), size)]
+
+
+def _short_error(exc: Exception) -> str:
+    text = str(exc) or type(exc).__name__
+    return f"{type(exc).__name__}: {text}"[:240]
+
+
+async def _fail_status(db, owner, chat, error, *, generation=0, mode="index"):
+    try:
+        await db.set_rag_status(owner, chat, "failed", error=error)
+    except Exception:
+        pass
+    ev(f"rag index failed owner={owner} chat={chat} error={error[:120]}")
+    return IndexOutcome(False, mode, generation, 0, 0, error)
+
+
+class ProgressThrottle:
+    """Rate-limit UI progress callbacks for a long indexing job."""
+
+    def __init__(self, callback=None, min_interval: float = 5.0):
+        self.callback = callback
+        self.min_interval = float(min_interval)
+        self._last = 0.0
+
+    async def maybe(self, payload: dict) -> None:
+        if self.callback is None:
+            return
+        now = time.monotonic()
+        if now - self._last < self.min_interval:
+            return
+        self._last = now
+        await self.callback(payload)
+
+
+def _notify_progress(progress, done, total, messages, chunks):
+    if progress is None:
+        return
+    payload = {"done": done, "total": total,
+               "messages": messages, "chunks": chunks}
+    try:
+        result = progress.maybe(payload) if hasattr(progress, "maybe") else progress(payload)
+        if asyncio.iscoroutine(result):
+            asyncio.create_task(result)
+    except Exception:
+        pass

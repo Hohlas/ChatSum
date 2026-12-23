@@ -127,6 +127,20 @@ class CoreConfig:
     chunk_parallel: int = 1
     chunk_delay_seconds: float = 0.0
     llm_request_deadline_sec: float = 0.0
+    # Local ONNX embedding profile for RAG (`MODEL_CONFIG.txt`, env fallback).
+    # The model identity, variant, dimension, token limit and text prefixes
+    # belong to the model, not to retrieval code; the configured values are
+    # folded into the embedding fingerprint stored with each index generation.
+    rag_embedding_model: str = 'intfloat/multilingual-e5-small'
+    rag_embedding_revision: str = '614241f622f53c4eeff9890bdc4f31cfecc418b3'
+    rag_embedding_onnx_variant: str = 'model.onnx'
+    rag_embedding_dim: int = 384
+    rag_embedding_max_tokens: int = 512
+    rag_embedding_query_prefix: str = 'query:'
+    rag_embedding_passage_prefix: str = 'passage:'
+    rag_embedding_pooling: str = 'mean'
+    rag_embedding_normalize: bool = True
+    rag_chunker_version: str = '1'
 
 
 def build_core_config(env=None):
@@ -180,6 +194,25 @@ def build_core_config(env=None):
     cfg.guest_model = get('GUEST_MODEL')
     cfg.reserve_provider = get('LLM_RESERVE_PROVIDER').lower()
     cfg.reserve_model = get('LLM_RESERVE_MODEL')
+
+    # RAG embedding profile (env fallback; MODEL_CONFIG.txt wins).
+    cfg.rag_embedding_model = get('RAG_EMBEDDING_MODEL') or cfg.rag_embedding_model
+    cfg.rag_embedding_revision = get('RAG_EMBEDDING_REVISION') or cfg.rag_embedding_revision
+    cfg.rag_embedding_onnx_variant = get('RAG_EMBEDDING_ONNX_VARIANT') or cfg.rag_embedding_onnx_variant
+    _rag_dim = _int_env('RAG_EMBEDDING_DIM', source)
+    if _rag_dim and _rag_dim > 0:
+        cfg.rag_embedding_dim = _rag_dim
+    _rag_max = _int_env('RAG_EMBEDDING_MAX_TOKENS', source)
+    if _rag_max and _rag_max > 0:
+        cfg.rag_embedding_max_tokens = _rag_max
+    if 'RAG_EMBEDDING_QUERY_PREFIX' in source:
+        cfg.rag_embedding_query_prefix = get('RAG_EMBEDDING_QUERY_PREFIX')
+    if 'RAG_EMBEDDING_PASSAGE_PREFIX' in source:
+        cfg.rag_embedding_passage_prefix = get('RAG_EMBEDDING_PASSAGE_PREFIX')
+    cfg.rag_embedding_pooling = (get('RAG_EMBEDDING_POOLING') or cfg.rag_embedding_pooling).lower()
+    cfg.rag_embedding_normalize = get('RAG_EMBEDDING_NORMALIZE', '1').lower() not in (
+        '0', 'false', 'no', 'off', 'нет')
+    cfg.rag_chunker_version = get('RAG_CHUNKER_VERSION') or cfg.rag_chunker_version
 
     # OpenCode Go требует заголовок x-opencode-session на каждом запросе: без
     # него шлюз отвечает 400 MissingSessionID. Один id на процесс.

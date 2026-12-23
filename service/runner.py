@@ -81,6 +81,13 @@ class RunnerState:
         self.active_runs: dict = {}
         self.queued_runs: dict = {}
         self.in_flight: set = set()
+        # Indexing jobs have their own slot space: sharing `in_flight` (owner
+        # ids) or `active_summaries` (one-summary-per-owner) would collide with
+        # summary accounting. A per-chat slot and a per-reader lock keep one
+        # job per archive and one job per reader account without blocking the
+        # owner's summaries.
+        self.index_in_flight: set = set()
+        self.index_reader_locks: dict = {}
         self.publish_in_flight: set = set()
         self.publish_recent: dict = {}
         self.pending_truncation: dict = {}
@@ -1575,14 +1582,17 @@ async def _tell_scheduled(runner_state, bot, db, owner_id: int, chat_id: int, or
 
 
 def in_flight_counts(runner_state) -> tuple[int, int]:
-    """`(summaries, publications)` still running — what a restart waits for.
+    """`(summaries+indexing, publications)` still running — restart drain.
 
-    Two different sets: a summary call (`IN_FLIGHT`) and a publication the owner
-    asked for with the «Опубликовать» button (`PUBLISH_IN_FLIGHT`). Both are work
-    already under way, both talk to Telegram, and both are damaged by a session
-    closed under them.
+    Separate sets: summary calls (`in_flight`), RAG indexing jobs
+    (`index_in_flight`) and a publication the owner asked for with the
+    «Опубликовать» button (`publish_in_flight`). All are work already under way
+    that a session close would damage; indexing does not share the summary
+    slots, so it cannot block or release them.
     """
-    return len(runner_state.in_flight), len(runner_state.publish_in_flight)
+    return (len(runner_state.in_flight)
+            + len(getattr(runner_state, "index_in_flight", ())),
+            len(runner_state.publish_in_flight))
 
 
 async def wait_for_running(runner_state, seconds: float, step: float = 1.0) -> int:
@@ -1597,7 +1607,9 @@ async def wait_for_running(runner_state, seconds: float, step: float = 1.0) -> i
     `TimeoutStopSec`, and one summary must not hold the whole service hostage.
     """
     deadline = time.monotonic() + max(0.0, float(seconds))
-    while runner_state.in_flight or runner_state.publish_in_flight:
+    while (runner_state.in_flight
+           or runner_state.publish_in_flight
+           or getattr(runner_state, "index_in_flight", None)):
         left = deadline - time.monotonic()
         if left <= 0:
             break

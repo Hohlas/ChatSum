@@ -50,6 +50,8 @@ import subprocess
 from collections import defaultdict
 
 from service.db import SCHEMA
+from service.db_schema import (RAG_FTS_SCHEMA, RAG_CLEANUP_SCHEMA,
+                               fts5_available)
 
 STATE_SUBDIR = "state"
 EVENTS_SUBDIR = "events"
@@ -366,7 +368,9 @@ def _read_csv(path: str):
 
 
 def _is_empty(con: sqlite3.Connection) -> bool:
-    for table in ("users", "events"):
+    tables = list(TABLE_COLUMNS) + ["events", "rag_chat_state",
+                                    "rag_messages", "rag_chunks"]
+    for table in tables:
         try:
             if con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
                 return False
@@ -391,11 +395,25 @@ def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
     con = sqlite3.connect(db_path)
     try:
         con.executescript(SCHEMA)
+        has_fts = fts5_available(con)
+        con.executescript(
+            "DROP TRIGGER IF EXISTS rag_chats_delete;"
+            "DROP TRIGGER IF EXISTS rag_chats_topic_update;")
+        con.executescript(RAG_FTS_SCHEMA if has_fts else RAG_CLEANUP_SCHEMA)
         con.execute("BEGIN")
         if not force and not _is_empty(con):
             raise BackupError(
                 f"{db_path} already holds state; pass --force to replace it")
         counts = {}
+        if force:
+            # RAG archive is rebuildable and NOT in the snapshot. On an
+            # existing DB it must be cleared explicitly, otherwise private
+            # indexed text and vectors survive a restore that pretends to
+            # replace the state.
+            if has_fts:
+                con.execute("DELETE FROM rag_chunks_fts")
+            for table in ("rag_chunks", "rag_messages", "rag_chat_state"):
+                con.execute(f"DELETE FROM {table}")
         for table in TABLE_COLUMNS:
             if force:
                 con.execute(f"DELETE FROM {table}")

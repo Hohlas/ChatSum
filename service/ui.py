@@ -44,7 +44,8 @@ from aiogram.types import (BotCommand, CallbackQuery, FSInputFile,
 import main
 from service import (alerts, engine, guest_talk, i18n, inline_publish,
                      letters as letters_mod, mention, ops,
-                     outreach, payments, publish, quota, refs, runner, stars)
+                     outreach, payments, publish, quota, refs, runner, stars,
+                     ui_rag)
 from service.db import (DEFAULT_USER_ORDER, DELIVERY_FORMATS, USER_FILTERS,
                         USER_ORDERS)
 from service.htmlsafe import escape_html
@@ -311,7 +312,7 @@ async def _open_add_chat(message: Message, state, novice: bool, db=None,
 def build_router(cfg, db, readers, scheduler=None, *,
                  ui_state, core, engine_state, ops_channel, publish_cache,
                  outreach_state, alert_service, runner_state,
-                 inline_cache) -> Router:
+                 inline_cache, rag_embedder=None) -> Router:
     """Handlers close over `core` and `ui_state` (the process objects).
 
     Explicit on purpose: the UI must not reach for a module-level object, so the
@@ -393,7 +394,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
                              reply_markup=_menu_keyboard())
         await message.answer(t("menu.title"),
                              reply_markup=main_menu_kb(
-                                 is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
 
     # ── /menu and /help behind the client's bot-menu button ───────────────
     @router.message(Command("menu"))
@@ -406,7 +408,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
             return
         await message.answer(t("menu.title"),
                              reply_markup=main_menu_kb(
-                                 is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
 
     @router.message(Command("help"))
     async def on_help_command(message: Message, state: FSMContext):
@@ -515,7 +518,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
             await message.answer(t("common.cancelled"), reply_markup=_menu_keyboard())
         await message.answer(t("menu.title"),
                              reply_markup=main_menu_kb(
-                                 is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
 
     # ── invite code entered as text ───────────────────────────────────────
     @router.message(StateFilter(UI.waiting_invite_code))
@@ -533,7 +537,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
             is_admin = cfg.is_admin(user.id)
             await message.answer(t("menu.title"),
                                  reply_markup=main_menu_kb(
-                                     is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
         else:
             await message.answer(t("invite.invalid"))
             ev(f"invite rejected user_id={user.id}")
@@ -567,7 +572,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
                              reply_markup=ReplyKeyboardRemove())
         await message.answer(t("menu.title"),
                              reply_markup=main_menu_kb(
-                                 is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
 
     # ── reply keyboard: the sample summary ────────────────────────────────
     @router.message(F.text.in_(SAMPLE_WORDS))
@@ -607,7 +613,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
                 await message.answer(
                     t("menu.title"),
                     reply_markup=main_menu_kb(
-                        is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
 
     # ── a mention in an unconnected chat: the DM carries the chat ─────────
     @router.callback_query(F.data.startswith("madd:"))
@@ -676,7 +683,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
                 await message.answer(
                     t("menu.title"),
                     reply_markup=main_menu_kb(
-                        is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
 
     # ── custom period: the number arrives as a message ────────────────────
     @router.message(StateFilter(UI.waiting_custom_period))
@@ -740,7 +748,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
             await _ack(cb, t("common.blocked"))
             return
         await _show_screen(cb, t("menu.title"),
-                           main_menu_kb(is_admin, menu_minimal(row, is_admin)))
+                           main_menu_kb(is_admin, menu_minimal(row, is_admin),
+                                        rag=ui_rag.rag_allowed(cfg, cb.from_user.id)))
 
     @router.callback_query(F.data == "menu:chats")
     async def cb_chats(cb: CallbackQuery, state: FSMContext):
@@ -1476,7 +1485,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
         await _show_screen(
             cb, t("card.settings_title", title=_chat_title_html(chat_row)),
             _chat_settings_kb(chat_row["id"],
-                              _row_field(chat_row, "topic_title")))
+                              _row_field(chat_row, "topic_title"),
+                              rag_enabled=ui_rag.rag_allowed(cfg, cb.from_user.id)))
 
     # ── «🧵 Тема»: which forum topic the chat is about ────────────────────
     async def _topic_screen(cb: CallbackQuery, chat_row, note: str = None):
@@ -2898,7 +2908,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
             await message.answer(t("common.cancelled"), reply_markup=_menu_keyboard())
             await message.answer(t("menu.title"),
                              reply_markup=main_menu_kb(
-                                 is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
             return
         name = (str(message.text) or "").strip()
         if not name or len(name) > 64:
@@ -3175,7 +3186,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
             await message.answer(t("common.cancelled"), reply_markup=_menu_keyboard())
             await message.answer(t("menu.title"),
                              reply_markup=main_menu_kb(
-                                 is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
             return
         hhmm = parse_hhmm(message.text)
         if hhmm is None:
@@ -3398,7 +3410,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
             await message.answer(t("common.cancelled"), reply_markup=_menu_keyboard())
             await message.answer(t("menu.title"),
                              reply_markup=main_menu_kb(
-                                 is_admin, menu_minimal(row, is_admin)))
+                                 is_admin, menu_minimal(row, is_admin),
+                                 rag=ui_rag.rag_allowed(cfg, message.from_user.id)))
             return
         need = parse_min_messages(message.text)
         if need is None:
@@ -5808,4 +5821,10 @@ def build_router(cfg, db, readers, scheduler=None, *,
             return
         await _ack(cb)
 
+    ui_rag.register_rag_handlers(
+        router, cfg=cfg, db=db, readers=readers, core=core,
+        engine_state=engine_state, ops_channel=ops_channel,
+        publish_cache=publish_cache, outreach_state=outreach_state,
+        alert_service=alert_service, runner_state=runner_state,
+        ui_state=ui_state, embedder=rag_embedder)
     return router

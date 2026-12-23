@@ -640,4 +640,155 @@ CREATE TABLE IF NOT EXISTS payments (
   refunded_at                 TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(tg_user_id, id);
+
+-- ── RAG archive (local ONNX embeddings) ────────────────────────────────────
+-- Index data is rebuildable and deliberately NOT part of the CSV backup
+-- (`service/backup.py::TABLE_COLUMNS`); `restore --force` clears it explicitly.
+-- Every row is isolated by owner_id and every retrieval query carries the
+-- authenticated owner id.
+CREATE TABLE IF NOT EXISTS rag_chat_state (
+  owner_id              INTEGER NOT NULL,
+  chat_id               INTEGER NOT NULL,
+  topic_id              INTEGER,
+  enabled               INTEGER NOT NULL DEFAULT 0,
+  status                TEXT NOT NULL DEFAULT 'idle', -- idle | indexing | failed
+  embedding_model       TEXT,
+  embedding_fingerprint TEXT,
+  chunker_version       TEXT,
+  active_generation     INTEGER,
+  last_message_id       INTEGER,
+  last_indexed_at       TEXT,
+  last_error            TEXT,
+  PRIMARY KEY (owner_id, chat_id)
+);
+
+CREATE TABLE IF NOT EXISTS rag_messages (
+  owner_id    INTEGER NOT NULL,
+  chat_id     INTEGER NOT NULL,
+  message_id  INTEGER NOT NULL,
+  topic_id    INTEGER,
+  sent_at     TEXT,
+  sender_id   INTEGER,
+  sender_name TEXT,
+  text        TEXT NOT NULL,
+  reply_to    INTEGER,
+  permalink   TEXT,
+  content_hash TEXT NOT NULL,
+  indexed_at  TEXT,
+  PRIMARY KEY (owner_id, chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rag_messages_chat
+  ON rag_messages(owner_id, chat_id, message_id);
+
+CREATE TABLE IF NOT EXISTS rag_chunks (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  generation            INTEGER NOT NULL,
+  owner_id              INTEGER NOT NULL,
+  chat_id               INTEGER NOT NULL,
+  topic_id              INTEGER,
+  chunker_version       TEXT NOT NULL,
+  embedding_model       TEXT NOT NULL,
+  embedding_fingerprint TEXT NOT NULL,
+  embedding_dim         INTEGER NOT NULL,
+  first_message_id      INTEGER NOT NULL,
+  last_message_id       INTEGER NOT NULL,
+  message_ids           TEXT NOT NULL,
+  sent_from             TEXT,
+  sent_to               TEXT,
+  text                  TEXT NOT NULL,
+  content_hash          TEXT NOT NULL,
+  created_at            TEXT NOT NULL,
+  embedding             BLOB NOT NULL,
+  UNIQUE(owner_id, chat_id, generation, content_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_scope
+  ON rag_chunks(owner_id, chat_id, generation);
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_generation
+  ON rag_chunks(owner_id, chat_id, generation, embedding_model,
+                embedding_fingerprint, chunker_version);
 """
+
+
+# FTS5 is optional at the SQLite build level. `SCHEMA` never contains a virtual
+# table, so a build without FTS5 still starts; `Database.connect` (and backup
+# restore) executes this block only after probing support. The RAG archive
+# works without FTS in lexical-disabled diagnostics mode.
+RAG_FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
+  text,
+  tokenize = 'unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS rag_chats_delete AFTER DELETE ON chats
+BEGIN
+  DELETE FROM rag_chunks_fts
+   WHERE rowid IN (SELECT id FROM rag_chunks
+                    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id);
+  DELETE FROM rag_chunks
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_messages
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_chat_state
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS rag_chats_topic_update
+AFTER UPDATE OF topic_id ON chats
+WHEN OLD.topic_id IS NOT NEW.topic_id
+BEGIN
+  DELETE FROM rag_chunks_fts
+   WHERE rowid IN (SELECT id FROM rag_chunks
+                    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id);
+  DELETE FROM rag_chunks
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_messages
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_chat_state
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+END;
+"""
+
+# Cleanup triggers without an FTS table (SQLite built without FTS5).
+RAG_CLEANUP_SCHEMA = """
+CREATE TRIGGER IF NOT EXISTS rag_chats_delete AFTER DELETE ON chats
+BEGIN
+  DELETE FROM rag_chunks
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_messages
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_chat_state
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS rag_chats_topic_update
+AFTER UPDATE OF topic_id ON chats
+WHEN OLD.topic_id IS NOT NEW.topic_id
+BEGIN
+  DELETE FROM rag_chunks
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_messages
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_chat_state
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+END;
+"""
+
+
+def fts5_available(con) -> bool:
+    """Whether this SQLite connection supports FTS5 (sync sqlite3 helper)."""
+    try:
+        row = con.execute(
+            "SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()
+        if row and int(row[0] or 0):
+            return True
+    except Exception:
+        pass
+    try:
+        con.execute("CREATE VIRTUAL TABLE temp.__rag_fts5_probe USING fts5(x)")
+        con.execute("DROP TABLE temp.__rag_fts5_probe")
+        return True
+    except Exception:
+        return False
+
+
+RAG_TABLES = ("rag_chat_state", "rag_messages", "rag_chunks", "rag_chunks_fts")

@@ -622,3 +622,180 @@ async def collect_messages(core, chat_id, hours=None, days=None, limit=None, ran
             print(f"⚠️  Не удалось загрузить некоторые родительские сообщения: {e}")
     
     return messages_data, chat_id_str, period_start_date
+
+
+# ── RAG archive collector ───────────────────────────────────────────────────
+# Dedicated collector for the RAG archive: unlike `collect_messages` it keeps
+# structured sender ids/permalinks, supports a `min_id` cursor for incremental
+# reads and never auto-loads reply parents (context expansion reads neighbours
+# from `rag_messages`, so an incremental batch stays deterministic).
+
+def message_permalink(chat_id, username, message_id, topic_id=None) -> str:
+    """Public t.me link to a message; channel/private link without username."""
+    mid = int(message_id)
+    if username:
+        url = f"https://t.me/{str(username).lstrip('@')}/{mid}"
+    else:
+        raw = str(int(chat_id))
+        if raw.startswith("-100"):
+            raw = raw[4:]
+        elif raw.startswith("-"):
+            raw = raw[1:]
+        url = f"https://t.me/c/{raw}/{mid}"
+    if topic_id:
+        url += f"?thread={int(topic_id)}"
+    return url
+
+
+def _archive_text(message) -> str:
+    text = getattr(message, "text", None)
+    if not text:
+        text = getattr(message, "message", None)
+    if not text or not isinstance(text, str):
+        return ""
+    return text.strip()
+
+
+async def collect_archive_messages(core, chat_id, *, min_id=None, hours=None,
+                                   days=None, limit=None, range_start=None,
+                                   range_end=None, time_range_start=None,
+                                   time_range_end=None, client=None,
+                                   forum_topic_id=None, topic_id=None,
+                                   oldest_first=False):
+    """Collect normalized archive messages (oldest -> newest).
+
+    Reads through the same reader/`_iter_source` seam as the summary collector
+    (one live Telegram session per account, `TOPIC_READ_LIMIT` for a forum
+    topic). Returns structured dicts with message_id, sent_at, sender_id,
+    sender_name, text, reply_to, permalink, topic_id and chat_id.
+    """
+    import asyncio
+    from telethon import errors as tg_errors
+
+    reader = client if client is not None else core.telegram_client
+    entity = await reader.get_entity(chat_id)
+    username = getattr(entity, "username", None)
+    topic_id = forum_topic_id if topic_id is None else topic_id
+    chat_id_str = str(chat_id).replace("-100", "")
+    now = datetime.now(timezone.utc)
+    cutoff = None
+    if time_range_start and time_range_end:
+        newer_than = now - time_range_end
+        older_than = now - time_range_start
+    else:
+        newer_than = older_than = None
+    if newer_than is None and (hours or days):
+        cutoff = now - timedelta(days=float(days or 0),
+                                 hours=float(hours or 0))
+    cursor_min = int(min_id or 0)
+    max_count = int(limit) if limit else None
+
+    collected = []
+    seen_ids = set()
+    sender_cache = {}
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            scan = None
+            if range_start and range_end:
+                scan = max(int(range_end or 0), TOPIC_READ_LIMIT)
+            text_position = 0
+            count = 0
+            # Incremental reads walk oldest -> newest so a limit cannot skip
+            # messages between the old cursor and the newest window. Forum
+            # topics use their bounded newest-first source and the hard cap.
+            if oldest_first and not forum_topic_id and min_id:
+                source = reader.iter_messages(
+                    chat_id, reverse=True, min_id=cursor_min)
+            else:
+                source = _iter_source(reader, chat_id, forum_topic_id,
+                                      scan=scan)
+            async for message in source:
+                msg_id = int(getattr(message, "id", 0) or 0)
+                if msg_id in seen_ids:
+                    continue
+                msg_date = getattr(message, "date", None)
+                if msg_date is None:
+                    continue
+                if msg_date.tzinfo is None:
+                    msg_date = msg_date.replace(tzinfo=timezone.utc)
+                else:
+                    msg_date = msg_date.astimezone(timezone.utc)
+                if cursor_min and msg_id <= cursor_min:
+                    if oldest_first:
+                        continue
+                    break
+                if newer_than is not None:
+                    if msg_date < newer_than:
+                        if oldest_first:
+                            continue
+                        break
+                    if msg_date > older_than:
+                        if oldest_first:
+                            break
+                        continue
+                if cutoff is not None and msg_date < cutoff:
+                    if oldest_first:
+                        continue
+                    break
+                text = _archive_text(message)
+                if not text:
+                    continue
+                if range_start and range_end:
+                    text_position += 1
+                    if text_position < int(range_start):
+                        continue
+                    if text_position > int(range_end):
+                        break
+                sender_id = getattr(message, "sender_id", None)
+                if sender_id is not None:
+                    sender_id = int(sender_id)
+                    if sender_id in sender_cache:
+                        sender_name = sender_cache[sender_id]
+                    else:
+                        sender = None
+                        try:
+                            sender = await message.get_sender()
+                        except Exception:
+                            sender = None
+                        sender_name = get_sender_name(sender)
+                        if sender is not None and getattr(sender, "id", None):
+                            sender_id = int(sender.id)
+                        sender_cache[sender_id] = sender_name
+                else:
+                    sender = None
+                    try:
+                        sender = await message.get_sender()
+                    except Exception:
+                        sender = None
+                    sender_name = get_sender_name(sender)
+                    sender_id = getattr(sender, "id", None)
+                reply_to = _reply_parent(message)
+                row = {
+                    "message_id": msg_id,
+                    "topic_id": None if topic_id is None else int(topic_id),
+                    "sent_at": msg_date.strftime("%Y-%m-%d %H:%M:%S"),
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
+                    "text": text,
+                    "reply_to": reply_to,
+                    "permalink": message_permalink(chat_id, username, msg_id,
+                                                   topic_id),
+                    "chat_id": chat_id_str,
+                }
+                collected.append(row)
+                seen_ids.add(msg_id)
+                count += 1
+                if max_count is not None and len(collected) >= max_count:
+                    break
+            break
+        except tg_errors.FloodWaitError as exc:
+            wait = max(0, int(getattr(exc, "seconds", 0) or 0))
+            if attempts >= 3:
+                raise
+            await asyncio.sleep(wait)
+            continue
+    collected.sort(key=lambda row: (row.get("sent_at") or "",
+                                    int(row.get("message_id") or 0)))
+    return collected
