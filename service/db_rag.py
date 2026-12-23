@@ -126,6 +126,103 @@ class RagQueries:
         await self._db.commit()
         return {"chunks": chunks, "messages": messages}
 
+    async def _rag_delete_fts_ids(self, ids: list) -> None:
+        if not ids or not await self.rag_fts_available():
+            return
+        marks = ", ".join("?" * len(ids))
+        await self._db.execute(
+            f"DELETE FROM rag_chunks_fts WHERE rowid IN ({marks})",
+            [int(item) for item in ids])
+
+    async def prune_rag_chat_max_chunks(self, owner_id: int, chat_id: int,
+                                        max_chunks: int) -> int:
+        """Keep only the newest ``max_chunks`` chunks of the active generation."""
+        owner, chat = int(owner_id), int(chat_id)
+        cap = max(1, int(max_chunks))
+        state = await self.get_rag_state(owner, chat)
+        if state is None or state["active_generation"] is None:
+            return 0
+        cur = await self._db.execute(
+            "SELECT id, first_message_id FROM rag_chunks "
+            "WHERE owner_id = ? AND chat_id = ? AND generation = ? "
+            "ORDER BY COALESCE(sent_to, '') DESC, id DESC",
+            (owner, chat, int(state["active_generation"])))
+        rows = await cur.fetchall()
+        if len(rows) <= cap:
+            return 0
+        keep = rows[:cap]
+        drop = rows[cap:]
+        drop_ids = [int(row["id"]) for row in drop]
+        await self._rag_delete_fts_ids(drop_ids)
+        marks = ", ".join("?" * len(drop_ids))
+        await self._db.execute(
+            f"DELETE FROM rag_chunks WHERE id IN ({marks})", drop_ids)
+        cutoff = min(int(row["first_message_id"]) for row in keep)
+        await self._db.execute(
+            "DELETE FROM rag_messages WHERE owner_id = ? AND chat_id = ? "
+            "AND message_id < ?", (owner, chat, cutoff))
+        await self._db.commit()
+        return len(drop_ids)
+
+    async def _prune_rag_orphan_messages(self, owner_id: int, chat_id: int,
+                                         *, commit: bool = False) -> int:
+        owner, chat = int(owner_id), int(chat_id)
+        cur = await self._db.execute(
+            "SELECT MIN(first_message_id) FROM rag_chunks "
+            "WHERE owner_id = ? AND chat_id = ?", (owner, chat))
+        row = await cur.fetchone()
+        cutoff = row[0] if row else None
+        if cutoff is None:
+            cur = await self._db.execute(
+                "DELETE FROM rag_messages WHERE owner_id = ? AND chat_id = ?",
+                (owner, chat))
+        else:
+            cur = await self._db.execute(
+                "DELETE FROM rag_messages WHERE owner_id = ? AND chat_id = ? "
+                "AND message_id < ?", (owner, chat, int(cutoff)))
+        if commit:
+            await self._db.commit()
+        return max(int(cur.rowcount or 0), 0)
+
+    async def count_rag_chunks(self) -> int:
+        cur = await self._db.execute("SELECT COUNT(*) FROM rag_chunks")
+        row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
+
+    async def prune_rag_oldest_chunks(self, limit: int) -> dict:
+        """Delete globally oldest chunks (and orphan messages) for the DB cap."""
+        count = max(1, int(limit))
+        cur = await self._db.execute(
+            "SELECT id, owner_id, chat_id FROM rag_chunks "
+            "ORDER BY COALESCE(sent_to, '') ASC, id ASC LIMIT ?", (count,))
+        rows = await cur.fetchall()
+        if not rows:
+            return {"chunks": 0, "messages": 0}
+        ids = [int(row["id"]) for row in rows]
+        await self._rag_delete_fts_ids(ids)
+        marks = ", ".join("?" * len(ids))
+        await self._db.execute(
+            f"DELETE FROM rag_chunks WHERE id IN ({marks})", ids)
+        affected = {(int(row["owner_id"]), int(row["chat_id"])) for row in rows}
+        messages = 0
+        for owner, chat in affected:
+            messages += await self._prune_rag_orphan_messages(owner, chat)
+        await self._db.commit()
+        return {"chunks": len(ids), "messages": messages}
+
+    async def vacuum_rag_db(self) -> None:
+        """Reclaim free pages after a DB-limit prune (explicit, heavy)."""
+        await self._db.commit()
+        try:
+            cur = await self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            await cur.fetchall()
+            await cur.close()
+        except Exception:
+            pass
+        cur = await self._db.execute("VACUUM")
+        await cur.close()
+        await self._db.commit()
+
     async def prune_all_rag_archives(self, cutoff: str) -> dict:
         """Retention sweep over every archive; returns removed row counts."""
         total = {"chats": 0, "chunks": 0, "messages": 0}

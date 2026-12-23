@@ -130,6 +130,8 @@ SERVICE_SETTING_KEYS = (
     "BOT_RAG_MAX_QUERY_CHARS",
     "BOT_RAG_MAX_ANSWER_TOKENS",
     "BOT_RAG_RETENTION_DAYS",
+    "BOT_RAG_MAX_CHUNKS_PER_CHAT",
+    "BOT_RAG_DB_MAX_MB",
 )
 
 # Alert classes the admin can switch on/off (`BOT_ALERT_KINDS`). The same names
@@ -720,9 +722,11 @@ class Config:
     rag_max_context_chars: int = 20000
     rag_max_query_chars: int = 500
     rag_max_answer_tokens: int = 1200
-    # Archive retention: messages/chunks older than this are pruned by the
-    # queue worker (0 disables pruning). Keeps the DB from growing forever.
-    rag_retention_days: int = 180
+    # Archive limits enforced by the queue worker: per-chat chunk cap, global
+    # SQLite file cap (0 disables), and age retention (0 disables).
+    rag_retention_days: int = 100
+    rag_max_chunks_per_chat: int = 1500
+    rag_db_max_mb: int = 500
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None,
@@ -917,7 +921,11 @@ class Config:
             rag_max_answer_tokens=max(64, _int_env(
                 values, "BOT_RAG_MAX_ANSWER_TOKENS", 1200)),
             rag_retention_days=max(0, _int_env(
-                values, "BOT_RAG_RETENTION_DAYS", 180)),
+                values, "BOT_RAG_RETENTION_DAYS", 100)),
+            rag_max_chunks_per_chat=max(1, _int_env(
+                values, "BOT_RAG_MAX_CHUNKS_PER_CHAT", 1500)),
+            rag_db_max_mb=max(0, _int_env(
+                values, "BOT_RAG_DB_MAX_MB", 500)),
         )
 
     def validate(self) -> list:
