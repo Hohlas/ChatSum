@@ -124,6 +124,29 @@ class SummaryQueries:
             (int(owner_id), int(limit)))
         return await cur.fetchall()
 
+    async def get_inline_summary(self, summary_id: int, owner_id: int,
+                                 reader: str):
+        """One specific summary in the shape the inline picker expects.
+
+        The history share button sends the chosen record, not the chat's newest
+        one; same projected columns as `list_inline_summaries`.
+        """
+        cur = await self._db.execute(
+            """
+            SELECT s.id, s.chat_id, s.created_at, s.period, s.pub_payload,
+                   m.title AS title, m.username AS member_username,
+                   c.username AS chat_username
+            FROM summaries s
+            LEFT JOIN chats c
+              ON c.owner_id = s.owner_id AND c.chat_id = s.chat_id
+            LEFT JOIN memberships m
+              ON m.chat_id = s.chat_id AND m.reader = ?
+            WHERE s.owner_id = ? AND s.id = ? AND s.pub_payload IS NOT NULL
+            LIMIT 1
+            """,
+            (reader, int(owner_id), int(summary_id)))
+        return await cur.fetchone()
+
     async def list_inline_summaries(self, owner_id: int, reader: str,
                                     limit: int = 20) -> list:
         """The owner's newest summary of each chat, for the inline mode.

@@ -97,6 +97,9 @@ class RunnerState:
         self.schedule_notice_last: dict = {}
         self.semaphore: Optional[asyncio.Semaphore] = None
         self.semaphore_size: int = -1
+        # Set by the service entry point when RAG is enabled; successful
+        # summaries enqueue an incremental archive refresh here.
+        self.rag_queue = None
 
 
 
@@ -1206,6 +1209,15 @@ async def _run_for_owner(core, ops_channel, alert_service, runner_state, cfg, db
                                           forum_topic_id=forum_topic_id)
             await _record_history(db, owner_id, chat_id, period, publisher,
                                   pub_payload=payload, messages=messages)
+            if cfg.rag_enabled and getattr(runner_state, "rag_queue", None):
+                try:
+                    rag_state = await db.get_rag_state(owner_id, chat_id)
+                    if (rag_state is not None and rag_state["enabled"]
+                            and rag_state["active_generation"] is not None):
+                        runner_state.rag_queue.enqueue(owner_id, chat_id)
+                except Exception as exc:      # noqa: BLE001
+                    ev(f"rag queue enqueue failed user_id={owner_id}: "
+                       f"{type(exc).__name__}")
             if origin in ("ui", "mention"):
                 # The owner ran this summary himself, so it is not «new» to him:
                 # only a scheduled run leaves the chat's 🔥 badge standing.

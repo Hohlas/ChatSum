@@ -85,7 +85,7 @@ BOT_LETTERS_TICK_SEC=60
 # Фича выключена по умолчанию. Модель и её профиль (идентификатор, вариант
 # ONNX, размерность, лимит токенов, префиксы) живут в MODEL_CONFIG.txt,
 # здесь — каталог файлов, лимиты и флаги доступа.
-BOT_RAG_ENABLED=0
+BOT_RAG_ENABLED=1
 BOT_RAG_ADMIN_ONLY=1
 BOT_RAG_MODEL_DIR=models/multilingual-e5-small
 # Потоки ONNX Runtime: 1 (максимум 2), чтобы не блокировать цикл Telegram.
@@ -109,3 +109,6 @@ BOT_RAG_MAX_CONTEXT_CHARS=20000
 # Жёсткие лимиты вопроса и ответа.
 BOT_RAG_MAX_QUERY_CHARS=500
 BOT_RAG_MAX_ANSWER_TOKENS=1200
+# Инкрементальное обновление ставится в очередь после успешного саммари чата
+# с включённым RAG; очередь обрабатывает один низкоприоритетный worker.
+# Полная пересборка — только вручную админом.

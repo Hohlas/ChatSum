@@ -54,20 +54,56 @@ def _download(url: str, path: str) -> None:
     os.replace(tmp, path)
 
 
+# Variants generated locally from a Hugging Face fp32 ONNX file. The upstream
+# repo ships an AVX512-only qint8 file, which is not usable on older CPUs; a
+# dynamic int8 quantization of the fp32 graph runs on AVX2/SSE too.
+QUANTIZED_SOURCES = {
+    "model_int8.onnx": "model.onnx",
+}
+
+
+def _quantize_dynamic(source: str, target: str) -> None:
+    try:
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+    except Exception as exc:
+        raise EmbeddingError(
+            "onnx is required to build the quantized model "
+            "(pip install onnx)") from exc
+    tmp = target + ".part"
+    quantize_dynamic(source, tmp, weight_type=QuantType.QInt8,
+                     per_channel=True)
+    os.replace(tmp, target)
+
+
 def ensure_model(profile: EmbeddingProfile, model_dir: str,
-                 revision: str = None, verify_only: bool = False) -> dict:
+                 revision: str = None, verify_only: bool = False,
+                 keep_source: bool = False) -> dict:
     revision = revision or profile.revision
     os.makedirs(model_dir, exist_ok=True)
     base = (f"https://huggingface.co/{profile.model_id}/resolve/"
             f"{revision}")
-    files = {
-        profile.onnx_variant: f"{base}/onnx/{profile.onnx_variant}",
-        TOKENIZER_FILE: f"{base}/{TOKENIZER_FILE}",
-        CONFIG_FILE: f"{base}/{CONFIG_FILE}",
-    }
     if verify_only:
         return validate_model_dir(model_dir, profile)
-    for name, url in files.items():
+    target_path = os.path.join(model_dir, profile.onnx_variant)
+    source_name = QUANTIZED_SOURCES.get(profile.onnx_variant)
+    if source_name:
+        if not os.path.isfile(target_path) or os.path.getsize(target_path) == 0:
+            source_path = os.path.join(model_dir, source_name)
+            if (not os.path.isfile(source_path)
+                    or os.path.getsize(source_path) == 0):
+                _download(f"{base}/onnx/{source_name}", source_path)
+            print(f"quantize {source_name} -> {profile.onnx_variant} ...")
+            _quantize_dynamic(source_path, target_path)
+            if not keep_source:
+                try:
+                    os.remove(source_path)
+                except OSError:
+                    pass
+    else:
+        if not os.path.isfile(target_path) or os.path.getsize(target_path) == 0:
+            _download(f"{base}/onnx/{profile.onnx_variant}", target_path)
+    for name, url in ((TOKENIZER_FILE, f"{base}/{TOKENIZER_FILE}"),
+                      (CONFIG_FILE, f"{base}/{CONFIG_FILE}")):
         path = os.path.join(model_dir, name)
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             _download(url, path)
@@ -89,6 +125,8 @@ def main(argv=None) -> int:
     parser.add_argument("--query-prefix", default=None)
     parser.add_argument("--passage-prefix", default=None)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--keep-source", action="store_true",
+                        help="keep the downloaded fp32 ONNX after quantization")
     args = parser.parse_args(argv)
     profile = configured_profile()
     if any(value is not None for value in (
@@ -110,7 +148,8 @@ def main(argv=None) -> int:
     model_dir = args.dir or configured_dir()
     try:
         manifest = ensure_model(profile, model_dir, args.revision,
-                                verify_only=args.verify_only)
+                                verify_only=args.verify_only,
+                                keep_source=args.keep_source)
     except (EmbeddingError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

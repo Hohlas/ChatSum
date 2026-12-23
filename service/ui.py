@@ -89,7 +89,8 @@ from service.uiformat import (_fmt_ts, period_label, last_period_label,  # noqa:
                               _short_label, question_button)
 from service.ui_inline import (_inline_chat_name, _inline_result,  # noqa: F401
                               _inline_results, share_note_split,
-                              share_note_put, share_note_take, _share_pick_kb,
+                              share_note_put, share_note_take,
+                              share_note_take_target, _share_pick_kb,
                               _inline_command_hint, _inline_command_hints,
                               _inline_period_hint, SHARE_NOTE_TTL_SEC,
                               SHARE_NOTE_MARK, INLINE_ANSWER_LIMIT)
@@ -818,8 +819,12 @@ def build_router(cfg, db, readers, scheduler=None, *,
             await _ack(cb, t("common.entry_not_found"))
             return
         await _ack(cb)
-        await _send_history_item(cb.message, bot, cb.from_user.id, chat_row,
-                                 summary, back_cb="menu:recent")
+        await _send_history_item(
+            cb.message, bot, cb.from_user.id, chat_row, summary,
+            back_cb="menu:recent",
+            share=_chat_title(chat_row) if cfg.inline_enabled else None,
+            admin=bool(cfg.is_admin(cb.from_user.id)),
+            refund_percent=cfg.share_bonus_percent)
 
     @router.callback_query(F.data == "menu:summary")
     async def cb_summary(cb: CallbackQuery, state: FSMContext):
@@ -1346,9 +1351,16 @@ def build_router(cfg, db, readers, scheduler=None, *,
             await bot.answer_inline_query(inline.id, [], cache_time=5,
                                           is_personal=True)
             return
-        rows = await db.list_inline_summaries(
-            user.id, engine.reader_key(cfg, user.id), INLINE_RESULT_LIMIT)
-        note, note_chat = share_note_take(ui_state, token, user.id)
+        reader_key = engine.reader_key(cfg, user.id)
+        note, note_chat, note_summary = share_note_take_target(
+            ui_state, token, user.id)
+        if note_summary:
+            specific = await db.get_inline_summary(note_summary, user.id,
+                                                   reader_key)
+            rows = [specific] if specific is not None else []
+        else:
+            rows = await db.list_inline_summaries(
+                user.id, reader_key, INLINE_RESULT_LIMIT)
         results = _inline_results(rows, name, note=note,
                                   note_chat_id=note_chat)
         try:
@@ -1486,7 +1498,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
             cb, t("card.settings_title", title=_chat_title_html(chat_row)),
             _chat_settings_kb(chat_row["id"],
                               _row_field(chat_row, "topic_title"),
-                              rag_enabled=ui_rag.rag_allowed(cfg, cb.from_user.id)))
+                              rag_admin=(cfg.rag_enabled
+                                         and cfg.is_admin(cb.from_user.id))))
 
     # ── «🧵 Тема»: which forum topic the chat is about ────────────────────
     async def _topic_screen(cb: CallbackQuery, chat_row, note: str = None):
@@ -1969,11 +1982,20 @@ def build_router(cfg, db, readers, scheduler=None, *,
             pass
 
     # ── «Опубликовать» под готовым саммари ────────────────────────────────
-    def _publish_chat_id(data: str) -> int:
+    def _publish_target(data: str) -> tuple:
+        """`(chat_id, summary_id)` from `prefix:<chat>[:<summary>]`."""
+        parts = str(data or "").split(":")
         try:
-            return int(data.split(":", 1)[1])
+            chat_id = int(parts[1])
         except (IndexError, ValueError):
-            return 0
+            chat_id = 0
+        summary_id = None
+        if len(parts) > 2 and parts[2].isdigit():
+            summary_id = int(parts[2])
+        return chat_id, summary_id
+
+    def _publish_chat_id(data: str) -> int:
+        return _publish_target(data)[0]
 
     @router.callback_query(F.data.startswith(("pubsend:", "pubok:", "pubno:")))
     async def cb_publish_gone(cb: CallbackQuery):
@@ -2028,21 +2050,23 @@ def build_router(cfg, db, readers, scheduler=None, *,
             # Кнопка живёт в истории: нажатие может прийти и от бывшего админа.
             await _ack(cb, t("common.unavailable"))
             return
-        chat_id = _publish_chat_id(cb.data)
-        payload = await _publish_payload(db, cb.from_user.id, chat_id)
+        chat_id, summary_id = _publish_target(cb.data)
+        payload = await _publish_payload(db, cb.from_user.id, chat_id,
+                                         summary_id)
         if payload is None:
             await _ack(cb, t("run.publish_none"))
             return
         title = str(payload.get("chat_name") or chat_id)
+        suffix = f":{summary_id}" if summary_id else ""
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=t("run.publish_note_without"),
-                                  callback_data=f"pubgo:{chat_id}"),
+                                  callback_data=f"pubgo:{chat_id}{suffix}"),
              InlineKeyboardButton(text=t("run.publish_note_with"),
-                                  callback_data=f"pubnote:{chat_id}")],
+                                  callback_data=f"pubnote:{chat_id}{suffix}")],
             # A way out: the screen is a new message under the digest, and a
             # person who changed his mind must not have to abandon the flow.
             [InlineKeyboardButton(text=t("common.cancel"),
-                                  callback_data=f"pubskip:{chat_id}")],
+                                  callback_data=f"pubskip:{chat_id}{suffix}")],
         ])
         # Новым сообщением, а не правкой: под кнопкой лежит само саммари
         # (rich-сообщение под спойлером), и правка уничтожила бы его.
@@ -2059,19 +2083,22 @@ def build_router(cfg, db, readers, scheduler=None, *,
         if not cfg.is_admin(cb.from_user.id):
             await _ack(cb, t("common.unavailable"))
             return
-        chat_id = _publish_chat_id(cb.data)
-        payload = await _publish_payload(db, cb.from_user.id, chat_id)
+        chat_id, summary_id = _publish_target(cb.data)
+        payload = await _publish_payload(db, cb.from_user.id, chat_id,
+                                         summary_id)
         if payload is None:
             await _show_screen(cb, t("run.publish_none"))
             return
         title = str(payload.get("chat_name") or chat_id)
         await state.set_state(UI.waiting_publish_note)
-        await state.update_data(chat_id=chat_id, title=title)
+        await state.update_data(chat_id=chat_id, title=title,
+                                summary_id=summary_id)
+        suffix = f":{summary_id}" if summary_id else ""
         await _show_screen(
             cb, t("run.publish_note_wait", title=escape_html(title)),
             kb=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text=t("common.cancel"),
-                                     callback_data=f"pubskip:{chat_id}")]]))
+                                     callback_data=f"pubskip:{chat_id}{suffix}")]]))
 
     @router.message(StateFilter(UI.waiting_publish_note), F.text,
                     ~F.text.startswith("/"))
@@ -2079,6 +2106,7 @@ def build_router(cfg, db, readers, scheduler=None, *,
         """The owner's text for the header: it goes into the post, then out."""
         data = await state.get_data()
         chat_id = int(data.get("chat_id") or 0)
+        summary_id = data.get("summary_id")
         title = str(data.get("title") or chat_id)
         note = " ".join((message.text or "").split())
         if not note:
@@ -2089,7 +2117,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
                                    limit=runner.NOTE_MAX_CHARS))
             return
         await state.clear()
-        payload = await _publish_payload(db, message.from_user.id, chat_id)
+        payload = await _publish_payload(db, message.from_user.id, chat_id,
+                                         summary_id)
         if payload is None:
             await message.answer(t("run.publish_none"))
             return
@@ -2123,8 +2152,9 @@ def build_router(cfg, db, readers, scheduler=None, *,
         if not cfg.is_admin(cb.from_user.id):
             await _ack(cb, t("common.unavailable"))
             return
-        chat_id = _publish_chat_id(cb.data)
-        payload = await _publish_payload(db, cb.from_user.id, chat_id)
+        chat_id, summary_id = _publish_target(cb.data)
+        payload = await _publish_payload(db, cb.from_user.id, chat_id,
+                                         summary_id)
         if payload is None:
             await _show_screen(cb, t("run.publish_none"))
             return
@@ -2171,40 +2201,50 @@ def build_router(cfg, db, readers, scheduler=None, *,
         """
         if not await check_access(alert_service, db, cfg, cb):
             return
-        chat_id = _publish_chat_id(cb.data)
-        payload = await _publish_payload(db, cb.from_user.id, chat_id)
+        chat_id, summary_id = _publish_target(cb.data)
+        payload = await _publish_payload(db, cb.from_user.id, chat_id,
+                                         summary_id)
         if payload is None:
             await _ack(cb, t("run.publish_none"))
             return
         title = str(payload.get("chat_name") or chat_id)
+        token = (share_note_put(ui_state, cb.from_user.id, chat_id, "",
+                                summary_id=summary_id)
+                 if summary_id else "")
         await _ack(cb)
         await cb.message.answer(
             t("run.share_ask", percent=cfg.share_bonus_percent),
-            reply_markup=_share_pick_kb(chat_id, title))
+            reply_markup=_share_pick_kb(chat_id, title, token))
 
     @router.callback_query(F.data.startswith("sharego:"))
     async def cb_share_go(cb: CallbackQuery, state: FSMContext):
         """«Без текста»: the picker opens, the share goes as the digest is."""
         await state.clear()
-        chat_id = _publish_chat_id(cb.data)
-        payload = await _publish_payload(db, cb.from_user.id, chat_id)
+        chat_id, summary_id = _publish_target(cb.data)
+        payload = await _publish_payload(db, cb.from_user.id, chat_id,
+                                         summary_id)
         title = str((payload or {}).get("chat_name") or chat_id)
+        token = (share_note_put(ui_state, cb.from_user.id, chat_id, "",
+                                summary_id=summary_id)
+                 if summary_id else "")
         await _show_screen(cb, t("run.share_pick_prompt"),
-                           kb=_share_pick_kb(chat_id, title))
+                           kb=_share_pick_kb(chat_id, title, token))
 
     @router.callback_query(F.data.startswith("sharenote:"))
     async def cb_share_note(cb: CallbackQuery, state: FSMContext):
         """«Добавить текст»: we wait for the line, then offer the picker."""
         if not await check_access(alert_service, db, cfg, cb):
             return
-        chat_id = _publish_chat_id(cb.data)
-        payload = await _publish_payload(db, cb.from_user.id, chat_id)
+        chat_id, summary_id = _publish_target(cb.data)
+        payload = await _publish_payload(db, cb.from_user.id, chat_id,
+                                         summary_id)
         if payload is None:
             await _show_screen(cb, t("run.publish_none"))
             return
         title = str(payload.get("chat_name") or chat_id)
         await state.set_state(UI.waiting_share_note)
-        await state.update_data(chat_id=chat_id, title=title)
+        await state.update_data(chat_id=chat_id, title=title,
+                                summary_id=summary_id)
         await _show_screen(
             cb, t("run.publish_note_wait", title=escape_html(title)),
             kb=InlineKeyboardMarkup(inline_keyboard=[[
@@ -2224,6 +2264,7 @@ def build_router(cfg, db, readers, scheduler=None, *,
         """The typed header line: remembered for the very next inline share."""
         data = await state.get_data()
         chat_id = int(data.get("chat_id") or 0)
+        summary_id = data.get("summary_id")
         title = str(data.get("title") or chat_id)
         note = " ".join((message.text or "").split())
         if not note:
@@ -2234,7 +2275,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
                                    limit=runner.NOTE_MAX_CHARS))
             return
         await state.clear()
-        token = share_note_put(ui_state, message.from_user.id, chat_id, note)
+        token = share_note_put(ui_state, message.from_user.id, chat_id, note,
+                               summary_id=summary_id)
         await message.answer(
             t("run.share_note_ready", title=escape_html(title)),
             reply_markup=_share_pick_kb(chat_id, title, token))
@@ -2499,9 +2541,12 @@ def build_router(cfg, db, readers, scheduler=None, *,
             return
         await _ack(cb)
         page = int(parts[2]) if parts[2].lstrip("-").isdigit() else 0
-        await _send_history_item(cb.message, bot, cb.from_user.id, chat_row,
-                                 summary,
-                                 back_cb=f"hist:{chat_row['id']}:{page}")
+        await _send_history_item(
+            cb.message, bot, cb.from_user.id, chat_row, summary,
+            back_cb=f"hist:{chat_row['id']}:{page}",
+            share=_chat_title(chat_row) if cfg.inline_enabled else None,
+            admin=bool(cfg.is_admin(cb.from_user.id)),
+            refund_percent=cfg.share_bonus_percent)
 
     # ══════════════════════ settings (per user) ══════════════════════
     def _settings_view() -> tuple:
@@ -3843,10 +3888,14 @@ def build_router(cfg, db, readers, scheduler=None, *,
             return False
         return True
 
+    def _slot_values(role: str) -> tuple:
+        if role == 'admin':
+            return core.admin_llm_provider, core.admin_model
+        return core.guest_llm_provider, core.guest_model
+
     async def _model_panel_text() -> str:
         def _slot_lines(role: str) -> list:
-            provider, model = getattr(main, f"{role.upper()}_LLM_PROVIDER"), \
-                getattr(main, f"{role.upper()}_MODEL")
+            provider, model = _slot_values(role)
             if not provider and not model:
                 src = t("models.src_none")
                 prov, model = core.llm_provider, core.current_model
@@ -5567,9 +5616,9 @@ def build_router(cfg, db, readers, scheduler=None, *,
             await _ack(cb)
             return
         rows = []
+        current_model = (_slot_values(role)[1] or '').strip()
         for number, (provider, model, label) in enumerate(main.MODEL_CHOICES, 1):
-            mark = " ✅" if model == getattr(
-                main, f"{role.upper()}_MODEL").strip() else ""
+            mark = " ✅" if model == current_model else ""
             rows.append([InlineKeyboardButton(
                 text=f"{number}. {label} ({provider}){mark}",
                 callback_data=f"adm:setmodel:{role}:{number}")])
@@ -5594,8 +5643,7 @@ def build_router(cfg, db, readers, scheduler=None, *,
             return
         provider, model, label = main.MODEL_CHOICES[number - 1]
         async with core.config_lock:
-            before = (getattr(main, f"{role.upper()}_LLM_PROVIDER"),
-                      getattr(main, f"{role.upper()}_MODEL"))
+            before = _slot_values(role)
             written = main.apply_role_model_selection(core, role, provider, model)
         if written is None:
             await _ack(cb, t("models.write_failed"))

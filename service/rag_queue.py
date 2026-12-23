@@ -1,0 +1,117 @@
+"""Low-priority queue for incremental RAG archive refreshes.
+
+Successful summaries enqueue their chat (when its RAG archive is enabled).
+One worker drains the queue, coalesces repeated enqueues for the same chat
+while it is waiting, and pauses before each batch while summaries are in
+flight. It never starts a full rebuild: that stays an explicit admin action.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+
+from service.log import ev
+from service.rag_index import (RagIndexBusy, rag_state_needs_reindex,
+                               run_index_job)
+
+
+class RagIndexQueue:
+    def __init__(self, *, core, cfg, db, readers, runner_state, embedder):
+        self.core = core
+        self.cfg = cfg
+        self.db = db
+        self.readers = readers
+        self.runner_state = runner_state
+        self.embedder = embedder
+        self._pending = deque()
+        self._pending_set = set()
+        self._current = None
+        self._wake = asyncio.Event()
+        self._task = None
+        self._stopping = False
+
+    def start(self):
+        if self._task is None:
+            self._task = asyncio.create_task(self._worker())
+        return self._task
+
+    async def stop(self):
+        self._stopping = True
+        self._wake.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except BaseException:
+                pass
+            self._task = None
+
+    def enqueue(self, owner_id: int, chat_id: int) -> bool:
+        """Queue one chat; a duplicate while waiting is coalesced."""
+        key = (int(owner_id), int(chat_id))
+        if key in self._pending_set:
+            return False
+        self._pending_set.add(key)
+        self._pending.append(key)
+        self._wake.set()
+        return True
+
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    async def _wait_for_idle(self) -> None:
+        while (not self._stopping
+               and (getattr(self.runner_state, "in_flight", None)
+                    or getattr(self.runner_state, "active_summaries", None))):
+            await asyncio.sleep(1.0)
+
+    async def _should_run(self, owner: int, chat: int) -> bool:
+        state = await self.db.get_rag_state(owner, chat)
+        if state is None or not state["enabled"]:
+            return False
+        if state["active_generation"] is None:
+            return False
+        profile = getattr(self.embedder, "profile", None)
+        if profile is not None and rag_state_needs_reindex(state, profile):
+            # Model/chunker changes need the admin's full rebuild, not an
+            # automatic append to a stale generation.
+            return False
+        return True
+
+    async def _worker(self) -> None:
+        while not self._stopping:
+            await self._wake.wait()
+            self._wake.clear()
+            while self._pending and not self._stopping:
+                key = self._pending.popleft()
+                self._pending_set.discard(key)
+                self._current = key
+                owner, chat = key
+                try:
+                    await self._wait_for_idle()
+                    if self._stopping:
+                        break
+                    if not await self._should_run(owner, chat):
+                        continue
+                    outcome = await run_index_job(
+                        self.core, self.cfg, self.db, self.readers,
+                        self.runner_state, owner, chat,
+                        embedder=self.embedder, reindex=False,
+                        pause=self._wait_for_idle)
+                    if outcome.ok and (outcome.messages or outcome.chunks):
+                        ev(f"rag queue: updated owner={owner} chat={chat} "
+                           f"messages={outcome.messages} "
+                           f"chunks={outcome.chunks}")
+                    elif not outcome.ok:
+                        ev(f"rag queue: failed owner={owner} chat={chat} "
+                           f"error={outcome.error[:120]}")
+                except RagIndexBusy:
+                    ev(f"rag queue: busy owner={owner} chat={chat}")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:          # noqa: BLE001
+                    ev(f"rag queue: failed owner={owner} chat={chat} "
+                       f"error={type(exc).__name__}")
+                finally:
+                    self._current = None

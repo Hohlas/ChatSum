@@ -9954,6 +9954,25 @@ async def _history_pane():
               [b.callback_data
                for b in bot.rich[-1][2].inline_keyboard[0]]
               == ['menu:main', 'menu:recent'], bot.rich)
+        message, bot = _FakePaneMessage(), _FakePaneBot()
+        await _send_history_item(message, bot, 21, chat, rich_row,
+                                 back_cb='hist:5:0', share='Chan',
+                                 admin=True, refund_percent=50)
+        codes = [b.callback_data
+                 for row in bot.rich[-1][2].inline_keyboard for b in row]
+        check('history: the owner gets share and publish pinned to this record',
+              codes == [f'shareask:-700:{rich_id}',
+                        f'pubask:-700:{rich_id}',
+                        'menu:main', 'hist:5:0'], codes)
+        message, bot = _FakePaneMessage(), _FakePaneBot()
+        await _send_history_item(message, bot, 21, chat, rich_row,
+                                 back_cb='menu:recent', share='Chan',
+                                 admin=False, refund_percent=50)
+        codes = [b.callback_data
+                 for row in bot.rich[-1][2].inline_keyboard for b in row]
+        check('history: a guest gets only share, still pinned to the record',
+              codes == [f'shareask:-700:{rich_id}', 'menu:main',
+                        'menu:recent'], codes)
         text, kb = await _history_view(db, user, chat)
         labels = [b.text for row in kb.inline_keyboard for b in row]
         check('history: a rich entry is marked as a message, and the legend says so',
@@ -12497,8 +12516,8 @@ async def _publish_owner_button():
                                    join_state='joined')
         blob = _json.dumps({'chat_name': 'Src', 'lang': 'ru',
                             'rich_parts': ['<p>Привет мир</p>']})
-        await db.add_summary(77, -500, period='1h', pub_payload=blob,
-                             messages=10)
+        first_summary = await db.add_summary(77, -500, period='1h',
+                                             pub_payload=blob, messages=10)
         admin_reader = _SourceReader()
         readers = {'admin': admin_reader, 'guest': _SourceReader()}
         router = ui_mod.build_router(cfg, db, readers, _StubScheduler(), core=BOT_CORE, engine_state=ENGINE_STATE, ops_channel=OPS.channel, publish_cache=PUBLISH.cache, inline_cache=INLINE.cache, outreach_state=OUTREACH.state, alert_service=ALERTS.service, runner_state=RUNNER.state, ui_state=UI_STATE.state)
@@ -12611,6 +12630,40 @@ async def _publish_owner_button():
               typed.edited
               and typed.edited[-1] == i18n.t('run.publish_done', title='Src2'),
               typed.edited)
+
+        # A button from the summary history names ITS record: with a newer
+        # digest already stored, the chosen old one is still what goes out.
+        old_payload = _json.dumps({
+            'run_id': 'run-old', 'chat_name': 'Src', 'lang': 'ru',
+            'rich_parts': ['<p>Старое выбранное саммари</p>'],
+            'rich_source': '<p>📄 Сводка «Src»</p>'
+                           '<p>Старое выбранное саммари</p>'})
+        old_id = await db.add_summary(77, -500, period='1d',
+                                      pub_payload=old_payload, messages=10)
+        await db.add_summary(77, -500, period='1d', messages=10,
+                             pub_payload=_json.dumps({
+                                 'run_id': 'run-new', 'chat_name': 'Src',
+                                 'lang': 'ru',
+                                 'rich_parts': ['<p>Новое последнее</p>'],
+                                 'rich_source': '<p>📄 Сводка «Src»</p>'
+                                                '<p>Новое последнее</p>'}))
+        picked = _CbQuery(f'pubask:-500:{old_id}', 77)
+        await ask.callback(picked)
+        picked_buttons = [b.callback_data
+                          for row in picked.message.markups[-1].inline_keyboard
+                          for b in row]
+        check('publish button: a history press carries its summary id',
+              picked_buttons == [f'pubgo:-500:{old_id}',
+                                 f'pubnote:-500:{old_id}',
+                                 f'pubskip:-500:{old_id}'],
+              picked_buttons)
+        go_old = _CbQuery(f'pubgo:-500:{old_id}', 77)
+        await go.callback(go_old)
+        check('publish button: a history summary publishes itself, not latest',
+              admin_reader.rich
+              and 'Старое выбранное саммари' in admin_reader.rich[-1][1]
+              and 'Новое последнее' not in admin_reader.rich[-1][1],
+              admin_reader.rich[-1][1][:300])
 
         # An empty message is not a header: nothing is posted, nothing cleared.
         ask3 = _CbQuery('pubask:-501', 77)
@@ -16236,6 +16289,84 @@ async def _admin_users_ui():
               'adm:uftog:activity:p:p' in tcodes
               and 'adm:users:0:activity:p' in tcodes, tcodes)
     finally:
+        await db.close()
+        _drop_db(db_path)
+
+
+async def _admin_model_panel():
+    """The /model panel reads and writes the slots from `core`, not `main`.
+
+    Stage 2 moved ADMIN_LLM_PROVIDER/ADMIN_MODEL (and the guest pair) from
+    module globals to the core object. A stale `getattr(main, ...)` crashed
+    the panel with AttributeError; this pins the working path: open, pick a
+    model, select it, and see the new slot on the redrawn screen.
+    """
+    from service import ui as ui_mod
+    db_path = DB_PATH + '.admmodel'
+    _drop_db(db_path)
+    db = await Database(db_path).connect()
+    saved_file = generation_mod.MODEL_CONFIG_FILE
+    saved_slots = (BOT_CORE.admin_llm_provider, BOT_CORE.admin_model,
+                   BOT_CORE.guest_llm_provider, BOT_CORE.guest_model)
+    tmp = tempfile.mkdtemp(prefix='chatsum-admmodel-')
+    try:
+        path = os.path.join(tmp, 'MODEL_CONFIG.txt')
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write('ADMIN_LLM_PROVIDER=\nADMIN_MODEL=\n'
+                     'GUEST_LLM_PROVIDER=\nGUEST_MODEL=\n')
+        generation_mod.MODEL_CONFIG_FILE = path
+        first_provider, first_model, _ = bot.MODEL_CHOICES[0]
+        BOT_CORE.admin_llm_provider, BOT_CORE.admin_model = (first_provider,
+                                                             first_model)
+        BOT_CORE.guest_llm_provider, BOT_CORE.guest_model = ('tokenharbor',
+                                                             'guest-model')
+        cfg = Config.from_env({'BOT_API_TOKEN': 't', 'ADMIN_TELEGRAM_SESSION': 'a',
+                               'GUEST_TELEGRAM_SESSION': 'g', 'BOT_ADMIN_IDS': '77'})
+        await db.upsert_user(77, 'owner', is_admin=True)
+        router = ui_mod.build_router(
+            cfg, db, {'admin': 'a', 'guest': 'g'}, core=BOT_CORE,
+            engine_state=ENGINE_STATE, ops_channel=OPS.channel,
+            publish_cache=PUBLISH.cache, inline_cache=INLINE.cache,
+            outreach_state=OUTREACH.state, alert_service=ALERTS.service,
+            runner_state=RUNNER.state, ui_state=UI_STATE.state)
+
+        def cb(name):
+            return next(h.callback for h in router.callback_query.handlers
+                        if h.callback.__name__ == name)
+
+        panel = _CbQuery('adm:model', 77)
+        await cb('cb_adm_model')(panel)
+        text = panel.message.edited[-1] or ''
+        check('admin model panel: opens with both slots from the core',
+              first_model in text and 'guest-model' in text
+              and 'tokenharbor' in text, text)
+
+        pick = _CbQuery('adm:modelpick:admin', 77)
+        await cb('cb_adm_modelpick')(pick)
+        rows = [(b.text, b.callback_data)
+                for r in pick.message.markups[-1].inline_keyboard for b in r]
+        check('admin model panel: the pick screen marks the current slot',
+              any(d == 'adm:setmodel:admin:1' for _, d in rows)
+              and any('✅' in label for label, _ in rows), rows)
+
+        provider, model, _label = bot.MODEL_CHOICES[1]
+        chosen = _CbQuery('adm:setmodel:admin:2', 77)
+        await cb('cb_adm_setmodel')(chosen)
+        written = open(path, encoding='utf-8').read()
+        events = [e['kind'] for e in await db.list_events(20, 0, tg_user_id=77)]
+        check('admin model panel: choosing a model writes the slot and redraws',
+              (BOT_CORE.admin_llm_provider, BOT_CORE.admin_model)
+              == (provider, model)
+              and f'ADMIN_MODEL={model}' in written
+              and 'admin_action' in events
+              and (chosen.message.edited[-1] or '')
+              and model in (chosen.message.edited[-1] or ''),
+              (BOT_CORE.admin_llm_provider, BOT_CORE.admin_model, written, events))
+    finally:
+        generation_mod.MODEL_CONFIG_FILE = saved_file
+        (BOT_CORE.admin_llm_provider, BOT_CORE.admin_model,
+         BOT_CORE.guest_llm_provider, BOT_CORE.guest_model) = saved_slots
+        shutil.rmtree(tmp, ignore_errors=True)
         await db.close()
         _drop_db(db_path)
 
@@ -22060,6 +22191,36 @@ async def _inline_share():
               len(fake.calls) == 1 and len(fake.calls[0][1]) == 1
               and fake.calls[0][2].get('is_personal') is True, fake.calls)
 
+        # A history share pins one record: even with a newer digest in the
+        # chat, the picker serves exactly the chosen id.
+        old_specific = await db.add_summary(
+            42, -700, period='1d', pub_payload=_json.dumps({
+                'chat_name': 'Chan', 'lang': 'ru',
+                'rich_parts': ['<p>Выбранная старая запись</p>'],
+                'links': []}))
+        await db.add_summary(
+            42, -700, period='1d', pub_payload=_json.dumps({
+                'chat_name': 'Chan', 'lang': 'ru',
+                'rich_parts': ['<p>Самая новая запись</p>'],
+                'links': []}))
+        token_id = ui_mod.share_note_put(UI_STATE.state, 42, -700, '',
+                                         summary_id=old_specific)
+        pinned = InlineQuery(
+            id='iq3', offset='',
+            query=f'Chan{ui_mod.SHARE_NOTE_MARK}{token_id}',
+            from_user=User(id=42, is_bot=False, first_name='G'))
+        fake = _InlineBot()
+        await handler.callback(pinned, fake)
+        pinned_results = fake.calls[0][1] if fake.calls else []
+        check('inline handler: a history share serves the chosen summary',
+              len(pinned_results) == 1
+              and pinned_results[0].id == str(old_specific)
+              and 'Выбранная старая запись'
+              in pinned_results[0].input_message_content.rich_message.html
+              and 'Самая новая' not in
+              pinned_results[0].input_message_content.rich_message.html,
+              pinned_results)
+
         # ── the button that opens the picker ──────────────────────────────
         kb = await runner.summary_nav_kb(db, 42, -700, share='Chan',
                                          refund_percent=50)
@@ -24206,7 +24367,7 @@ def test_rag_config():
           'rag:index:7' not in [b.callback_data for row in _chat_settings_kb(
               7).inline_keyboard for b in row]
           and 'rag:index:7' in [b.callback_data for row in _chat_settings_kb(
-              7, rag_enabled=True).inline_keyboard for b in row])
+              7, rag_admin=True).inline_keyboard for b in row])
     check('rag ui: /ask is not added to the global command menu',
           [name for name, _ in ui_module.MENU_COMMANDS] == [
               'menu', 'start', 'help', 'language', 'terms', 'paysupport'])
@@ -25261,6 +25422,28 @@ async def test_rag_usage():
         await db.close()
 
 
+async def test_rag_queue():
+    from service.rag_queue import RagIndexQueue
+
+    class FakeQueue(RagIndexQueue):
+        def __init__(self):
+            super().__init__(core=None, cfg=None, db=None, readers={},
+                             runner_state=None, embedder=None)
+
+    q = FakeQueue()
+    check('rag queue: enqueue deduplicates waiting chats',
+          q.enqueue(1, -1001) and not q.enqueue(1, -1001)
+          and q.enqueue(1, -1002) and q.pending_count() == 2,
+          q.pending_count())
+    # Coalescing is by chat, and a new enqueue after the pending copy was
+    # popped is accepted again (the summary may have produced newer messages).
+    key = q._pending.popleft()
+    q._pending_set.discard(key)
+    check('rag queue: a chat can be re-enqueued after its pending slot',
+          q.enqueue(1, -1001) and q.pending_count() == 2,
+          q.pending_count())
+
+
 async def _rag_local_smoke():
     """Opt-in smoke test against the real local ONNX model (no network).
 
@@ -25398,6 +25581,7 @@ TEST_SEQUENCE = (
     _payments_db,
     _stars_ledger,
     _admin_users_ui,
+    _admin_model_panel,
     _admin_grant_notice,
     _admin_grant_custom,
     _admin_refund_notice,
@@ -25498,6 +25682,7 @@ TEST_SEQUENCE = (
     test_rag_indexing,
     test_rag_answer,
     test_rag_usage,
+    test_rag_queue,
     _rag_local_smoke,
 )
 

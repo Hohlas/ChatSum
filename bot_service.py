@@ -72,7 +72,7 @@ async def _run() -> None:
     import main
     from service import (alerts, backup, daily, engine, guest_talk, i18n,
                          inline_publish, letters, membership, ops, outreach,
-                         publish, runner, stars, topup)
+                         publish, rag_queue, runner, stars, topup)
     from service import ui as ui_module
     from service import plan as plan_mod
     from service.config import Config
@@ -157,6 +157,7 @@ async def _run() -> None:
     presence_task = None
     shares_task = None
     schedule_count_task = None
+    rag_queue_task = None
     profile_task = None
     startup_task = None
     alert_bot = None
@@ -375,6 +376,7 @@ async def _run() -> None:
         outreach_state = outreach.CampaignState()
         runner_state = runner.RunnerState()
         rag_embedder = None
+        rag_index_queue = None
         if cfg.rag_enabled:
             from core.embeddings import LocalEmbedder, profile_from_core
             rag_profile = profile_from_core(core)
@@ -393,6 +395,11 @@ async def _run() -> None:
                    f"{type(exc).__name__}: {exc}")
                 rag_embedder.close()
                 rag_embedder = None
+        if rag_embedder is not None:
+            rag_index_queue = rag_queue.RagIndexQueue(
+                core=core, cfg=cfg, db=db, readers=readers,
+                runner_state=runner_state, embedder=rag_embedder)
+            runner_state.rag_queue = rag_index_queue
         scheduler = ScheduleRunner(core, ops_channel, cfg, db, bot, readers,
                                    publish_cache=publish_cache,
                                    inline_cache=inline_cache,
@@ -1020,6 +1027,10 @@ async def _run() -> None:
 
         schedule_count_task = asyncio.create_task(schedule_count_loop())
 
+        if rag_index_queue is not None:
+            rag_queue_task = rag_index_queue.start()
+            ev("rag queue: low-priority incremental worker started")
+
         async def payments_loop() -> None:
             """Repairs the message budget from Telegram's own Star ledger.
 
@@ -1142,8 +1153,8 @@ async def _run() -> None:
         # Shutdown order: new work off -> running summaries out -> bot session
         # -> both readers -> core http client -> DB.
         for task in (letters_task, letters_replies_task, outbox_task,
-                     schedule_count_task, key_probe_task, profile_task,
-                     startup_task):
+                     schedule_count_task, rag_queue_task, key_probe_task,
+                     profile_task, startup_task):
             if task is None:
                 continue
             task.cancel()

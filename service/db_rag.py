@@ -45,6 +45,14 @@ class RagQueries:
             (int(owner_id),))
         return await cur.fetchall()
 
+    async def list_enabled_rag_states(self) -> list:
+        """All opted-in archives with an active generation (auto refresh)."""
+        cur = await self._db.execute(
+            "SELECT * FROM rag_chat_state "
+            "WHERE enabled = 1 AND active_generation IS NOT NULL "
+            "AND status != 'indexing' ORDER BY owner_id, chat_id")
+        return await cur.fetchall()
+
     async def enable_rag_chat(self, owner_id: int, chat_id: int,
                               topic_id: Optional[int] = None) -> None:
         """Explicit opt-in: creates/updates the state row (does not build)."""

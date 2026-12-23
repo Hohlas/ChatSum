@@ -245,7 +245,9 @@ async def _resend_rich(bot, chat_id: int, parts: list, reply_markup=None) -> int
 
 
 async def _send_history_item(message, bot, owner_id: int, chat_row,
-                             summary, back_cb: str = "menu:recent") -> None:
+                             summary, back_cb: str = "menu:recent",
+                             share: str = None, admin: bool = False,
+                             refund_percent: int = 0) -> None:
     """Sends one stored summary: its rich copy, else its links and report file.
 
     Саммари в формате rich живёт в чате сообщением, и история хранит именно
@@ -278,15 +280,32 @@ async def _send_history_item(message, bot, owner_id: int, chat_row,
     if not links and not file_exists and not rich_parts:
         lines.append("")
         lines.append(t("hist.item_gone"))
+    # The action buttons reuse the fresh-summary screens, but pin the chosen
+    # record: pubask/shareask carry `:<summary_id>` so an old digest publishes
+    # or shares itself, not the chat's newest one. They need a stored payload;
+    # an old row without one has nothing to send and keeps only the exits.
+    rows = []
+    if payload and (admin or max(0, min(100, int(refund_percent or 0))) > 0) \
+            and share is not None:
+        rows.append([InlineKeyboardButton(
+            text=t("run.share"),
+            callback_data=f"shareask:{int(chat_row['chat_id'])}:"
+                          f"{int(summary['id'])}")])
+    if payload and admin:
+        rows.append([InlineKeyboardButton(
+            text=t("run.publish"),
+            callback_data=f"pubask:{int(chat_row['chat_id'])}:"
+                          f"{int(summary['id'])}")])
     # Two ways out under a sent summary: «🏠 Домой» to the main menu (the
     # standard escape from any screen) and «⬅️ Назад» to where the summary was
     # opened from — the recent list or the chat's history. Home sits on the
     # LEFT: the first button in a row is the left one.
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
+    rows.append([
         InlineKeyboardButton(text=t("common.back_menu"),
                              callback_data="menu:main"),
         InlineKeyboardButton(text=t("common.back"),
-                             callback_data=back_cb)]])
+                             callback_data=back_cb)])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
     # The rich copy comes on its own: the entry button already carries the date
     # and the period, so a card above the copy would only repeat them. The card
     # stays for what it is for — the links, the «nothing kept» line and the way
@@ -309,7 +328,7 @@ async def _send_history_item(message, bot, owner_id: int, chat_row,
 
 
 def _chat_settings_kb(chat_row_id: int, topic_title: str = None,
-                      rag_enabled: bool = False) -> InlineKeyboardMarkup:
+                      rag_admin: bool = False) -> InlineKeyboardMarkup:
     """«Настройки саммари» одного чата: удалить, расписание, формат, приоритет.
 
     Одна дверь для редких действий: они не заслоняют частый выбор периода на
@@ -340,7 +359,7 @@ def _chat_settings_kb(chat_row_id: int, topic_title: str = None,
                               callback_data=f"chatprio:{chat_row_id}")],
         *([[InlineKeyboardButton(text=t("rag.index_button"),
                                  callback_data=f"rag:index:{chat_row_id}")]]
-          if rag_enabled else []),
+          if rag_admin else []),
         [InlineKeyboardButton(text=t("common.back"),
                               callback_data=f"chat:{chat_row_id}")],
     ])

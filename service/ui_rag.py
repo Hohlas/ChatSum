@@ -286,6 +286,9 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
             await _edit_chunks(cb.message, html)
             return
         if action in ("index", "build", "del", "delok") and len(parts) >= 3:
+            if not cfg.is_admin(uid):
+                await _ack_screen(cb, t("rag.not_allowed"), _back_menu_kb())
+                return
             try:
                 row_id = parts[2]
                 chat_row = await _chat_row(uid, row_id)

@@ -194,7 +194,7 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                         chat_id: int, *, embedder, reindex: bool = False,
                         profile=None, client=None, collector=None,
                         period: dict = None, progress=None,
-                        now=None) -> IndexOutcome:
+                        pause=None, now=None) -> IndexOutcome:
     """Build or extend one chat's RAG archive. Never logs message text."""
     owner, chat = int(owner_id), int(chat_id)
     key = (owner, chat)
@@ -271,6 +271,8 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                 total_messages = len(normalized)
                 batches = _split_batches(normalized, cfg.rag_index_batch_size)
                 for index, batch in enumerate(batches):
+                    if pause is not None:
+                        await pause()
                     chunks = await _chunks_for_rows_async(
                         batch, cfg=cfg, profile=profile, embedder=embedder)
                     vectors = await _embed_chunks(
@@ -340,6 +342,8 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
         batches = _split_batches(normalized, cfg.rag_index_batch_size)
         try:
             for index, batch in enumerate(batches):
+                if pause is not None:
+                    await pause()
                 chunks = await _chunks_for_rows_async(
                     batch, cfg=cfg, profile=profile, embedder=embedder)
                 vectors = await _embed_chunks(

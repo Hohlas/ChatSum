@@ -151,14 +151,23 @@ async def check_access(alert_service, db, cfg, cb: CallbackQuery) -> bool:
     return True
 
 
-async def _publish_payload(db, owner_id: int, chat_id: int) -> Optional[dict]:
-    """Что «Опубликовать» пошлёт в исходный чат: снимок последнего саммари.
+async def _publish_payload(db, owner_id: int, chat_id: int,
+                           summary_id: int = None) -> Optional[dict]:
+    """Что «Опубликовать» пошлёт в исходный чат: снимок выбранного саммари.
 
-    None означает «публиковать нечем» — строки саммари нет, она без payload
-    (саммари до появления кнопки) или payload битый. Один ответ на все три
-    случая: кнопка в чате живёт долго, объяснять разницу пользователю нечем.
+    Без `summary_id` берётся последнее саммари чата (кнопка под свежим
+    саммари), с ним — конкретная запись истории; чужая или из другого чата
+    строка не принимается. None означает «публиковать нечем» — строки нет,
+    она без payload (саммари до появления кнопки) или payload битый. Один
+    ответ на все три случая: кнопка в чате живёт долго, объяснять разницу
+    пользователю нечем.
     """
-    row = await db.get_latest_summary(owner_id, chat_id)
+    if summary_id is not None:
+        row = await db.get_summary(summary_id, owner_id)
+        if row is None or int(row["chat_id"]) != int(chat_id):
+            return None
+    else:
+        row = await db.get_latest_summary(owner_id, chat_id)
     return runner.payload_from_row(row)
 
 

@@ -180,24 +180,36 @@ def share_note_split(query: str) -> tuple:
     return name, (token if token.isalnum() else "")
 
 
-def share_note_put(ui_state, user_id: int, chat_id: int, note: str) -> str:
-    """Remembers the typed line; returns the token that carries it to the query."""
+def share_note_put(ui_state, user_id: int, chat_id: int, note: str,
+                   summary_id: int = None) -> str:
+    """Remembers the typed line; returns the token that carries it to the query.
+
+    `summary_id` pins the share to one history record (the history button);
+    without it the picker offers the chat's newest digest as before.
+    """
     token = secrets.token_hex(6)
     ui_state.share_notes[token] = {
         "user_id": int(user_id), "chat_id": int(chat_id),
         "note": note,
+        "summary_id": int(summary_id) if summary_id else None,
         "until": time.monotonic() + SHARE_NOTE_TTL_SEC}
     return token
 
 
-def share_note_take(ui_state, token: str, user_id: int) -> tuple:
-    """`(note, chat_id)`: the typed line and its chat, consumed once."""
+def share_note_take_target(ui_state, token: str, user_id: int) -> tuple:
+    """`(note, chat_id, summary_id)`: the share target, consumed once."""
     entry = ui_state.share_notes.pop(token, None) if token else None
     if not entry or entry["until"] < time.monotonic():
-        return "", 0
+        return "", 0, 0
     if entry["user_id"] != int(user_id):
-        return "", 0
-    return entry["note"], entry["chat_id"]
+        return "", 0, 0
+    return entry["note"], entry["chat_id"], int(entry.get("summary_id") or 0)
+
+
+def share_note_take(ui_state, token: str, user_id: int) -> tuple:
+    """`(note, chat_id)`: the typed line and its chat, consumed once."""
+    note, chat_id, _summary_id = share_note_take_target(ui_state, token, user_id)
+    return note, chat_id
 
 
 def _share_pick_kb(chat_id: int, name: str, token: str = ""):

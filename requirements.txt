@@ -11,3 +11,5 @@ qrcode>=8.0
 onnxruntime>=1.20
 tokenizers>=0.20,<1
 numpy>=2.0
+# Model prep only: tools/rag_model.py quantizes fp32 ONNX to model_int8.onnx
+onnx>=1.17
