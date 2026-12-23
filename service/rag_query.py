@@ -362,17 +362,24 @@ def render_answer_html(outcome: AskOutcome, lang: str) -> str:
         return (f'<a href="{_attr_escape(url)}">[S{number}]</a>')
 
     body = CITATION_RE.sub(_link, escaped)
-    lines = [body]
+    # The answer is collapsed under a spoiler; every quote below it is tied to
+    # the source message by a code-built link (never model-supplied HTML).
+    lines = [f"<tg-spoiler>{body}</tg-spoiler>"]
     if outcome.sources:
         lines.append("")
         lines.append(f"<b>{escape_html(i18n.text(lang, 'rag.sources'))}</b>")
         for source in outcome.sources:
             url = source_url(source.row, source.chat_id, source.message_id,
                              source.permalink)
+            quote = " ".join(str(source.text or "").split())
+            if len(quote) > 280:
+                quote = quote[:279].rstrip() + "…"
             label = (f"S{source.number} · {source.chat_label} · "
                      f"{source.sent_at} · {source.sender_name}")
             lines.append(
-                f'<a href="{_attr_escape(url)}">{escape_html(label)}</a>')
+                f'<blockquote>{escape_html(quote)} — '
+                f'<a href="{_attr_escape(url)}">{escape_html(label)}</a>'
+                f"</blockquote>")
     coverage = coverage_text(outcome, lang)
     if coverage:
         lines.append("")

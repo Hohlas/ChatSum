@@ -1,15 +1,13 @@
-"""RAG UI: admin-only question flow, filters and per-chat index management.
+"""RAG UI: per-chat question flow and archive management.
 
 Handlers are registered into the single router built by
-`service.ui.build_router`; there is no second router wiring in `bot_service`.
-Only the inline main-menu button and the per-chat settings button are added;
-the global `/ask` command is deliberately NOT registered in v1.
+`service.ui.build_router`. The question button lives in the chat's own menu,
+so the scope is always one chat and its whole indexed history; no filter screen
+is needed. Full rebuild/delete stay administrator-only; the global `/ask`
+command is not registered.
 """
 
 from __future__ import annotations
-
-import asyncio
-from datetime import datetime, timedelta, timezone
 
 from aiogram import F
 from aiogram.exceptions import TelegramBadRequest
@@ -35,7 +33,6 @@ from service.records import _rec
 
 class RagUI(StatesGroup):
     waiting_question = State()
-    choosing_filters = State()
 
 
 def rag_allowed(cfg, tg_user_id: int) -> bool:
@@ -109,50 +106,6 @@ async def _index_view(db, cfg, core, owner_id: int, chat_row,
     return "\n".join(lines), _index_kb(chat_row["id"], has_state, ready)
 
 
-def _filter_kb(states: list, selected: list, period: str, labels=None):
-    selected_set = set(selected or ())
-    labels = labels or {}
-    rows = []
-    for state in states:
-        chat_id = int(state["chat_id"])
-        mark = t("rag.filter_selected") if chat_id in selected_set else t("rag.filter_unselected")
-        label = mark.format(title=str(labels.get(chat_id, chat_id)))
-        rows.append([InlineKeyboardButton(
-            text=label[:64], callback_data=f"rag:fchat:{chat_id}")])
-    rows.append([
-        InlineKeyboardButton(
-            text=("• " if period == "all" else "") + t("rag.period_all"),
-            callback_data="rag:fperiod:all"),
-        InlineKeyboardButton(
-            text=("• " if period == "7d" else "") + t("rag.period_7d"),
-            callback_data="rag:fperiod:7d"),
-    ])
-    rows.append([
-        InlineKeyboardButton(
-            text=("• " if period == "30d" else "") + t("rag.period_30d"),
-            callback_data="rag:fperiod:30d"),
-    ])
-    rows.append([InlineKeyboardButton(
-        text=t("rag.go"), callback_data="rag:go")])
-    rows.append([InlineKeyboardButton(
-        text=t("common.cancel"), callback_data="menu:main")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-async def _indexed_states(db, owner_id: int) -> list:
-    rows = await db.rag_state_rows(owner_id)
-    return [row for row in rows
-            if row["enabled"] and row["active_generation"] is not None]
-
-
-async def _filter_view(db, owner_id: int, selected: list, period: str) -> tuple:
-    states = await _indexed_states(db, owner_id)
-    labels = await db.rag_chat_labels(
-        owner_id, [int(row["chat_id"]) for row in states])
-    text = t("rag.choose_title") + "\n\n" + t("rag.choose_text")
-    return text, _filter_kb(states, selected, period, labels)
-
-
 async def _edit_chunks(message, html: str, kb=None) -> None:
     chunks = main.split_telegram_html(html, 0, limit=4000)
     first = chunks[0] if chunks else ""
@@ -182,11 +135,18 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
             await state.clear()
             await message.answer(t("rag.not_allowed"))
             return
-        _, _, may_enter, reason = await register_and_check(
+        _, _, may_enter, _reason = await register_and_check(
             alert_service, db, cfg, user)
         if not may_enter:
             await state.clear()
             await message.answer(t("common.blocked"))
+            return
+        data = await state.get_data()
+        chat_id = data.get("rag_chat_id")
+        row_id = data.get("rag_row_id")
+        if chat_id is None:
+            await state.clear()
+            await message.answer(t("rag.no_index"), reply_markup=_back_menu_kb())
             return
         question = (message.text or "").strip()
         if not question:
@@ -196,17 +156,17 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
             await message.answer(t("rag.question_too_long",
                                    limit=cfg.rag_max_query_chars))
             return
-        indexed = await _indexed_states(db, user.id)
-        if not indexed:
-            await state.clear()
-            await message.answer(t("rag.no_index"), reply_markup=_back_menu_kb())
-            return
-        selected = [int(row["chat_id"]) for row in indexed]
-        await state.update_data(rag_question=question, rag_selected=selected,
-                                rag_period="all")
-        await state.set_state(RagUI.choosing_filters)
-        text, kb = await _filter_view(db, user.id, selected, "all")
-        await message.answer(text, reply_markup=kb)
+        await state.clear()
+        status = await message.answer(t("rag.searching"))
+        lang = await i18n.lang_for_user(db, user.id)
+        outcome = await ask_archive(
+            core, cfg, db, embedder, user.id, question,
+            chat_ids=[int(chat_id)], date_from=None, date_to=None, lang=lang)
+        html = render_answer_html(outcome, lang)
+        if outcome.status == "error":
+            html += "\n\n" + escape_html(
+                t("rag.error", reason=outcome.error or "error"))
+        await _edit_chunks(status, html)
 
     @router.callback_query(F.data.startswith("rag:"))
     async def cb_rag(cb: CallbackQuery, state):
@@ -218,72 +178,35 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
         if not rag_allowed(cfg, uid):
             await _ack_screen(cb, t("rag.not_allowed"), _back_menu_kb())
             return
-        if action == "ask":
-            indexed = await _indexed_states(db, uid)
-            if not indexed:
-                await _show_screen(cb, t("rag.no_index"),
+        if action == "askchat" and len(parts) >= 3:
+            try:
+                chat_row = await _chat_row(uid, parts[2])
+            except Exception:
+                chat_row = None
+            if chat_row is None:
+                await _show_screen(cb, t("common.chat_not_found"),
                                    _back_menu_kb())
                 return
+            chat_id = int(chat_row["chat_id"])
+            rag_state = await db.get_rag_state(uid, chat_id)
+            if (rag_state is None or not rag_state["enabled"]
+                    or rag_state["active_generation"] is None):
+                await _show_screen(
+                    cb, t("rag.chat_not_indexed"),
+                    InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(
+                            text=t("common.back"),
+                            callback_data=f"chat:{chat_row['id']}")]]))
+                return
+            await state.update_data(rag_chat_id=chat_id,
+                                    rag_row_id=int(chat_row["id"]))
             await state.set_state(RagUI.waiting_question)
             await _show_screen(
                 cb, t("rag.ask_title") + "\n\n" + t("rag.ask_prompt"),
-                _back_menu_kb())
-            return
-        if action == "fchat" and len(parts) >= 3:
-            try:
-                chat_id = int(parts[2])
-            except ValueError:
-                await _show_screen(cb, t("common.not_found"))
-                return
-            data = await state.get_data()
-            selected = [int(item) for item in data.get("rag_selected") or ()]
-            if chat_id in selected:
-                selected = [item for item in selected if item != chat_id]
-            else:
-                selected.append(chat_id)
-            await state.update_data(rag_selected=selected)
-            period = data.get("rag_period") or "all"
-            text, kb = await _filter_view(db, uid, selected, period)
-            await _show_screen(cb, text, kb)
-            return
-        if action == "fperiod" and len(parts) >= 3:
-            period = parts[2]
-            if period not in ("all", "7d", "30d"):
-                period = "all"
-            data = await state.get_data()
-            selected = [int(item) for item in data.get("rag_selected") or ()]
-            await state.update_data(rag_period=period)
-            text, kb = await _filter_view(db, uid, selected, period)
-            await _show_screen(cb, text, kb)
-            return
-        if action == "go":
-            data = await state.get_data()
-            question = str(data.get("rag_question") or "").strip()
-            if not question:
-                await state.clear()
-                await _show_screen(cb, t("rag.no_index"),
-                                   _back_menu_kb())
-                return
-            selected = [int(item) for item in data.get("rag_selected") or ()]
-            period = data.get("rag_period") or "all"
-            date_from = None
-            if period in ("7d", "30d"):
-                days = 7 if period == "7d" else 30
-                date_from = (datetime.now(timezone.utc)
-                             - timedelta(days=days)).strftime(
-                                 "%Y-%m-%d %H:%M:%S")
-            await state.clear()
-            await _show_screen(cb, t("rag.searching"))
-            lang = await i18n.lang_for_user(db, uid)
-            outcome = await ask_archive(
-                core, cfg, db, embedder, uid, question,
-                chat_ids=selected, date_from=date_from,
-                date_to=None, lang=lang)
-            html = render_answer_html(outcome, lang)
-            if outcome.status == "error":
-                html += "\n\n" + escape_html(
-                    t("rag.error", reason=outcome.error or "error"))
-            await _edit_chunks(cb.message, html)
+                InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text=t("common.back"),
+                        callback_data=f"chat:{chat_row['id']}")]]))
             return
         if action in ("index", "build", "del", "delok") and len(parts) >= 3:
             if not cfg.is_admin(uid):

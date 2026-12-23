@@ -12571,6 +12571,23 @@ async def _publish_owner_button():
               len(admin_reader.rich) == 1
               and '<p>Привет мир</p>' in admin_reader.rich[0][1],
               admin_reader.rich)
+        check('publish button: the manual post opens with a greeting',
+              runner._source_greeting('ru') in admin_reader.rich[0][1],
+              admin_reader.rich[0][1][:120])
+
+        # The owner's «Отправить саммари в чат» is the same direct post (not
+        # the inline picker): rich inline results do not send on Telegram
+        # Android, and the owner has a reader account to publish through.
+        share_admin = _CbQuery('shareask:-500', 77)
+        await handlers['cb_share_ask'].callback(share_admin)
+        share_buttons = [b.callback_data
+                         for row in share_admin.message.markups[-1].inline_keyboard
+                         for b in row]
+        check('share button: the owner goes straight to the publish question',
+              'Src' in (share_admin.message.answered[-1] or '')
+              and share_buttons == ['pubgo:-500', 'pubnote:-500',
+                                    'pubskip:-500'],
+              (share_admin.message.answered, share_buttons))
         check('publish button: the question turns into the result',
               yes.message.edited[-1]
               == i18n.t('run.publish_done', title='Src'),
@@ -24295,7 +24312,7 @@ def test_rag_config():
     from service.config import Config, SERVICE_SETTING_KEYS
     from core.config import MODEL_CONFIG_FILE
     from core.generation import load_model_config, save_model_config
-    from service.ui_keyboards import main_menu_kb
+    from service.ui_keyboards import main_menu_kb, summary_period_kb
     from service.ui_chats import _chat_settings_kb
 
     cfg = Config.from_env({}, settings_file='')
@@ -24358,11 +24375,15 @@ def test_rag_config():
           'RAG_EMBEDDING_MODEL=' in open(MODEL_CONFIG_FILE, encoding='utf-8').read()
           and 'RAG_EMBEDDING_QUERY_PREFIX=query:' in open(
               MODEL_CONFIG_FILE, encoding='utf-8').read())
-    check('rag ui: menu button is hidden unless allowed',
+    check('rag ui: global menu has no archive button; per-chat menu does',
           'rag:ask' not in [b.callback_data for row in main_menu_kb(
-              True).inline_keyboard for b in row]
-          and 'rag:ask' in [b.callback_data for row in main_menu_kb(
-              True, rag=True).inline_keyboard for b in row])
+              True, rag=True).inline_keyboard for b in row]
+          and 'rag:askchat:7' not in [b.callback_data for row in
+                                      summary_period_kb(7).inline_keyboard
+                                      for b in row]
+          and 'rag:askchat:7' in [b.callback_data for row in
+                                  summary_period_kb(7, rag=True).inline_keyboard
+                                  for b in row])
     check('rag ui: chat settings carry the index action only when enabled',
           'rag:index:7' not in [b.callback_data for row in _chat_settings_kb(
               7).inline_keyboard for b in row]
@@ -25251,6 +25272,7 @@ async def test_rag_answer():
           and '<script' not in html and '<b>x</b>' not in html
           and 'Чат &lt;b&gt;' in html
           and 'href="https://t.me/chat/7"' in html
+          and '<tg-spoiler>' in html and '<blockquote>' in html
           and 'Проиндексировано' in html
           and 'не вся история' in html, html)
     check('rag render: source link falls back to stored ids',

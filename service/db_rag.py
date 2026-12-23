@@ -103,6 +103,43 @@ class RagQueries:
                 f"DELETE FROM {table} WHERE owner_id = ?", (owner,))
         await self._db.commit()
 
+    async def prune_rag_chat(self, owner_id: int, chat_id: int,
+                             cutoff: str) -> dict:
+        """Delete archive rows older than the retention cutoff.
+
+        Chunks starting before the cutoff are removed with their FTS rows;
+        messages older than the cutoff are removed too. The active generation
+        and cursor stay valid: incremental indexing continues from the cursor.
+        """
+        owner, chat, cut = int(owner_id), int(chat_id), str(cutoff)
+        await self._rag_delete_fts(
+            "owner_id = ? AND chat_id = ? AND sent_from < ?",
+            (owner, chat, cut))
+        cur = await self._db.execute(
+            "DELETE FROM rag_chunks WHERE owner_id = ? AND chat_id = ? "
+            "AND sent_from < ?", (owner, chat, cut))
+        chunks = max(int(cur.rowcount or 0), 0)
+        cur = await self._db.execute(
+            "DELETE FROM rag_messages WHERE owner_id = ? AND chat_id = ? "
+            "AND sent_at < ?", (owner, chat, cut))
+        messages = max(int(cur.rowcount or 0), 0)
+        await self._db.commit()
+        return {"chunks": chunks, "messages": messages}
+
+    async def prune_all_rag_archives(self, cutoff: str) -> dict:
+        """Retention sweep over every archive; returns removed row counts."""
+        total = {"chats": 0, "chunks": 0, "messages": 0}
+        cur = await self._db.execute(
+            "SELECT owner_id, chat_id FROM rag_chat_state")
+        for row in await cur.fetchall():
+            result = await self.prune_rag_chat(
+                int(row["owner_id"]), int(row["chat_id"]), cutoff)
+            if result["chunks"] or result["messages"]:
+                total["chats"] += 1
+                total["chunks"] += result["chunks"]
+                total["messages"] += result["messages"]
+        return total
+
     # ── messages / chunks / generations ────────────────────────────────────
     async def next_rag_generation(self, owner_id: int, chat_id: int) -> int:
         cur = await self._db.execute(

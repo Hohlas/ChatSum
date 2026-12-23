@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from datetime import datetime, timedelta, timezone
 
 from service.log import ev
 from service.rag_index import (RagIndexBusy, rag_state_needs_reindex,
@@ -68,10 +69,9 @@ class RagIndexQueue:
 
     async def _should_run(self, owner: int, chat: int) -> bool:
         state = await self.db.get_rag_state(owner, chat)
-        if state is None or not state["enabled"]:
-            return False
-        if state["active_generation"] is None:
-            return False
+        if state is None or state["active_generation"] is None:
+            # First summary of a chat creates its archive automatically.
+            return True
         profile = getattr(self.embedder, "profile", None)
         if profile is not None and rag_state_needs_reindex(state, profile):
             # Model/chunker changes need the admin's full rebuild, not an
@@ -79,7 +79,23 @@ class RagIndexQueue:
             return False
         return True
 
+    def _cutoff(self):
+        days = int(getattr(self.cfg, "rag_retention_days", 180) or 0)
+        if days <= 0:
+            return None
+        return (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+
     async def _worker(self) -> None:
+        cutoff = self._cutoff()
+        if cutoff is not None:
+            try:
+                pruned = await self.db.prune_all_rag_archives(cutoff)
+                if pruned["chunks"] or pruned["messages"]:
+                    ev(f"rag retention: chats={pruned['chats']} "
+                       f"messages={pruned['messages']} chunks={pruned['chunks']}")
+            except Exception as exc:              # noqa: BLE001
+                ev(f"rag retention startup failed: {type(exc).__name__}")
         while not self._stopping:
             await self._wake.wait()
             self._wake.clear()
@@ -106,6 +122,13 @@ class RagIndexQueue:
                     elif not outcome.ok:
                         ev(f"rag queue: failed owner={owner} chat={chat} "
                            f"error={outcome.error[:120]}")
+                    if cutoff is not None:
+                        pruned = await self.db.prune_rag_chat(
+                            owner, chat, cutoff)
+                        if pruned["chunks"] or pruned["messages"]:
+                            ev(f"rag retention: chat owner={owner} "
+                               f"chat={chat} messages={pruned['messages']} "
+                               f"chunks={pruned['chunks']}")
                 except RagIndexBusy:
                     ev(f"rag queue: busy owner={owner} chat={chat}")
                 except asyncio.CancelledError:

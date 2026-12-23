@@ -1363,6 +1363,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
                 user.id, reader_key, INLINE_RESULT_LIMIT)
         results = _inline_results(rows, name, note=note,
                                   note_chat_id=note_chat)
+        ev(f"inline query user_id={user.id} query={name[:60]!r} "
+           f"results={len(results)}")
         try:
             await bot.answer_inline_query(inline.id, results,
                                           cache_time=(0 if note
@@ -2124,11 +2126,9 @@ def build_router(cfg, db, readers, scheduler=None, *,
             return
         notice = await message.answer(
             t("run.publish_progress", title=escape_html(title)))
-        # `greet=False`: the manual post opens like the inline share does, with
-        # no time-of-day line (owner's rule, 23.11.2026 — one look everywhere).
         status = await runner.publish_to_source(
             alert_service, runner_state, cfg, db, readers, message.from_user.id, chat_id, payload,
-            note=note, greet=False, publish_cache=publish_cache,
+            note=note, publish_cache=publish_cache,
             inline_cache=inline_cache)
         ev(f"source published by button user_id={message.from_user.id} "
            f"chat_id={chat_id} status={status} note={len(note)}")
@@ -2165,7 +2165,7 @@ def build_router(cfg, db, readers, scheduler=None, *,
         await _show_screen(cb, t("run.publish_progress",
                                  title=escape_html(title)))
         status = await runner.publish_to_source(
-            alert_service, runner_state, cfg, db, readers, cb.from_user.id, chat_id, payload, greet=False,
+            alert_service, runner_state, cfg, db, readers, cb.from_user.id, chat_id, payload,
             publish_cache=publish_cache, inline_cache=inline_cache)
         text = _publish_status_text(status, title)
         ev(f"source published by button user_id={cb.from_user.id} "
@@ -2200,6 +2200,15 @@ def build_router(cfg, db, readers, scheduler=None, *,
         старых клавиатур.
         """
         if not await check_access(alert_service, db, cfg, cb):
+            return
+        if cfg.is_admin(cb.from_user.id):
+            # The owner's account can publish through the chat's reader
+            # account, so his share is the same direct post as «Опубликовать».
+            # Inline rich results are silently unsendable in Telegram Android
+            # (tdlib/telegram-bot-api#859), so the owner must not depend on
+            # the inline picker; guests keep it (the only way from their own
+            # account).
+            await cb_publish_ask(cb)
             return
         chat_id, summary_id = _publish_target(cb.data)
         payload = await _publish_payload(db, cb.from_user.id, chat_id,

@@ -57,9 +57,8 @@ def main_menu_kb(is_admin: bool, novice: bool = False,
         # need the screen (a novice is «no finished summary yet»).
         rows.append([InlineKeyboardButton(text=t("menu.recent"),
                                           callback_data="menu:recent")])
-    if rag:
-        rows.append([InlineKeyboardButton(text=t("menu.rag"),
-                                          callback_data="rag:ask")])
+    # The archive question entry lives in the per-chat menu, not here: a
+    # question is about one chat, so the chat chooses the scope.
     rows.append([InlineKeyboardButton(text=t("menu.chats"), callback_data="menu:chats")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -208,7 +207,8 @@ def chat_picker_kb(channels: bool = True) -> ReplyKeyboardMarkup:
 
 
 def summary_period_kb(chat_row_id: int, last_code: str = None,
-                      novice: bool = False) -> InlineKeyboardMarkup:
+                      novice: bool = False,
+                      rag: bool = False) -> InlineKeyboardMarkup:
     """The chat's send screen: the period choices, and (later) history/settings.
 
     This is the first screen a chat tap leads to: the summary is what the user
@@ -227,6 +227,10 @@ def summary_period_kb(chat_row_id: int, last_code: str = None,
                                           callback_data=f"hist:{chat_row_id}:0")])
         rows.append([InlineKeyboardButton(text=t("card.settings"),
                                           callback_data=f"sumset:{chat_row_id}")])
+        if rag:
+            rows.append([InlineKeyboardButton(
+                text=t("menu.rag"),
+                callback_data=f"rag:askchat:{chat_row_id}")])
     rows.append([InlineKeyboardButton(text=t(f"period.{code}"),
                                       callback_data=f"sum:{chat_row_id}:{code}")
                  for code in FIXED_PERIODS])

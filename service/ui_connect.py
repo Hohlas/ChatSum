@@ -153,6 +153,7 @@ async def _show_summary_menu(target, db, cfg, owner_id: int, chat_row) -> None:
         ev(f"summary menu user lookup failed user_id={owner_id}: "
            f"{type(exc).__name__}")
     novice = is_novice(row, cfg.is_admin(owner_id))
+    from service import ui_rag
     await _screen_to(
         target,
         (t("period.title_topic", title=_chat_title_html(chat_row),
@@ -160,7 +161,8 @@ async def _show_summary_menu(target, db, cfg, owner_id: int, chat_row) -> None:
          if _row_field(chat_row, "topic_title")
          else t("period.title", title=_chat_title_html(chat_row))),
         summary_period_kb(chat_row["id"], await _last_period(db, owner_id),
-                          novice=novice))
+                          novice=novice,
+                          rag=ui_rag.rag_allowed(cfg, owner_id)))
 
 
 def _ms_since(started: float) -> int:

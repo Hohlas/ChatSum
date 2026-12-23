@@ -1367,7 +1367,9 @@ MESSAGES: dict[str, dict[str, str]] = {
         "run.share_ask": (
             "📤 <b>Отправить саммари в чат</b>\n\n"
             "За отправку саммари в исходный чат вернём {percent} % сообщений. "
-            "Саммари уйдёт от вашего имени."
+            "Саммари уйдёт от вашего имени.\n\n"
+            "В открывшемся чате нажмите на саммари в списке над полем ввода — "
+            "без этого Telegram ничего не отправит."
         ),
         # One short ad, sent ONCE after the first summary (owner's rule,
         # 29.11.2026): the buttons under the digest name the reward, but a
@@ -2163,8 +2165,12 @@ MESSAGES: dict[str, dict[str, str]] = {
             "независим."
         ),
         "rag.no_index": (
-            "Пока нет проиндексированных чатов. Откройте чат → «Настройки "
-            "саммари» → «Индексировать для поиска»."
+            "Пока нет проиндексированных чатов. Архив появится после первого "
+            "саммари выбранного чата."
+        ),
+        "rag.chat_not_indexed": (
+            "Архив этого чата ещё не готов. Он создастся автоматически после "
+            "следующего саммари."
         ),
         "rag.not_allowed": "Поиск по архиву пока недоступен.",
         "rag.question_too_long": "Вопрос слишком длинный: максимум {limit} символов.",
@@ -2181,7 +2187,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "rag.go": "🔎 Найти ответ",
         "rag.searching": "🔎 Ищу по архиву…",
         "rag.refusal": "В архиве недостаточно данных, чтобы ответить на этот вопрос.",
-        "rag.sources": "Источники",
+        "rag.sources": "Цитаты",
         "rag.coverage": (
             "Проиндексировано с {sent_from} по {sent_to}, сообщений: {count}; "
             "это не вся история чата."
@@ -2190,7 +2196,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "Проиндексированных сообщений нет; это не вся история чата."
         ),
         "rag.error": "Не удалось выполнить поиск: {reason}",
-        "rag.index_button": "🔎 Индексировать для поиска",
+        "rag.index_button": "♻️ Пересобрать архив",
         "rag.index_title": "🔎 Поиск по архиву чата",
         "rag.index_not_indexed": "Чат ещё не проиндексирован.",
         "rag.index_ready": (
@@ -2204,13 +2210,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "rag.indexing": "Идёт индексация…",
         "rag.index_failed": "Последняя индексация не удалась: {error}",
         "rag.index_disclosure": (
-            "Индексация выполняется локально на сервере (эмбеддинги ONNX), "
-            "но сырые тексты выбранного чата сохраняются в локальной базе. "
-            "Вопрос и найденные фрагменты при ответе отправляются провайдеру "
-            "чат-модели. Индексируются только выбранные вами чаты."
+            "Архив ведётся автоматически после саммари каждого чата. "
+            "Индексация выполняется локально на сервере (эмбеддинги ONNX); "
+            "сырые тексты хранятся в локальной базе и старше срока ретенции "
+            "удаляются. Вопрос и найденные фрагменты при ответе отправляются "
+            "провайдеру чат-модели."
         ),
-        "rag.index_start": "▶️ Проиндексировать",
-        "rag.index_reindex": "🔄 Переиндексировать",
+        "rag.index_start": "♻️ Пересобрать архив",
+        "rag.index_reindex": "♻️ Пересобрать архив",
         "rag.index_delete": "🗑 Удалить индекс",
         "rag.index_delete_confirm": (
             "Удалить индекс и сохранённые сообщения этого чата?"
@@ -3376,7 +3383,9 @@ MESSAGES: dict[str, dict[str, str]] = {
         "run.share_ask": (
             "📤 <b>Send the summary to a chat</b>\n\n"
             "Send it to its source chat and we will return {percent} % of the "
-            "messages. The summary goes out as your own message."
+            "messages. The summary goes out as your own message.\n\n"
+            "In the opened chat tap the summary in the list above the input "
+            "field — Telegram sends nothing until you pick it."
         ),
         "share.hint": (
             "📤 Send the summary to its source chat — we will return "
@@ -4145,8 +4154,12 @@ MESSAGES: dict[str, dict[str, str]] = {
             "independent."
         ),
         "rag.no_index": (
-            "No indexed chats yet. Open a chat → «Summary settings» → "
-            "«Index for search»."
+            "No indexed chats yet. The archive appears after the chat's first "
+            "summary."
+        ),
+        "rag.chat_not_indexed": (
+            "This chat's archive is not ready yet. It will be created "
+            "automatically after the next summary."
         ),
         "rag.not_allowed": "Archive search is not available yet.",
         "rag.question_too_long": "The question is too long: at most {limit} characters.",
@@ -4163,7 +4176,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "rag.go": "🔎 Find an answer",
         "rag.searching": "🔎 Searching the archive…",
         "rag.refusal": "There is not enough data in the archive to answer this question.",
-        "rag.sources": "Sources",
+        "rag.sources": "Quotes",
         "rag.coverage": (
             "Indexed from {sent_from} to {sent_to}, {count} messages; this is "
             "not the whole chat history."
@@ -4172,7 +4185,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "No indexed messages; this is not the whole chat history."
         ),
         "rag.error": "Search failed: {reason}",
-        "rag.index_button": "🔎 Index for search",
+        "rag.index_button": "♻️ Rebuild archive",
         "rag.index_title": "🔎 Chat archive search",
         "rag.index_not_indexed": "This chat is not indexed yet.",
         "rag.index_ready": (
@@ -4186,13 +4199,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "rag.indexing": "Indexing is running…",
         "rag.index_failed": "The last indexing run failed: {error}",
         "rag.index_disclosure": (
-            "Indexing runs locally on the server (ONNX embeddings), while raw "
-            "texts of the chosen chat are stored in the local database. When a "
-            "question is asked, the question and retrieved fragments are sent "
-            "to the chat-model provider. Only chats you opt in are indexed."
+            "The archive is maintained automatically after every chat "
+            "summary. Indexing runs locally on the server (ONNX embeddings); "
+            "raw texts stay in the local database and are pruned after the "
+            "retention period. When a question is asked, the question and "
+            "retrieved fragments are sent to the chat-model provider."
         ),
-        "rag.index_start": "▶️ Index for search",
-        "rag.index_reindex": "🔄 Reindex",
+        "rag.index_start": "♻️ Rebuild archive",
+        "rag.index_reindex": "♻️ Rebuild archive",
         "rag.index_delete": "🗑 Delete index",
         "rag.index_delete_confirm": (
             "Delete the index and stored messages of this chat?"
