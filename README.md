@@ -66,7 +66,7 @@ sudo -u chatsum ./venv/bin/python tools/gen_reserve_session.py
 # 5. Запуск сервиса
 ./venv/bin/python bot_service.py
 
-# 6. Проверка тестов (205 групп проверок, каждая — отдельный pytest-тест)
+# 6. Проверка тестов (206 групп проверок, каждая — отдельный pytest-тест)
 ./venv/bin/python -m pytest -q tests/test_bot_service.py
 ```
 
@@ -75,3 +75,15 @@ sudo -u chatsum ./venv/bin/python tools/gen_reserve_session.py
 - **Правило одной сессии:** не запускайте второй процесс на тех же аккаунтах-читателях и не открывайте их старые файловые сессии.
 - **Восстановление:** `./venv/bin/python tools/backup_state.py restore --force` импортирует CSV-снимок из `backup/`; сессии Telegram копия не восстанавливает (их переносят отдельно в `chatsum.env`). Формат — `docs/backup.md`.
 - **Адресный прогон тестов:** `BOT_TESTS_ONLY=test_rag ./venv/bin/python tests/test_bot_service.py`.
+
+## Результаты RAG
+
+Замер на копии продовой БД (7 чатов, ~13,8 тыс. сообщений, 3023 чанка), 40 русских вопросов (30 с эталонными id сообщений), retrieval-only:
+
+| Режим | recall@10 | MRR | p50 |
+|---|---:|---:|---:|
+| hybrid | 1.000 | 0.889 | 0.184 с |
+| lexical | 1.000 | 0.879 | 0.067 с |
+| vector | 0.900 | 0.744 | 0.156 с |
+
+Hybrid нашёл эталон в топ-1 для 25/30 вопросов, в топ-3 — для 28/30. Качество ответов LLM и отказы на неотвечаемых вопросах ещё не измерены.
