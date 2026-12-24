@@ -237,6 +237,8 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
     selected_ids = diversify_by_chat(
         fused_ids, rows_by_id, cfg.rag_final_chunks)
     diagnostics["selected_chunks"] = len(selected_ids)
+    diagnostics["selected_chunk_ids"] = [int(chunk_id)
+                                         for chunk_id in selected_ids]
     if not selected_ids:
         diagnostics["reason"] = "no_candidates"
         return AskOutcome(True, "no_evidence", answer=refusal,

@@ -24727,6 +24727,13 @@ async def test_rag_db():
         check('rag db: vector candidates are isolated per owner',
               len(vec1) == 1 and len(vec2) == 1
               and vec1[0]['owner_id'] == 1 and vec2[0]['owner_id'] == 2)
+        chunk_id = int(vec1[0]['id'])
+        check('rag db: chunk message ids are owner-scoped',
+              await db.rag_chunk_message_ids(1, [chunk_id]) ==
+              {chunk_id: [10]}
+              and await db.rag_chunk_message_ids(1, [999999]) == {}
+              and await db.rag_chunk_message_ids(2, [chunk_id]) == {}
+              and await db.rag_chunk_message_ids(1, []) == {})
         check('rag db: lexical date filter and chat filter work',
               len(await db.rag_lexical_candidates(
                   1, '"релиз"', chat_ids=[-1001],
@@ -25466,6 +25473,50 @@ async def test_rag_queue():
           q.pending_count())
 
 
+def test_rag_eval():
+    import importlib.util
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    spec = importlib.util.spec_from_file_location(
+        'rag_eval_tool', os.path.join(root, 'tools', 'rag_eval.py'))
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+
+    def _row(*, recall, hit, mrr, context, answerable, status,
+             latency=1.0, retrieval=0.5):
+        return {
+            'recall@10': recall, 'hit@10': hit, 'mrr': mrr,
+            'context_recall': context, 'answerable': answerable,
+            'status': status, 'latency_sec': latency,
+            'retrieval_latency_sec': retrieval,
+        }
+
+    rows = [
+        _row(recall=1.0, hit=True, mrr=1.0, context=1.0, answerable=True,
+             status='answered', latency=2.0, retrieval=0.4),
+        _row(recall=0.5, hit=False, mrr=0.0, context=1.0, answerable=True,
+             status='refused', latency=1.0, retrieval=0.2),
+        _row(recall=None, hit=None, mrr=0.0, context=None, answerable=False,
+             status='no_evidence', latency=3.0, retrieval=0.6),
+    ]
+    report = tool.summarize_rows(rows, retrieval_only=False)
+    check('rag eval: retrieval metrics average only gold rows',
+          report['gold_questions'] == 2
+          and report['recall@10'] == 0.75
+          and report['hit@10'] == 0.5
+          and report['mrr'] == 0.5
+          and report['context_recall'] == 1.0, report)
+    check('rag eval: citation/refusal rates and latency summary',
+          report['answers_with_valid_citation'] == 1
+          and report['refusal_rate_unanswerable'] == 1.0
+          and report['latency_p50_sec'] == 2.0
+          and report['retrieval_latency_p95_sec'] == 0.6, report)
+    retrieval = tool.summarize_rows(rows, retrieval_only=True)
+    check('rag eval: retrieval-only leaves answer metrics unset',
+          retrieval['answers_with_valid_citation'] is None
+          and retrieval['refusal_rate_unanswerable'] is None, retrieval)
+
+
 async def _rag_local_smoke():
     """Opt-in smoke test against the real local ONNX model (no network).
 
@@ -25705,6 +25756,7 @@ TEST_SEQUENCE = (
     test_rag_answer,
     test_rag_usage,
     test_rag_queue,
+    test_rag_eval,
     _rag_local_smoke,
 )
 

@@ -587,6 +587,25 @@ class RagQueries:
             (int(chunk_id), int(owner_id)))
         return await cur.fetchone()
 
+    async def rag_chunk_message_ids(self, owner_id: int, chunk_ids: list) -> dict:
+        """Message ids of the supplied chunks, keyed by chunk id (owner-scoped)."""
+        ids = [int(item) for item in chunk_ids or ()]
+        if not ids:
+            return {}
+        cur = await self._db.execute(
+            "SELECT id, message_ids FROM rag_chunks WHERE owner_id = ? "
+            f"AND id IN ({', '.join('?' * len(ids))})",
+            (int(owner_id), *ids))
+        result = {}
+        for row in await cur.fetchall():
+            try:
+                parsed = json.loads(row["message_ids"] or "[]")
+            except (TypeError, ValueError):
+                parsed = []
+            result[int(row["id"])] = [int(value) for value in parsed
+                                      if isinstance(value, int)]
+        return result
+
     async def rag_messages_for_chunk(self, owner_id: int, chat_id: int,
                                      message_ids: list) -> list:
         ids = [int(item) for item in message_ids]
