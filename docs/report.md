@@ -136,12 +136,106 @@ Scope: `docs/plan.md` — RAG over opted-in chat archives.
     AVX2/SSE.
 - `git diff --check` clean.
 
+## Real RAG evaluation baseline (2026-12-24)
+
+Scope: first real retrieval-only evaluation against a copy of the production
+database (`bot_service.db` copied to `/tmp/opencode/rag_eval/eval.db`), owner
+`2000000001`, 7 indexed chats (~13.8k messages, 3023 chunks), embedding profile
+`intfloat/multilingual-e5-small` (`model_int8.onnx`, fingerprint
+`4dfe8acb08ebf571eb6152d15f59180f`, chunker `1`).
+
+### Evaluation set
+
+Stored outside the repository because it contains private chat question texts
+and message ids: `/tmp/opencode/rag_eval/questions.json` (temporary path; do
+not commit). 40 Russian questions in the schema consumed by `tools/rag_eval.py`
+(`question`, `gold_message_ids`, `answerable`, `chat_ids`, `lang`, plus
+auditing fields `kind`, `gold_text`):
+
+- 30 answerable (75%): paraphrase 10, fact 9, date 4, discussion 4, name 3;
+  every gold id exists in the named chat and its `gold_text` was verified as an
+  exact substring of `rag_messages.text`.
+- 10 unanswerable (25%): exact office address and bootcamp price for
+  «Просто Devops», Hyperliquid taker/maker fee, `$VAR` contract address,
+  Windows 12 release/requirements, season 3 of «Атака титанов», BTC price at
+  24.12.2026 12:00 MSK, Cursor Pro price, BTC halving date/block, Artemis III
+  date; checked against FTS5/LIKE searches of the indexed snapshot.
+- All 7 indexed chats are covered; answerable questions are scoped to one chat
+  (matching the current per-chat UI), except two unanswerable questions scoped
+  to all chats.
+
+### Harness fixes made before the run
+
+- `recall@10`/`hit@10`/`MRR` now use the top-10 **retrieved chunks** matched
+  by their stored `message_ids`; the previous code used the first 10 expanded
+  source messages (effectively one chunk). Added `context_recall` for whether
+  gold appears anywhere in the expanded evidence passed to the model.
+- Rows now record `answer` and full `sources` with `[S#]` number, text,
+  metadata and a `cited` flag, so manual answer/citation grading is possible.
+- `local_embedder` is warmed up before timed questions so model loading is
+  excluded from latency; `--retrieval-only` leaves answer metrics `null`.
+- `ask_archive` exposes `diagnostics.selected_chunk_ids`;
+  `service/db_rag.py` adds owner-scoped `rag_chunk_message_ids`. New unit
+  coverage in `test_rag_db` and `test_rag_eval`.
+
+### Retrieval results (40 questions, 30 with gold, real E5 embeddings)
+
+Report saved outside the repository:
+`/tmp/opencode/rag_eval/report_retrieval.json`.
+
+| mode | recall@10 | hit@10 | MRR | context_recall | p50 s | p95 s |
+|---|---:|---:|---:|---:|---:|---:|
+| hybrid | 1.000 | 1.000 | 0.889 | 1.000 | 0.184 | 0.313 |
+| lexical | 1.000 | 1.000 | 0.879 | 1.000 | 0.067 | 0.088 |
+| vector | 0.900 | 0.900 | 0.744 | 0.900 | 0.156 | 0.209 |
+
+- Hybrid found gold in top-1 for 25/30 questions, top-3 for 28/30.
+- Vector missed 3/30: TeleGolem spam statistics, BTC/ETH levels in the
+  Sentiment check post, and the Astra-vs-Opus time comparison.
+- Mean expanded evidence was ~10.5k characters (max ~16.5k) per question;
+  all 10 unanswerable questions still returned `status=evidence` because the
+  retrieval layer found candidates — refusal on unanswerable input is entirely
+  the answer prompt's/LLM's responsibility and is not tested by
+  `--retrieval-only`.
+- Caveats: questions are mostly chat-scoped, many paraphrase questions still
+  contain distinctive entities/names from news posts, and the archive snapshot
+  is 2000 messages per chat. The result is a favourable first baseline, not a
+  hard stress test; harder paraphrases without entity names and global
+  cross-chat questions should be added later.
+
+### Answer mode and manual grading (not run locally)
+
+The LLM answer half was not measured: the local environment has no provider
+keys (`/etc/chatsum/chatsum.env` is not readable by the working user). Answer
+mode writes token usage, so it must run against a DB copy on the server:
+
+```bash
+./venv/bin/python tools/rag_eval.py \
+  --eval /path/outside/questions.json --owner 2000000001 \
+  --db /tmp/rag_eval_copy.db --modes hybrid,lexical,vector \
+  --out /tmp/rag_eval_report.json
+```
+
+It yields `answers_with_valid_citation`, `refusal_rate_unanswerable`, total and
+retrieval latency, and per-row `answer` + `sources` for manual marking
+(confirmed / partial / unsupported) and checking that each `[S#]` source
+actually supports the claim. Factual correctness and citation support remain
+manual because the harness only validates citation syntax/range.
+
+### Checks run
+
+- `./venv/bin/python -m pytest -q tests/test_bot_service.py` → **206 passed,
+  3 warnings in 261.16s** (warnings are existing Pydantic `model_fields`
+  deprecation notices in `htmlsafe.py`).
+- Retrieval-only run on the DB copy: 40 questions × 3 modes, no production DB
+  or `token_usage` changes.
+
 ## Remaining risks / open items
 
-- **Evaluation set not run:** no non-sensitive test chat with gold message ids
-  was available, so the 30–50-question Russian evaluation, citation precision
-  sample, E5-vs-MiniLM comparison and guest-acceptance gates remain unmeasured.
-  The default is now the quantized `model_int8.onnx`.
+- **Evaluation set partially run:** the 30–50-question retrieval baseline is
+  measured (above), but answer/citation precision grading, refusal on
+  unanswerable questions, E5-vs-MiniLM comparison and guest-acceptance gates
+  remain unmeasured. The default is now the quantized `model_int8.onnx`.
 - **Resource cost on the VPS:** int8 model is ~113 MB on disk and loads in
   ~2.3 s; indexing still uses CPU and a large archive job can take minutes.
   Model warm-up runs at startup when RAG is enabled. Every successful summary
