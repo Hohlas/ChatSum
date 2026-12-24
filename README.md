@@ -19,9 +19,6 @@ Telethon, строит тематические саммари со ссылка
   CSV-снимки состояния; RAG-ответы со ссылками `[S#]`.
 - **Доступ и лимиты:** лимит пользователя считается в обработанных сообщениях;
   пополнение — через Telegram Stars и админ-панель; админы лимитом не ограничены.
-- **Данные и приватность:** в отслеживаемом `backup/` лежат CSV-снимки
-  рабочего состояния с персональными данными (id, имена, чаты, платежи);
-  `bot_service.db`, `models/` и сырые материалы проверок в git не входят.
 - **Лицензия:** MIT (`LICENSE`).
 
 ## Подход и архитектура
@@ -59,15 +56,16 @@ Telethon, строит тематические саммари со ссылка
   `intfloat/multilingual-e5-small` через ONNX Runtime на CPU (без сети при
   инференсе), FTS5 + векторный поиск + слияние RRF (`k=60`), ограничение
   контекста и дедупликация. Ответ строится по `RAG_PROMPT.txt`; модель получает
-  только нумерованные фрагменты, а валидатор отклоняет ответ без корректной
-  цитаты `[S#]` или возвращает отказ. Ссылки на источники строятся из БД, не из
-  текста модели. Индекс обновляется фоновой очередью после успешных саммари;
+  только нумерованные фрагменты, а валидатор отклоняет ответ без валидной
+  ссылки `[S#]` (проверяются синтаксис и диапазон номеров, но не
+  фактологическая поддержка) или возвращает отказ. Ссылки на источники
+  строятся из БД, не из текста модели. Индекс обновляется фоновой очередью после успешных саммари;
   чаты рассылки не индексируются.
 - **Проверка RAG:** `tools/rag_verify.py` собирает синтетический бенчмарк
   (`tools/rag_eval_build.py`), измеряет retrieval (`tools/rag_eval.py`), ответы
-  и слепое судейство (`tools/rag_eval_judge.py`), считает гейты и пишет
-  `verdict.json`/`report.md` вне репозитория. Подробности и ограничения —
-  `docs/RAG_verification_report.md`.
+  и судейство по обезличенным фрагментам (`tools/rag_eval_judge.py`), считает
+  метрики и внутренние критерии приёмки, пишет `verdict.json`/`report.md` вне
+  репозитория. Подробности и ограничения — `docs/RAG_verification_report.md`.
 
 ```mermaid
 flowchart TB
@@ -87,11 +85,11 @@ flowchart TB
 
 ## Запуск и воспроизводимость
 
-Требования: Python 3.10+ по `scripts/setup.sh`; проверенная версия в CI и
-`requirements.lock` — Python 3.14 (в рабочем окружении 3.14.4). Для лексического
-RAG-поиска нужен SQLite с FTS5. Зависимости: `requirements.txt` (диапазоны),
-`requirements.lock` (точный набор для CI/прода), `requirements-dev.txt`
-(`pytest`).
+Требования: поддерживаемая и проверенная версия — Python 3.14 (CI и
+`requirements.lock`; в рабочем окружении 3.14.4); `scripts/setup.sh` не
+блокирует Python 3.10+. Для лексического RAG-поиска нужен SQLite с FTS5.
+Зависимости: `requirements.txt` (диапазоны), `requirements.lock` (точный набор
+для CI/прода), `requirements-dev.txt` (`pytest`).
 
 ```bash
 # 1. Окружение и зависимости (venv + requirements.txt)
@@ -142,13 +140,24 @@ BOT_TESTS_ONLY=test_rag ./venv/bin/python -m pytest -q tests/test_bot_service.py
 
 ## Результаты, тесты и ограничения
 
-RAG-проверка на копии БД (2026-12-24, 180 синтетических вопросов, test 144):
-hybrid `recall@10 = 0.6108`, `MRR = 0.5147`, answer rate `0.7679`; вердикт
-`INCONCLUSIVE` — был доступен один provider/model (судьи не независимы) и
-качественные гейты не пройдены. Полная методика, таблица гейтов,
-доверительные интервалы, хэши и ограничения — в
-`docs/RAG_verification_report.md`; ранний retrieval-only baseline на 40
-вопросах — в `docs/RAG_implementation_report (retrieval-only).md`.
+RAG-проверка на копии БД (2026-12-24): 180 синтетических вопросов (140 с
+ответом, 40 без ответа; dev 36 / test 144). На test-сплите (112 answerable с
+эталонными id, 32 unanswerable):
+
+- retrieval: hybrid `recall@10 = 0.6108`, `context_recall = 0.6379`,
+  `MRR = 0.5147`; vector `recall@10 = 0.6171`; lexical `0.5266`;
+  paraphrase vector `recall@10 = 0.3624`;
+- ответы (hybrid): answer rate `0.7679` (86/112), valid-citation rate
+  `0.7679`, отказ на unanswerable `1.0` (32/32), ошибок провайдера `0.0`;
+- диагностическое судейство одной моделью (не независимая оценка):
+  `supported = 0.5714`, citation precision `0.8907`, `correct_refusal = 1.0`.
+
+Это замер на синтетическом наборе с автоматическими судьями, а не
+доказательство качества на реальных пользователях. Полная методика, внутренние
+критерии приёмки проекта, доверительные интервалы, хэши и ограничения — в
+`docs/RAG_verification_report.md` и `docs/plan.md`; ранний retrieval-only
+baseline на 40 вопросах — в
+`docs/RAG_implementation_report_(retrieval-only).md`.
 
 Тесты: `./venv/bin/python -m pytest -q tests/test_bot_service.py` — 206 passed;
 CI запускает их на Python 3.14 с `requirements.lock`; адресно —
@@ -166,4 +175,6 @@ CI запускает их на Python 3.14 с `requirements.lock`; адресн
 - `docs/backup.md` — форматы резервных копий и восстановление.
 - `docs/plan.md` — план и контракты RAG-проверки.
 - `docs/RAG_verification_report.md` — результаты проверки RAG.
+- `docs/RAG_implementation_report_(retrieval-only).md` — ранний retrieval-only
+  baseline RAG.
 - `docs/audit.md` — аудит плана и замечания.

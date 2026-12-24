@@ -5,6 +5,12 @@ Plan: `docs/plan.md` (rewritten 2026-12-24).
 Run directory: `/tmp/opencode/rag_verify/run-20261224T131739Z`.
 Verdict: **`INCONCLUSIVE`** (exit code 3).
 
+> The thresholds in this report are internal project acceptance criteria from
+> `docs/plan.md` (KPI hypotheses), not external industry benchmarks. The
+> verdict only records whether the run meets those project criteria; it does
+> not prove that the thresholds are objectively correct or that RAG is
+> useless.
+
 This document contains only aggregated metrics, identifiers and hashes.
 Raw questions, message texts and per-row evidence stay outside git in the
 `0700` run directory (`0600` files); they are not reproduced here.
