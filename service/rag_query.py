@@ -359,7 +359,7 @@ def _attr_escape(value) -> str:
 
 
 def render_answer_html(outcome: AskOutcome, lang: str) -> str:
-    """Escaped answer + source links built from stored ids + coverage line."""
+    """Escaped answer + cited source links built from stored ids + coverage."""
     escaped = escape_html(outcome.answer)
     by_number = {source.number: source for source in outcome.sources or ()}
 
@@ -376,10 +376,16 @@ def render_answer_html(outcome: AskOutcome, lang: str) -> str:
     # The answer is collapsed under a spoiler; every quote below it is tied to
     # the source message by a code-built link (never model-supplied HTML).
     lines = [f"<tg-spoiler>{body}</tg-spoiler>"]
-    if outcome.sources:
+    cited_numbers = (
+        {int(match.group(1)) for match in CITATION_RE.finditer(
+            str(outcome.answer or ""))}
+        if outcome.status == "answered" else set())
+    cited_sources = [source for source in outcome.sources or ()
+                     if source.number in cited_numbers]
+    if cited_sources:
         lines.append("")
         lines.append(f"<b>{escape_html(i18n.text(lang, 'rag.sources'))}</b>")
-        for source in outcome.sources:
+        for source in cited_sources:
             url = source_url(source.row, source.chat_id, source.message_id,
                              source.permalink)
             quote = " ".join(str(source.text or "").split())

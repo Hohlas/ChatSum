@@ -14646,7 +14646,7 @@ def test_report_lang():
     of the text (PROMPT.txt, «dominant language of the chat messages»), while
     the framing counted characters in the run's sample. One long Latin post
     flipped the header and the file name to English under a Russian digest
-    (chat «Startech Сообщество», 19.11.2026).
+    (chat «Пример сообщества», 19.11.2026).
     """
     source = open(bot.__file__, encoding='utf-8').read()
     check('core: the framing language is taken from the finished summary',
@@ -25286,6 +25286,32 @@ async def test_rag_answer():
           source_url(None, -100123, 9) == 'https://t.me/c/123/9')
     check('rag render: localized coverage is English when asked',
           'Indexed from' in rag_query.render_answer_html(outcome, 'en'))
+    many_rows = [{
+        'chat_id': -1001, 'message_id': i, 'sent_at': f'2026-01-0{i}',
+        'sender_name': 'Аня', 'text': f'цитата-{i}',
+        'permalink': f'https://t.me/chat/{i}'} for i in range(1, 5)]
+    many_sources = build_sources(many_rows, {-1001: 'Чат'})
+    many_outcome = rag_query.AskOutcome(
+        True, 'answered', answer='Вывод [S2] и [S4].',
+        sources=many_sources,
+        coverage={'sent_from': '2026-01-01 00:00:00',
+                  'sent_to': '2026-01-04 00:00:00', 'messages': 4})
+    many_html = rag_query.render_answer_html(many_outcome, 'ru')
+    check('rag render: only cited sources are shown',
+          'цитата-2' in many_html and 'цитата-4' in many_html
+          and 'цитата-1' not in many_html and 'цитата-3' not in many_html
+          and 'S2 ·' in many_html and 'S4 ·' in many_html
+          and 'S1 ·' not in many_html and 'S3 ·' not in many_html
+          and 'Цитаты' in many_html, many_html)
+    refused_outcome = rag_query.AskOutcome(
+        True, 'refused', answer=refusal_ru, sources=many_sources,
+        coverage={'sent_from': '2026-01-01 00:00:00',
+                  'sent_to': '2026-01-04 00:00:00', 'messages': 4})
+    refused_html = rag_query.render_answer_html(refused_outcome, 'ru')
+    check('rag render: refusal hides the uncited source dump',
+          refusal_ru in refused_html and 'Проиндексировано' in refused_html
+          and '<blockquote>' not in refused_html
+          and 'Цитаты' not in refused_html, refused_html)
     check('rag answer: public splitter splits long HTML lines',
           len(bot.split_telegram_html('a' * 9000, limit=4000)) == 3)
 
