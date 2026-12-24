@@ -25753,16 +25753,47 @@ for _name, _obj in list(globals().items()):
         _obj.__test__ = False
 
 
-def test_suite():
-    """Единственный pytest-вход: полный прогон main(), падает на любом провале.
+try:
+    import pytest
+except ImportError:  # CLI-режим позволяет запускать набор без dev-зависимостей
+    pytest = None
 
-    Набор и порядок проверок сохранены как в исходном раннере (check копит
-    FAILURES, main() возвращает код). Адресный прогон — `BOT_TESTS_ONLY=a,b`;
-    CLI-режим ниже принимает те же подстроки аргументами.
-    """
-    only = [part for part in
+
+def _only_terms():
+    return [part for part in
             (os.environ.get("BOT_TESTS_ONLY") or "").split(",") if part.strip()]
-    assert main(only or None) == 0, f"{len(FAILURES)} failed: {FAILURES}"
+
+
+def _run_group_for_pytest(fn):
+    """Run one TEST_SEQUENCE group as its own pytest test."""
+    only = _only_terms()
+    if only and not any(word in fn.__name__ for word in only):
+        pytest.skip("not selected by BOT_TESTS_ONLY")
+    before = len(FAILURES)
+    try:
+        _run_one(fn)
+    except Exception as exc:  # noqa: BLE001
+        FAILURES.append(f"{fn.__name__} crashed: "
+                        f"{type(exc).__name__}: {exc}")
+        failures = list(FAILURES[before:])
+        del FAILURES[before:]
+        raise AssertionError(f"{fn.__name__}: {failures[0]}") from exc
+    failures = list(FAILURES[before:])
+    del FAILURES[before:]
+    assert not failures, f"{fn.__name__}: {len(failures)} failed: {failures}"
+
+
+if pytest is not None:
+    @pytest.mark.parametrize(
+        "_group", TEST_SEQUENCE,
+        ids=[fn.__name__ for fn in TEST_SEQUENCE])
+    def test_group(_group):
+        """Each group in TEST_SEQUENCE is reported as a separate pytest test."""
+        _run_group_for_pytest(_group)
+else:
+    def test_suite():
+        """Fallback when pytest is not installed: full run via main()."""
+        assert main(_only_terms() or None) == 0, f"{FAILURES} failed"
 
 
 if __name__ == "__main__":
