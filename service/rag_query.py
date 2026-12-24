@@ -146,16 +146,24 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
     owner = int(owner_id)
     text_question = str(question or "").strip()
     refusal = i18n.text(lang, "rag.refusal")
+    diagnostics = {"mode": retrieval_mode}
+
+    def _timings(retrieval_done: bool = False):
+        now = round(time.monotonic() - start, 3)
+        if retrieval_done or "retrieval_elapsed_sec" not in diagnostics:
+            diagnostics["retrieval_elapsed_sec"] = now
+        diagnostics["elapsed_sec"] = now
+        return diagnostics
+
     if not text_question:
         return AskOutcome(False, "error", answer=refusal,
-                          error="empty_question")
+                          diagnostics=_timings(), error="empty_question")
     if len(text_question) > int(cfg.rag_max_query_chars):
         return AskOutcome(False, "error", answer=refusal,
-                          error="question_too_long")
+                          diagnostics=_timings(), error="question_too_long")
     if role is None:
         role = engine.model_role(cfg, owner)
     profile = profile or profile_from_core(core)
-    diagnostics = {"mode": retrieval_mode}
 
     states = await db.rag_state_rows(owner)
     selected_filter = ([int(item) for item in chat_ids]
@@ -171,7 +179,7 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
     if not scope_states:
         diagnostics["reason"] = "no_indexed_chats"
         return AskOutcome(True, "no_evidence", answer=refusal,
-                          diagnostics=diagnostics, coverage={})
+                          diagnostics=_timings(), coverage={})
     scope_chat_ids = [int(state["chat_id"]) for state in scope_states]
 
     # ── lexical branch ─────────────────────────────────────────────────────
@@ -242,7 +250,7 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
     if not selected_ids:
         diagnostics["reason"] = "no_candidates"
         return AskOutcome(True, "no_evidence", answer=refusal,
-                          diagnostics=diagnostics, coverage={})
+                          diagnostics=_timings(), coverage={})
 
     # ── context expansion ──────────────────────────────────────────────────
     context_rows = []
@@ -269,16 +277,17 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
     if not sources:
         diagnostics["reason"] = "no_context_messages"
         return AskOutcome(True, "no_evidence", answer=refusal,
-                          diagnostics=diagnostics, coverage=coverage)
+                          diagnostics=_timings(), coverage=coverage)
     diagnostics["sources"] = len(sources)
     if not answer:
-        diagnostics["elapsed_sec"] = round(time.monotonic() - start, 3)
         return AskOutcome(True, "evidence", answer="", sources=sources,
-                          diagnostics=diagnostics, coverage=coverage)
+                          diagnostics=_timings(retrieval_done=True),
+                          coverage=coverage)
 
     # ── grounded answer ────────────────────────────────────────────────────
     request_messages = build_request_messages(
         text_question, sources, lang=lang, refusal_text=refusal)
+    diagnostics["retrieval_elapsed_sec"] = round(time.monotonic() - start, 3)
     call = answer_call
     if call is None:
         async def call(msgs, max_tokens):
@@ -290,7 +299,7 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
         diagnostics["answer_error"] = type(exc).__name__
         ev(f"rag answer failed owner={owner}: {type(exc).__name__}")
         return AskOutcome(False, "error", answer=refusal,
-                          sources=sources, diagnostics=diagnostics,
+                          sources=sources, diagnostics=_timings(),
                           coverage=coverage, error=type(exc).__name__)
     if isinstance(result, dict):
         raw_answer = str(result.get("text") or result.get("answer") or "")
@@ -313,7 +322,7 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
         answer = check.text
     diagnostics["valid_citations"] = check.valid_citations
     diagnostics["removed_markers"] = check.removed_markers
-    diagnostics["elapsed_sec"] = round(time.monotonic() - start, 3)
+    diagnostics = _timings()
     ev(f"rag ask owner={owner} status={status} chunks={len(selected_ids)} "
        f"sources={len(sources)} model={model} provider={provider} "
        f"elapsed_s={diagnostics['elapsed_sec']:.2f}")

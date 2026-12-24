@@ -67,9 +67,10 @@ automated judging and gate calculation. Done means:
   `diagnostics["elapsed_sec"]` is recorded after the model call and is missing
   on early returns/errors; `answers_with_valid_citation` is a count over
   answerable rows (including errors) rather than a rate; there is no separate
-  error-rate metric; `no_evidence` is grouped with refusals in
-  `REFUSED_STATUSES` even though `error` is not; the dataset is not validated;
-  `--db` defaults to `bot_service.db`.
+  error-rate metric; the dataset is not validated; `--db` defaults to
+  `bot_service.db`. `no_evidence` stays in `refusal_rate_unanswerable` for
+  unanswerable items (it is a deterministic refusal), but it is reported
+  separately from model refusals in per-row status/diagnostics.
 
 ## Benchmark contract
 
@@ -105,8 +106,9 @@ selected owner; each gold id present in `rag_messages` for that owner/chat and
 included in `message_ids` of an active-generation `rag_chunks` row whose
 `rag_chat_state` is enabled and not stale; non-empty `gold_text` for answerable
 items and empty `gold_message_ids`/`gold_text` for unanswerable items; no
-duplicate normalized question; optional date bounds valid. Reports use the new
-schema; the tool loader and tests are updated for it.
+duplicate normalized question; optional date bounds are `null` or ISO
+`YYYY-MM-DD` with `date_from <= date_to`. Reports use the new schema; the tool
+loader and tests are updated for it.
 
 ### Sampling, quotas and split
 
@@ -116,12 +118,14 @@ no language stratification: the generator records `lang` per question and the
 validator enforces localized refusal wording.
 
 Build targets: 140 answerable (70 `direct`, 70 `paraphrase`) plus 40
-`unanswerable`. Deterministic stratified 20/80 split per stratum (expected:
-dev 14+14+8, test 56+56+32). Freeze `dev` for tool smoke tests and keep `test`
-untouched until the final run. Gate minima in `test`: at least 30 `direct`, 30
-`paraphrase` and 20 `unanswerable`. If fewer are produced after the bounded
-generation pool is exhausted, freeze what exists and let the verdict be
-`INCONCLUSIVE`; a generator/provider failure with no usable items is `BLOCKED`.
+`unanswerable`. Deterministic stratified 20/80 split per stratum, balanced by
+chat within each stratum (record per-chat dev/test counts in the manifest;
+expected totals: dev 14+14+8, test 56+56+32). Freeze `dev` for tool smoke tests
+and keep `test` untouched until the final run. Gate minima in `test`: at least
+30 `direct`, 30 `paraphrase` and 20 `unanswerable`. If fewer are produced after
+the bounded generation pool is exhausted, freeze what exists and let the verdict
+be `INCONCLUSIVE`; a generator/provider failure with no usable items is
+`BLOCKED`.
 
 ### Hygiene rules
 
@@ -146,12 +150,21 @@ generation pool is exhausted, freeze what exists and let the verdict be
   attempts. No provider-error retries beyond the existing provider layer.
 - Unanswerable items use invented, future or public facts only. Other owners'
   chats are never sampled and no other owner's text is sent to a provider.
-  Absence is enforced by construction and checked before acceptance: extract
-  normalized content tokens, numbers and dates; reject if any number/date
-  occurs anywhere in the selected owner's `rag_messages`, if a quoted name or
-  phrase occurs in normalized message text, or if an FTS AND query over all
-  distinctive content tokens returns any chunk. Queries and match counts are
-  recorded in the manifest. The judge is never asked to prove absence.
+  Absence is enforced by construction and checked before acceptance. Normalize
+  text with NFKC, casefold and `ё -> е`; extract content tokens (at least two
+  characters after the frozen stopword list), numbers (collapse spaces and
+  separators, e.g. `6 700 -> 6700`) and dates (parse ISO and
+  `dd.mm.yyyy`/`dd/mm/yyyy` to canonical `YYYY-MM-DD`). Reject if any normalized
+  number or date occurs anywhere in the selected owner's `rag_messages`, if any
+  quoted string from the question or any normalized two-token content phrase
+  from the question occurs in normalized message text, or if an FTS5 AND query
+  over all content tokens of the question (non-stopword, at least two
+  characters) returns any chunk of the selected owner's active-generation
+  `rag_chunks`/FTS rows. The FTS check requires FTS5; if FTS5 is unavailable the
+  build is `BLOCKED`. Record normalized terms/numbers/dates and match counts in
+  the manifest; the judge is never asked to prove absence. The dev-split smoke
+  must confirm that the unanswerable target is reachable; a shortfall is
+  reported as `INCONCLUSIVE` by the gate minima rule above.
 - Manifest records: schema version, dataset hash, seed, split counts, per-stratum
   counts, normalization/stopword hash, generator provider/model and prompt hash,
   ambiguity/overlap statistics, embedding model/revision/fingerprint, code git
@@ -170,6 +183,28 @@ judges (keys exist but only the answer model is available) also makes the
 answer verdict `INCONCLUSIVE`; one independent judge is recorded as
 `single_judge` and cannot yield `PASS`. Exact provider/model IDs go into the
 manifest and verdict.
+
+Model selection: `rag_verify.py` accepts optional
+`--generator-model PROVIDER/MODEL` and repeatable
+`--judge-model PROVIDER/MODEL`; `--owner` may override automatic owner
+selection. Without overrides, candidate pairs are the configured default model
+of each provider whose key variable is present in the environment, in the
+preference order `google`, `openrouter`, `opencode`, `nvidia`, `tokenharbor`.
+The generator is the first candidate pair distinct from every actual answer
+pair; the two judges are the next candidate pairs distinct from every answer
+pair and from the generator, preferring distinct providers/model families.
+Answer pairs come from the existing role-model path for the selected owner.
+Preflight records present key variable names (never values), candidate pairs,
+selected IDs and any collisions; explicit overrides are honored and then judged
+by the same collision rules.
+
+**Single-provider diagnostic mode.** When only one provider key/model pair is
+available, `--emulate-same-model` may be used as an explicit diagnostic mode:
+the generator and both judges reuse the answer pair with different
+`reasoning_effort` values. This is a conscious resource-constrained choice,
+recorded as `emulate_same_model=true` and `independence_conflict`; it never
+counts as independent judging and the answer-quality verdict is `INCONCLUSIVE`.
+The report and `verdict.json` must state this limitation explicitly.
 
 Judge payload contains `answerable` and `stratum` explicitly, the question, the
 answer, the full text of each source cited in the answer, and for answerable
@@ -192,26 +227,29 @@ provider-error rate. Judge labels:
 Aggregation rules (fixed, tested):
 
 - Two judges: exact category agreement is required per item; a disagreement is
-  `disputed`. Gate rates use agreed categories only, over all judged items in
-  the relevant denominator; disputed items count as not supported/not correct.
-  `disputed_rate <= 0.10` is required.
+  `disputed`. Gate rates use all judged items in the relevant population
+  (answerable or unanswerable) as the denominator; a disputed item remains in
+  the denominator and counts in the failure numerator (not supported / not
+  correct), never as a success. `disputed_rate` is disputed judged items divided
+  by all judged test items; `disputed_rate <= 0.10` is required.
 - One judge: all judge-derived gate rates are `INCONCLUSIVE`, never `PASS`.
 - Citation precision: each judge rates every remaining `[S#]` against the
   cited source text and its attached claim. For each judge, precision is
   micro-averaged over all `(answer, marker, claim)` tuples in judged items with
   `status == "answered"` and a non-refusal answer; final citation precision is
   the minimum judge value (or the single judge value, which cannot PASS).
-  Refusals, zero-citation rows and error rows are excluded from this
-  denominator and counted separately. Markers removed/unknown during
-  deterministic validation are not in the citation-precision denominator;
-  they are reported through `rows_with_removed_markers`,
-  `removed_markers_total` and the deterministic valid-citation rate. If the
-  citation denominator is zero, citation precision is undefined and the answer
-  verdict is `INCONCLUSIVE`.
-- Agreement: unweighted Cohen’s kappa computed within each stratum separately
+  Refusals, zero-citation rows, answer-error rows and items with `judge_error`
+  are excluded from this denominator and counted separately. Markers
+  removed/unknown during deterministic validation are not in the
+  citation-precision denominator; they are reported through
+  `rows_with_removed_markers`, `removed_markers_total` and the deterministic
+  valid-citation rate. If the citation denominator is zero, citation precision
+  is undefined and the answer verdict is `INCONCLUSIVE`.
+- Agreement: unweighted Cohen’s kappa computed separately for the two
+  populations — answerable (`direct + paraphrase` combined) and unanswerable —
   over items where both judges returned valid labels (judge errors and
-  independence conflicts excluded); both stratum kappas must be `>= 0.60`.
-  Report exact agreement and disputed rate alongside.
+  independence conflicts excluded); both population kappas must be `>= 0.60`.
+  Report exact agreement, disputed rate and per-stratum counts alongside.
 - Deterministic refusal/answer statuses are reported as answer rate over all
   answerable test items (`status == "answered"`), independently of judge labels.
 
@@ -234,9 +272,11 @@ Aggregation rules (fixed, tested):
    - validate the dataset contract before running; fail fast with field/id
      details;
    - summary keys with explicit denominators: `answer_rate_answerable`,
-     `valid_citation_rate_answerable`, `rows_with_removed_markers`,
-     `removed_markers_total`, `refusal_rate_unanswerable` (only
-     `refused`/`refused_uncited`/`no_evidence`), `provider_error_rate_all`,
+     `valid_citation_rate_answerable` (answerable rows with
+     `status == "answered"` and `removed_markers == 0`, divided by all
+     answerable rows), `rows_with_removed_markers`, `removed_markers_total`,
+     `refusal_rate_unanswerable` (`refused`/`refused_uncited`/`no_evidence`),
+     `no_evidence_count`, `provider_error_rate_all`,
      `provider_error_rate_answerable`, `judge_error_rate`,
      `retrieval_latency_p50_sec`, `retrieval_latency_p95_sec`,
      `answer_latency_p50_sec`, `answer_latency_p95_sec`; keep per-row status,
@@ -276,19 +316,29 @@ Aggregation rules (fixed, tested):
 
 1. **Preflight (read-only).** Set `umask 077`; require a new run directory or
    an empty directory owned by the executing user with mode `0700`, refusing
-   symlinks and wider modes. Check model manifest/files, configured production
-   DB path, free space (`>= 3 * source_db_size + 256 MiB`), and provider key
-   availability by variable name only; report whether a WAL file is present.
-   Select the owner automatically from enabled `rag_chat_state` rows (unique
-   owner, otherwise the one with the most indexed messages; record the choice).
-   Apply the no-credentials policy above.
+   symlinks and wider modes. Immediately create the tool marker file
+   `.rag_verify_run` (mode `0600`, containing schema version and owner) in the
+   run directory before any DB copy; pruning only removes tool-owned directories
+   with this marker. Check model manifest/files, configured production DB path,
+   free space (`>= 3 * source_db_size + 256 MiB`), and provider key availability
+   by variable name only; report whether a WAL file is present. Select the owner
+   automatically from enabled `rag_chat_state` rows (unique owner, otherwise the
+   one with the most indexed messages; a tie is `BLOCKED` unless `--owner` is
+   supplied; record the choice). Apply the no-credentials policy above.
 2. **Copy.** Back up the source DB with the SQLite backup API from a read-only
    connection, run `PRAGMA integrity_check`, set delete-journal mode, `chmod
    0600`, record table counts and schema fingerprint. Make a second fresh copy
-   for answer mode. Delete both copies after the run and record that in the
-   evidence index.
+   for answer mode. Delete both copies after the run or in the failure cleanup
+   path, and record that in the evidence index.
 3. **Dataset.** Build or validate a supplied frozen dataset; verify manifest
    hash and all schema/ownership/index rules. Freeze hashes before measurement.
+   Record the planned provider call/token estimate (generation attempts, answer
+   calls, two judge passes) in the manifest; checkpoint generated items and
+   judge results per item in the run directory so quota/429 after the existing
+   provider layer's retries leaves completed work reusable. Free-tier provider
+   keys are flagged in preflight; all-calls-failed is `BLOCKED`, item error rate
+   above 0.05 is `INCONCLUSIVE`, and a later run may reuse the frozen dataset
+   and checkpoints.
 4. **Retrieval.** Warm up the embedder; run `hybrid,lexical,vector` with
    `--retrieval-only` on `dev` as smoke, then on `test` for final numbers.
 5. **Answers.** Run only `hybrid` (production path) in answer mode on the
@@ -300,8 +350,9 @@ Aggregation rules (fixed, tested):
    provider layer (which prints masked key fragments) is never persisted to the
    run directory, and only sanitized events go into the report. Retain the
    newest five run directories under the parent directory; prune older ones
-   only when they contain the tool's marker file and are owned by the current
-   user. DB copies are always removed after the verdict.
+   only when they contain the tool marker `.rag_verify_run` and are owned by the
+   current user. DB copies are always removed after the verdict and in a
+   `finally` cleanup path on failure; the marker remains for later pruning.
 
 ## Gate scope and definitions
 
@@ -336,34 +387,39 @@ Retrieval gates on sealed `test` answerable items, production `hybrid`:
 
 Answer gates:
 
-- deterministic answer rate on all answerable test items `>= 0.95`
-  (`status == "answered"` numerator, all answerable including errors in the
-  denominator);
-- deterministic provider error rate on all test items `<= 0.05`; judge error
-  rate on all test items `<= 0.05`;
-- two independent judges, both stratum kappas `>= 0.60`, `disputed_rate <=
-  0.10`, no independence conflicts;
-- on judged answerable items: agreed `supported >= 0.75` and agreed
-  `supported + partially_supported >= 0.90` (denominator: all judged answerable
-  items; disputed counts against both; separate `unsupported` gate is omitted
-  because it is implied by the exhaustive labels and the sum gate);
-- citation precision (minimum judge, micro over cited markers) `>= 0.90`;
-- on judged unanswerable items: agreed `correct_refusal >= 0.85` and agreed
-  `false_answer <= 0.10` (denominator: all judged unanswerable items; disputed
-  counts as not correct and is covered by `disputed_rate`).
+- reliability gates (failure maps to `INCONCLUSIVE`, not `FAIL`):
+  deterministic provider error rate on all test items `<= 0.05`; judge error
+  rate on all test items `<= 0.05`; two independent judges, both population
+  kappas (answerable and unanswerable) `>= 0.60`, `disputed_rate <= 0.10`, no
+  independence conflicts;
+- quality gates:
+  - deterministic answer rate on all answerable test items `>= 0.95`
+    (`status == "answered"` numerator, all answerable including errors in the
+    denominator);
+  - on judged answerable items: agreed `supported >= 0.75` and agreed
+    `supported + partially_supported >= 0.90` (denominator: all judged
+    answerable items; disputed counts against both; separate `unsupported` gate
+    is omitted because it is implied by the exhaustive labels and the sum gate);
+  - citation precision (minimum judge, micro over cited markers) `>= 0.90`;
+  - on judged unanswerable items: agreed `correct_refusal >= 0.85` and agreed
+    `false_answer <= 0.10` (denominator: all judged unanswerable items; disputed
+    counts as not correct and is covered by `disputed_rate`).
 
 ## Verdict precedence
 
 Ordered decision table (first matching row wins; tests cover combinations):
 
-1. Missing precondition (credentials without a frozen-dataset diagnostic,
-   model files, copy failure, stale/missing/failed index or embedding error in
-   scope, invalid/frozen-manifest-mismatched dataset) -> `BLOCKED`.
+1. Missing precondition -> `BLOCKED`: missing provider credentials (always
+   `BLOCKED`; if a manifest-verified frozen dataset was supplied, retrieval-only
+   diagnostics are attached to the same verdict), missing model files, copy
+   failure, stale/missing/failed index or embedding error in scope, invalid or
+   frozen-manifest-mismatched dataset.
 2. Insufficient sample (below test minima), judge reliability failure (kappa,
    disputed rate, judge errors, single/zero independent judges, independence
    conflict), or completed run with provider errors above the threshold ->
-   `INCONCLUSIVE`.
-3. Any applicable retrieval or answer quality gate violated -> `FAIL`.
+   `INCONCLUSIVE`. Provider/judge error rates and agreement are reliability
+   gates and always map here, never to row 3.
+3. Any applicable retrieval or answer **quality** gate violated -> `FAIL`.
 4. All applicable gates pass -> `PASS`.
 
 Exit codes follow the verdict (`0` PASS, `1` FAIL, `3` INCONCLUSIVE, `4`

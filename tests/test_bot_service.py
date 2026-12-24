@@ -25300,6 +25300,12 @@ async def test_rag_answer():
         check('rag answer: no evidence makes no model call',
               empty.ok and empty.status == 'no_evidence'
               and empty.answer == refusal_ru, empty.as_dict())
+        check('rag answer: no evidence records retrieval timing',
+              'retrieval_elapsed_sec' in empty.diagnostics
+              and 'elapsed_sec' in empty.diagnostics
+              and empty.diagnostics['retrieval_elapsed_sec']
+              <= empty.diagnostics['elapsed_sec'],
+              empty.diagnostics)
     finally:
         await db.close()
 
@@ -25360,6 +25366,12 @@ async def test_rag_answer():
               res.ok and res.status == 'answered'
               and res.diagnostics.get('vector_skipped_stale_chats')
               and 'The release is on Friday' in res.answer, res.as_dict())
+        check('rag answer: answer mode separates retrieval and total timings',
+              'retrieval_elapsed_sec' in res.diagnostics
+              and 'elapsed_sec' in res.diagnostics
+              and res.diagnostics['retrieval_elapsed_sec']
+              <= res.diagnostics['elapsed_sec'],
+              res.diagnostics)
         async def uncited_call(msgs, max_tokens):
             return ('The release is on Friday.', {}, 'm', 'p')
         rej = await rag_query.ask_archive(
@@ -25368,11 +25380,27 @@ async def test_rag_answer():
         check('rag answer: uncited model output becomes refusal with sources',
               rej.status == 'refused_uncited' and rej.answer == refusal_ru
               and len(rej.sources) == 1, rej.as_dict())
+        async def broken_call(msgs, max_tokens):
+            raise RuntimeError('provider down')
+        broken = await rag_query.ask_archive(
+            core=BOT_CORE, cfg=cfg, db=db, embedder=NoEmbed(), owner_id=1,
+            question='когда релиз?', lang='ru', answer_call=broken_call)
+        check('rag answer: provider error still has both timings',
+              not broken.ok and broken.status == 'error'
+              and 'retrieval_elapsed_sec' in broken.diagnostics
+              and 'elapsed_sec' in broken.diagnostics
+              and broken.diagnostics['retrieval_elapsed_sec']
+              <= broken.diagnostics['elapsed_sec'],
+              broken.as_dict())
         long_q = await rag_query.ask_archive(
             core=BOT_CORE, cfg=cfg, db=db, embedder=NoEmbed(), owner_id=1,
             question='x' * 100, lang='en', answer_call=cited_call)
         check('rag answer: query length is capped',
               not long_q.ok and long_q.error == 'question_too_long')
+        check('rag answer: early error has both timings',
+              'retrieval_elapsed_sec' in long_q.diagnostics
+              and 'elapsed_sec' in long_q.diagnostics,
+              long_q.diagnostics)
     finally:
         engine.resolve_by_id = orig_resolve
         engine.check_membership = orig_member
@@ -25506,15 +25534,274 @@ def test_rag_eval():
           and report['hit@10'] == 0.5
           and report['mrr'] == 0.5
           and report['context_recall'] == 1.0, report)
-    check('rag eval: citation/refusal rates and latency summary',
-          report['answers_with_valid_citation'] == 1
+    check('rag eval: explicit answer/refusal/error rates and latencies',
+          report['answer_rate_answerable'] == 0.5
+          and report['valid_citation_rate_answerable'] == 0.5
           and report['refusal_rate_unanswerable'] == 1.0
-          and report['latency_p50_sec'] == 2.0
+          and report['no_evidence_count'] == 1
+          and report['provider_error_rate_all'] == 0.0
+          and report['provider_error_rate_answerable'] == 0.0
+          and report['answer_latency_p50_sec'] == 2.0
           and report['retrieval_latency_p95_sec'] == 0.6, report)
     retrieval = tool.summarize_rows(rows, retrieval_only=True)
     check('rag eval: retrieval-only leaves answer metrics unset',
-          retrieval['answers_with_valid_citation'] is None
-          and retrieval['refusal_rate_unanswerable'] is None, retrieval)
+          retrieval['answer_rate_answerable'] is None
+          and retrieval['refusal_rate_unanswerable'] is None
+          and retrieval['answer_latency_p50_sec'] is None, retrieval)
+
+    # New evaluation tooling: schema validation, path guard, pure hygiene,
+    # judge parsing/aggregation, copy consistency and verdict precedence.
+    from pathlib import Path
+    import stat
+    from tools import rag_eval_build, rag_eval_judge, rag_verify
+
+    valid_item = {
+        'id': 'q1', 'split': 'test', 'stratum': 'direct',
+        'answerable': True, 'question': 'Question?',
+        'gold_message_ids': [1], 'gold_text': 'Evidence',
+        'chat_ids': [-1001], 'lang': 'ru',
+        'date_from': None, 'date_to': None,
+    }
+    dataset_ok = {'schema_version': 1, 'items': [valid_item]}
+    check('rag eval: versioned dataset schema validates',
+          tool.validate_dataset_structure(dataset_ok) == [valid_item])
+    bad = dict(valid_item, answerable=False)
+    check('rag eval: schema rejects answerable/stratum mismatch',
+          _raises(ValueError,
+                  lambda: tool.validate_dataset_structure(
+                      {'schema_version': 1, 'items': [bad]})))
+    dup = dict(valid_item, id='q2')
+    check('rag eval: schema rejects duplicate normalized questions',
+          _raises(ValueError,
+                  lambda: tool.validate_dataset_structure(
+                      {'schema_version': 1, 'items': [valid_item, dup]})))
+    check('rag eval: schema rejects duplicate ids',
+          _raises(ValueError,
+                  lambda: tool.validate_dataset_structure(
+                      {'schema_version': 1,
+                       'items': [valid_item, dict(valid_item,
+                                                  question='Other?')]})))
+
+    # Build hygiene helpers.
+    check('rag build: normalization and content overlap',
+          rag_eval_build.normalize_text('Ёлка') == 'елка'
+          and 'елка' in rag_eval_build.content_tokens('Ёлка')
+          and rag_eval_build.paraphrase_accepted(
+              'совсем другой вопрос про погоду', 'релиз в пятницу')
+          and not rag_eval_build.paraphrase_accepted(
+              'когда релиз в пятницу', 'релиз в пятницу'))
+    feats = rag_eval_build.extract_absence_features(
+        'Какой курс BTC 100 на 24.12.2026?')
+    entries = [{'text': 'сегодня курс 100 и дата 24.12.2026',
+                'tokens_text': 'сегодня курс 100 и дата 24.12.2026',
+                'numbers': {'100'}, 'dates': {'2026-12-24'}}]
+    counts = rag_eval_build.check_absence_against_messages(feats, entries)
+    check('rag build: absent-fact rejection catches numbers/dates',
+          counts['numbers_messages'] == 1 and counts['dates_messages'] == 1,
+          counts)
+    small_items = [
+        {'id': f'd{i}', 'stratum': 'direct', 'chat_ids': [-1]}
+        for i in range(10)
+    ]
+    splits = rag_eval_build.assign_splits(small_items, seed=1)
+    check('rag build: deterministic 20/80 split per stratum',
+          splits['split_counts'] == {'dev': 2, 'test': 8}, splits)
+
+    # Path guard and backup copy consistency.
+    with tempfile.TemporaryDirectory() as tmp:
+        run_dir = os.path.join(tmp, 'run')
+        os.mkdir(run_dir, 0o700)
+        db_path = os.path.join(run_dir, 'copy.db')
+        prod = os.path.join(tmp, 'bot_service.db')
+        sqlite3.connect(prod).close()
+        sqlite3.connect(db_path).close()
+        out_path = os.path.join(run_dir, 'report.json')
+        check('rag eval: path guard accepts copy inside run dir',
+              tool.validate_run_paths(
+                  db_path, out_path, run_dir,
+                  production_db_path=prod)[1] == os.path.realpath(db_path))
+        check('rag eval: path guard rejects production file',
+              _raises(ValueError, lambda: tool.validate_run_paths(
+                  prod, out_path, run_dir,
+                  production_db_path=prod)))
+        outside = os.path.join(tmp, 'outside.db')
+        sqlite3.connect(outside).close()
+        check('rag eval: path guard rejects file outside run dir',
+              _raises(ValueError, lambda: tool.validate_run_paths(
+                  outside, out_path, run_dir,
+                  production_db_path=prod)))
+        link_dir = os.path.join(tmp, 'linkrun')
+        os.symlink(run_dir, link_dir)
+        check('rag eval: path guard rejects symlinked run dir',
+              _raises(ValueError, lambda: tool.validate_run_paths(
+                  db_path, out_path, link_dir,
+                  production_db_path=prod)))
+
+        src = os.path.join(tmp, 'source.db')
+        con = sqlite3.connect(src)
+        con.execute('PRAGMA journal_mode=WAL')
+        con.execute('CREATE TABLE t(x INTEGER)')
+        con.execute('INSERT INTO t VALUES (7)')
+        con.commit()
+        dst = os.path.join(run_dir, 'backup.db')
+        info = rag_verify.copy_database(Path(src), Path(dst))
+        check('rag verify: backup copy is consistent and private',
+              info['integrity'] == 'ok'
+              and info['table_counts'].get('t') == 1
+              and stat.S_IMODE(os.stat(dst).st_mode) == 0o600
+              and sqlite3.connect(src).execute(
+                  'SELECT COUNT(*) FROM t').fetchone()[0] == 1,
+              info)
+        con.close()
+        # Source remained readable in WAL mode after the read-only backup.
+        check('rag verify: source DB still has its row',
+              sqlite3.connect(src).execute(
+                  'SELECT x FROM t').fetchone()[0] == 7)
+
+    # Judge payload, parsing and aggregation.
+    rows = [
+        {'id': 'q1', 'question': 'Q1?', 'answerable': True,
+         'stratum': 'direct', 'status': 'answered', 'answer': 'A [S1]',
+         'sources': [{'number': 1, 'text': 'src', 'cited': True}],
+         'mode': 'hybrid', 'model': 'hidden'},
+        {'id': 'q2', 'question': 'Q2?', 'answerable': True,
+         'stratum': 'paraphrase', 'status': 'answered',
+         'answer': 'B [S1]',
+         'sources': [{'number': 1, 'text': 'src2', 'cited': True}]},
+        {'id': 'q3', 'question': 'Q3?', 'answerable': False,
+         'stratum': 'unanswerable', 'status': 'refused',
+         'answer': 'no', 'sources': []},
+    ]
+    payload = rag_eval_judge.build_payloads(rows, seed=1)
+    flat = payload['payloads'][0]
+    check('rag judge: blinded payload hides mode/model/status',
+          'mode' not in flat and 'model' not in flat
+          and 'status' not in flat and 'answerable' in flat
+          and 'stratum' in flat and 'question' in flat
+          and 'answer' in flat, flat)
+    parsed = rag_eval_judge.parse_judge_output(
+        '{"label":"supported","citations":'
+        '[{"marker":"S1","claim":"A","supported":true,"reason":"ok"}]}',
+        {'answerable': True, 'answer': 'A [S1]'})
+    check('rag judge: strict JSON parsing',
+          parsed['label'] == 'supported'
+          and parsed['citations'][0]['marker'] == 'S1')
+    check('rag judge: invalid output rejected',
+          _raises(ValueError,
+                  lambda: rag_eval_judge.parse_judge_output(
+                      '{"label":"bogus","citations":[]}',
+                      {'answerable': True, 'answer': ''})))
+    j1 = [
+        {'item_id': 'q1', 'status': 'ok', 'label': 'supported',
+         'citations': [{'marker': 'S1', 'claim': 'A',
+                        'supported': True, 'reason': ''}]},
+        {'item_id': 'q2', 'status': 'ok', 'label': 'supported',
+         'citations': [{'marker': 'S1', 'claim': 'B',
+                        'supported': False, 'reason': ''}]},
+        {'item_id': 'q3', 'status': 'ok', 'label': 'correct_refusal',
+         'citations': []},
+    ]
+    j2 = [dict(entry) for entry in j1]
+    agg = rag_eval_judge.aggregate_judgments(
+        rows, j1, j2, item_ids=['q1', 'q2', 'q3'], seed=1)
+    check('rag judge: two-judge aggregation and citation precision',
+          agg['judged_answerable'] == 2
+          and agg['supported_rate'] == 1.0
+          and agg['correct_refusal_rate'] == 1.0
+          and agg['citation_precision'] == 0.5
+          and agg['kappa']['answerable'] == 1.0
+          and agg['disputed_rate'] == 0.0, agg)
+    one = rag_eval_judge.aggregate_judgments(
+        rows, j1, item_ids=['q1', 'q2', 'q3'], seed=1)
+    check('rag judge: one judge keeps judge gates inconclusive',
+          one['judge_derived_gates_inconclusive'] is True
+          and one['gates']['supported']['status'] == 'inconclusive', one)
+    disputed = [dict(entry, label='unsupported')
+                if entry['item_id'] == 'q1' else dict(entry)
+                for entry in j2]
+    dis = rag_eval_judge.aggregate_judgments(
+        rows, j1, disputed, item_ids=['q1', 'q2', 'q3'], seed=1)
+    check('rag judge: disagreement is disputed, not a success',
+          dis['disputed_rate'] is not None
+          and dis['disputed_rate'] > 0
+          and dis['supported_rate'] < 1.0, dis)
+
+    # Verdict precedence: insufficient sample and reliability failures are
+    # INCONCLUSIVE; a refusal-heavy answer set with enough items is FAIL.
+    test_items = (
+        [{'id': f'd{i}', 'stratum': 'direct', 'answerable': True,
+          'split': 'test', 'chat_ids': [-1]} for i in range(30)]
+        + [{'id': f'p{i}', 'stratum': 'paraphrase', 'answerable': True,
+            'split': 'test', 'chat_ids': [-1]} for i in range(30)]
+        + [{'id': f'u{i}', 'stratum': 'unanswerable', 'answerable': False,
+            'split': 'test', 'chat_ids': [-1]} for i in range(20)]
+    )
+    ret_rows = [
+        {'id': item['id'], 'answerable': item['answerable'],
+         'stratum': item['stratum'], 'recall@10': 1.0,
+         'context_recall': 1.0, 'mrr': 1.0}
+        for item in test_items
+    ]
+    retrieval_report = {'test': {'modes': {
+        'hybrid': {'recall@10': 1.0, 'context_recall': 1.0, 'mrr': 1.0,
+                   'retrieval_latency_p95_sec': 0.1, 'rows': ret_rows},
+        'lexical': {'recall@10': 1.0, 'mrr': 1.0},
+        'vector': {'rows': [r for r in ret_rows
+                            if r['stratum'] == 'paraphrase']},
+    }}}
+    answer_rows = [
+        {'id': item['id'], 'answerable': item['answerable'],
+         'stratum': item['stratum'], 'status': 'refused',
+         'answer': 'no', 'sources': []}
+        for item in test_items
+    ]
+    answer_report = {'modes': {'hybrid': {
+        'answer_rate_answerable': 0.5,
+        'provider_error_rate_all': 0.0,
+        'rows': answer_rows,
+    }}}
+    judge_report = {
+        'independent_judges': 2,
+        'judge_error_items': 0, 'disputed_rate': 0.0,
+        'kappa': {'answerable': 1.0, 'unanswerable': 1.0},
+        'kappa_n': {'answerable': 60, 'unanswerable': 20},
+        'judged_answerable': 60, 'judged_unanswerable': 20,
+        'judged_total': 80, 'disputed': 0,
+        'supported_rate': 0.0, 'supported_plus_partially_rate': 0.0,
+        'correct_refusal_rate': 0.0, 'false_answer_rate': 0.0,
+        'citation_precision': 0.0, 'citation_denominator': 60,
+        'label_counts_answerable': {'supported': 0},
+        'label_counts_unanswerable': {'correct_refusal': 0},
+        'has_independence_conflict': False,
+        'independence_conflict_count': 0,
+    }
+    models_ok = {'independence_conflicts': []}
+    verdict_obj, gates = rag_verify.compute_verdict(
+        verdict_base={'models': {}}, retrieval_report=retrieval_report,
+        answer_report=answer_report, judgment_report=judge_report,
+        test_items=test_items, models=models_ok, args=None)
+    check('rag verify: refusal-heavy answer set is FAIL',
+          verdict_obj['verdict'] == 'FAIL'
+          and any(g['name'] == 'answer_rate_answerable'
+                  and g['status'] == 'FAIL' for g in gates),
+          verdict_obj['verdict'])
+    bad_judge = dict(judge_report, has_independence_conflict=True,
+                     independence_conflict_count=80)
+    verdict_bad, _ = rag_verify.compute_verdict(
+        verdict_base={'models': {}}, retrieval_report=retrieval_report,
+        answer_report=answer_report, judgment_report=bad_judge,
+        test_items=test_items, models={'independence_conflicts': [{'x': 1}]},
+        args=None)
+    check('rag verify: independence conflict forces INCONCLUSIVE',
+          verdict_bad['verdict'] == 'INCONCLUSIVE',
+          verdict_bad['verdict'])
+    verdict_small, _ = rag_verify.compute_verdict(
+        verdict_base={'models': {}}, retrieval_report={'test': {'modes': {}}},
+        answer_report=answer_report, judgment_report=judge_report,
+        test_items=test_items[:5], models=models_ok, args=None)
+    check('rag verify: insufficient sample is INCONCLUSIVE',
+          verdict_small['verdict'] == 'INCONCLUSIVE',
+          verdict_small['verdict'])
 
 
 async def _rag_local_smoke():
