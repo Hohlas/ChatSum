@@ -5,16 +5,16 @@ Date: 2026-12-25.
 ## Status and git state
 
 The initial implementation of `docs/plan.md` is committed in `1bbe356`
-(`feat: add env file loading and RAG limits enforcement`), which is also
-`origin/main`. That commit includes `docs/plan.md`, `docs/report.md`, all
-implementation files of Tasks 1–10, and did not include `backup/*`. Its parent
-`3580123` is the pushed backup snapshot commit (`backup/*`).
+(`feat: add env file loading and RAG limits enforcement`). Verification of
+`1bbe356` found follow-up defects; those fixes were committed in `a2c10f9`
+(`feat: enhance backup and restore functionality`), which is `HEAD` and
+`origin/main`. Its parent `7fb61ef` is a backup snapshot commit (`backup/*`).
 
-Verification of `1bbe356` found follow-up defects; their fixes and the present
-report are in the working tree, uncommitted at the time of writing. No new
-commit or push was made for this follow-up. The live service continues to
-write `backup/*` files; those runtime changes are not part of these fixes and
-remain unstaged.
+Review of `a2c10f9` found the remaining older-page-probe edge and two
+documentation/test gaps fixed below. Those last changes and this report are in
+the working tree, uncommitted at the time of writing; no new commit or push
+was made for them. The live service continues to write `backup/*` files; those
+runtime changes are not part of these fixes and remain unstaged.
 
 ## Initial implementation in `1bbe356`
 
@@ -64,7 +64,11 @@ remain unstaged.
   subjects before deciding `truncated`; a forum topic that hits
   `TOPIC_READ_LIMIT` probes one older message and reports the cap only when an
   older indexable message exists. `core/collect.py` carries the exclusive
-  `max_id` probe through the `GetReplies` topic path.
+  `max_id` probe through the `GetReplies` topic path and accepts
+  `excluded_users` so excluded senders are skipped before `limit=1`; the probe
+  passes the chat's excluded users to the collector. Tests cover a nearest
+  excluded older message followed by a normal one, and the direct collector
+  `max_id` + excluded path without a fake collector seam.
 - **Malformed sources.** `core/rag/answer.py::build_sources()` rejects
   `(0, 0)` identities, so a malformed source cannot enter the request, be
   cited, or be billed; the malformed-citation regression test covers this.
@@ -80,11 +84,14 @@ remain unstaged.
 - **Single env-file load.** `service/bootstrap.py::build_runtime` accepts
   `load_env=False`; `bot_service.py` calls `build_runtime(load_env=False)` after
   `prepare_environment()`, so `dotenv.load_dotenv` runs once in the normal
-  startup. The subprocess test counts that single load.
-- **Disclosure and docs.** `rag.index_disclosure` in ru/en now states that a
-  bounded number of recent dialog turns is sent to the provider; `README.md`
-  describes `docs/plan.md` as the verification-fixes plan; tests assert both
-  the disclosure wording and the backup documentation.
+  startup. The subprocess test now actually runs `prepare_environment()` then
+  `build_runtime(load_env=False)` and counts one `dotenv.load_dotenv` call,
+  instead of grepping source text.
+- **Disclosure and docs.** `rag.index_disclosure` in ru/en and
+  `docs/AlgDescription.md` now state that a bounded number of recent dialog
+  turns is sent to the provider; `README.md` describes `docs/plan.md` as the
+  verification-fixes plan; tests assert the disclosure wording, the
+  `AlgDescription` wording, and the backup documentation.
 - **Test assertions.** The two literal `check(..., True)` calls in
   `test_rag_fts_prefix` were replaced by assertions on the actual FTS DDL.
 
@@ -94,7 +101,7 @@ remain unstaged.
   3 warnings** (the three existing `PydanticDeprecatedSince211` warnings from
   `service/htmlsafe.py:51`).
 - `./venv/bin/python -m py_compile` on all modified/new Python files — clean.
-- `git diff --check` — clean. `git show --check HEAD` (`1bbe356`) — clean.
+- `git diff --check` — clean. `git show --check HEAD` (`a2c10f9`) — clean.
   Historical `git show --check 63e1c32` still reports trailing whitespace in
   the old `core/run_summary.py`; history was not rewritten.
 - Consistent copy-of-production migration check using SQLite's backup API
@@ -135,12 +142,15 @@ implementation, including `docs/plan.md`, `docs/report.md`, new
 `env_bootstrap.py`, `service/rag_limits.py`, `service/ui_guest.py`,
 `service/ui_links.py`, and modified source/test/doc files.
 
-Follow-up worktree modifications (uncommitted relative to `1bbe356`):
-`README.md`, `bot_service.py`, `core/collect.py`, `core/rag/answer.py`,
-`docs/backup.md`, `docs/report.md`, `service/backup.py`,
-`service/bootstrap.py`, `service/db_schema.py`, `service/i18n.py`,
-`service/rag_index.py`, `service/rag_queue.py`, `service/rag_sync.py`,
-`service/ui_links.py`, `service/ui_rag.py`, `tests/test_bot_service.py`.
+Committed in `a2c10f9` (see `git show --stat a2c10f9`): the first verification
+follow-up — restore old-schema handling, FTS idempotence, rebuild/collector
+probes, malformed-source refusal, dispatcher-level busy test, sync/queue
+cleanup, single env-file load, disclosure/docs corrections, and the corrected
+report.
+
+Current worktree modifications (uncommitted relative to `a2c10f9`):
+`core/collect.py`, `docs/AlgDescription.md`, `docs/report.md`,
+`service/rag_index.py`, `tests/test_bot_service.py`.
 
 Runtime-only unstaged changes written by the live service: `backup/events/*`,
 `backup/state/*`. They are not part of this work.

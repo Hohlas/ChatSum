@@ -393,7 +393,8 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                             older = await collect_fn(
                                 core, chat, client=client,
                                 forum_topic_id=topic_id, limit=1,
-                                max_id=min(raw_ids), **probe_args)
+                                max_id=min(raw_ids),
+                                excluded_users=excluded, **probe_args)
                             has_older = _probe_has_indexable(
                                 older, cutoff=cutoff, excluded=excluded)
                         if dropped_by_cap or has_older:
@@ -417,7 +418,8 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                             older = await collect_fn(
                                 core, chat, client=client,
                                 forum_topic_id=topic_id, limit=1,
-                                max_id=min(raw_ids), **probe_args)
+                                max_id=min(raw_ids),
+                                excluded_users=excluded, **probe_args)
                             if _probe_has_indexable(
                                     older, cutoff=cutoff, excluded=excluded):
                                 truncated = True

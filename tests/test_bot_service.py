@@ -2092,7 +2092,9 @@ def test_config_bootstrap():
         env_file = os.path.join(work, 'chatsum.env')
         with open(env_file, 'w', encoding='utf-8') as handle:
             handle.write(f'CHATSUM_BOT_CONFIG={cfg_file}\n'
-                         'BOT_API_TOKEN=file-token\n')
+                         'BOT_API_TOKEN=file-token\n'
+                         'ADMIN_TELEGRAM_SESSION=admin\n'
+                         'GUEST_TELEGRAM_SESSION=guest\n')
         sub_env = {k: v for k, v in os.environ.items()
                    if k not in ('CHATSUM_BOT_CONFIG', 'BOT_SIGNUP_MESSAGES',
                                 'BOT_API_TOKEN')}
@@ -2106,12 +2108,11 @@ def test_config_bootstrap():
             "    return orig(*args, **kwargs)\n"
             "dotenv.load_dotenv = counting\n"
             "bot_service.prepare_environment()\n"
-            "from service.config import Config\n"
-            "c = Config.from_env()\n"
-            "source = open('bot_service.py', encoding='utf-8').read()\n"
-            "print(json.dumps({'token': c.bot_api_token, "
-            "'signup': c.signup_messages, 'loads': len(loads), "
-            "'no_double': 'build_runtime(load_env=False)' in source}))\n")
+            "from service import bootstrap\n"
+            "cfg, core = bootstrap.build_runtime(load_env=False)\n"
+            "print(json.dumps({'token': cfg.bot_api_token, "
+            "'signup': cfg.signup_messages, 'loads': len(loads), "
+            "'built': hasattr(core, 'current_model')}))\n")
         proc = subprocess.run(
             [sys.executable, '-c', script], cwd=os.getcwd(), env=sub_env,
             capture_output=True, text=True, timeout=60)
@@ -2122,7 +2123,7 @@ def test_config_bootstrap():
         check('bootstrap: env file is loaded before config path resolution',
               proc.returncode == 0 and parsed == {
                   'token': 'file-token', 'signup': 777,
-                  'loads': 1, 'no_double': True},
+                  'loads': 1, 'built': True},
               (proc.returncode, parsed, proc.stdout[-200:], proc.stderr[-200:]))
         source = open('bot_service.py', encoding='utf-8').read()
         check('bootstrap: bot_service prepares env before main/service imports',
@@ -24960,6 +24961,51 @@ async def test_rag_chunking():
           and archive[1]['reply_to'] == 1
           and not client.parents_loaded,
           archive)
+    # Direct collector test for forum-topic max_id plus excluded-user skip:
+    # the collector must pass max_id/reply_to to Telethon and not let excluded
+    # messages consume limit=1 before the first indexable older message.
+    class _TopicMsg:
+        def __init__(self, mid, sender):
+            self.id = mid
+            self.text = f'сообщение {mid}'
+            self.message = self.text
+            self.sender_id = 100 + mid
+            self.date = datetime(2026, 1, 1, 10, mid, tzinfo=_tz.utc)
+            self.reply_to = None
+            self._sender = sender
+        async def get_sender(self):
+            return type('S', (), {'id': self.sender_id,
+                                  'first_name': self._sender, 'last_name': ''})()
+    class _TopicClient:
+        def __init__(self):
+            self.calls = []
+        async def get_entity(self, chat_id):
+            return type('E', (), {'username': 'forum'})()
+        async def get_input_entity(self, entity):
+            return entity
+        async def __call__(self, request):
+            return SimpleNamespace(topics=[], messages=[])
+        def iter_messages(self, chat_id, **kwargs):
+            self.calls.append(dict(kwargs))
+            rows = [_TopicMsg(5, 'Бот'), _TopicMsg(4, 'Бот'),
+                    _TopicMsg(3, 'Аня'), _TopicMsg(2, 'Аня')]
+            max_id = kwargs.get('max_id')
+            if max_id is not None:
+                rows = [row for row in rows if row.id < int(max_id)]
+            async def gen():
+                for row in rows:
+                    yield row
+            return gen()
+    topic_client = _TopicClient()
+    topic_archive = await collect_archive_messages(
+        SimpleNamespace(), -1001, client=topic_client, forum_topic_id=7,
+        limit=1, max_id=5, excluded_users=['Бот'])
+    check('rag collector: topic max_id and excluded skip find next message',
+          [row['message_id'] for row in topic_archive] == [3]
+          and topic_client.calls
+          and topic_client.calls[0].get('reply_to') == 7
+          and topic_client.calls[0].get('max_id') == 5,
+          (topic_archive, topic_client.calls))
 
 
 async def test_rag_embeddings():
@@ -27813,6 +27859,55 @@ async def test_rag_rebuild():
                   excluded=[]) is False
               and _probe_has_indexable([], cutoff=None,
                                        excluded=[]) is False)
+        # The nearest older message may belong to an excluded sender; the
+        # collector must skip it before limit=1 and find the next normal one.
+        excluded_rows = [
+            make_msg(1),
+            dict(make_msg(2), sender_name='Бот'),
+            make_msg(3), make_msg(4),
+        ]
+        excluded_calls = []
+        async def collect_with_excluded(
+                core_, chat_id, *, client=None, forum_topic_id=None,
+                min_id=None, limit=None, max_id=None, excluded_users=None,
+                **kwargs):
+            excluded_calls.append((limit, max_id,
+                                   tuple(excluded_users or ())))
+            rows = list(excluded_rows)
+            if excluded_users:
+                names = {str(name).strip().casefold()
+                         for name in excluded_users}
+                rows = [row for row in rows
+                        if not (row.get('sender_name')
+                                and str(row['sender_name']).strip().casefold()
+                                in names)]
+            if max_id is not None:
+                rows = [row for row in rows
+                        if row['message_id'] < int(max_id)]
+            rows = sorted(rows, key=lambda row: row['message_id'],
+                          reverse=True)[:int(limit or len(rows))]
+            return sorted(rows, key=lambda row: row['message_id'])
+        cfg.rag_rebuild_max_messages = 2
+        old_excluded = getattr(core, 'excluded_users', None)
+        core.excluded_users = ['Бот']
+        try:
+            excluded_probe = await rag_index.run_index_job(
+                core, cfg, db, {'admin': object()}, state, 1, -1001,
+                embedder=embedder, profile=profile, client=object(),
+                collector=collect_with_excluded, reindex=True)
+        finally:
+            core.excluded_users = old_excluded
+        cur = await db._db.execute(
+            "SELECT message_id FROM rag_messages WHERE owner_id=1 "
+            "AND chat_id=-1001 ORDER BY message_id")
+        excluded_mids = [int(row[0]) for row in await cur.fetchall()]
+        check('rag rebuild: probe skips excluded nearest older message',
+              excluded_probe.ok and excluded_probe.messages == 2
+              and excluded_probe.truncated
+              and excluded_calls and excluded_calls[-1][0] == 1
+              and 'Бот' in excluded_calls[-1][2]
+              and excluded_mids == [3, 4],
+              (excluded_probe.as_dict(), excluded_calls, excluded_mids))
         cfg.rag_rebuild_max_messages = 0
 
         # Retention cutoff stops collection.
@@ -29270,7 +29365,8 @@ def test_rag_docs_consistency():
     check('rag docs: AlgDescription describes automatic archive lifecycle',
           'explicit opt-in' not in alg
           and 'created/updated automatically' in alg
-          and 'Индексировать' in alg)
+          and 'Индексировать' in alg
+          and 'recent dialog turns' in alg)
     backup_doc = open('docs/backup.md', encoding='utf-8').read()
     check('rag docs: backup.md lists staging table and has_summary',
           backup_doc.count('rag_rebuild_messages') >= 2

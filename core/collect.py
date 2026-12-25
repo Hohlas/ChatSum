@@ -673,13 +673,18 @@ async def collect_archive_messages(core, chat_id, *, min_id=None, hours=None,
                                    range_end=None, time_range_start=None,
                                    time_range_end=None, client=None,
                                    forum_topic_id=None, topic_id=None,
-                                   oldest_first=False, max_id=None):
+                                   oldest_first=False, max_id=None,
+                                   excluded_users=None):
     """Collect normalized archive messages (oldest -> newest).
 
     Reads through the same reader/`_iter_source` seam as the summary collector
     (one live Telegram session per account, `TOPIC_READ_LIMIT` for a forum
     topic). Returns structured dicts with message_id, sent_at, sender_id,
     sender_name, text, reply_to, permalink, topic_id and chat_id.
+
+    Optional `excluded_users` drops matching senders before applying `limit`,
+    so an older-page probe with `limit=1` can skip excluded messages and find
+    the next indexable one.
     """
     import asyncio
     from telethon import errors as tg_errors
@@ -701,6 +706,9 @@ async def collect_archive_messages(core, chat_id, *, min_id=None, hours=None,
                                  hours=float(hours or 0))
     cursor_min = int(min_id or 0)
     max_count = int(limit) if limit else None
+    excluded = {str(name).strip().casefold()
+                for name in (excluded_users or ())
+                if str(name).strip()}
 
     collected = []
     seen_ids = set()
@@ -790,6 +798,8 @@ async def collect_archive_messages(core, chat_id, *, min_id=None, hours=None,
                         sender = None
                     sender_name = get_sender_name(sender)
                     sender_id = getattr(sender, "id", None)
+                if sender_name and sender_name.strip().casefold() in excluded:
+                    continue
                 reply_to = _reply_parent(message)
                 row = {
                     "message_id": msg_id,

@@ -700,7 +700,8 @@ deducted from `usage`; an LLM answer does record provider tokens in
   `service/ui_links.py`, each registered through `register_*_handlers`. The screen shows «нужна переиндексация»
   whenever the model/fingerprint/chunker differs from the configured profile,
   and discloses before indexing that embeddings are local while raw texts are
-  stored locally and questions/fragments go to the chat model provider. One
+  stored locally and questions, retrieved fragments and a bounded number of
+  recent dialog turns go to the chat model provider. One
   archive question in flight per user is enforced (`UiState.rag_in_flight`);
   `/ask` is deliberately not added to the global `MENU_COMMANDS`. Help has an
   «🔎 Поиск по архиву» / «🔎 Archive search» section (`help.section.rag`,
