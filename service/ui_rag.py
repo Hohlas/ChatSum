@@ -356,8 +356,8 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
                     note = t("rag.index_failed",
                              error=escape_html(outcome.error))
                 else:
-                    from service.rag_queue import (enforce_chat_limits,
-                                                   enforce_db_limit)
+                    from service.rag_limits import (enforce_chat_limits,
+                                                    enforce_db_limit)
                     dialog_store.clear_chat(uid, int(chat_row["chat_id"]))
                     limits = await enforce_chat_limits(
                         db, cfg, uid, int(chat_row["chat_id"]))

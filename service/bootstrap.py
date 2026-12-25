@@ -28,10 +28,16 @@ def report_config_errors(errors) -> None:
     raise SystemExit(1)
 
 
-def build_runtime(env=None, settings_file=None, model_config_file=None):
-    """Build `(Config, CoreConfig)` once and validate both layers."""
+def build_runtime(env=None, settings_file=None, model_config_file=None, *,
+                  load_env=True):
+    """Build `(Config, CoreConfig)` once and validate both layers.
+
+    `load_env=False` is for an entry point (`bot_service.prepare_environment`)
+    that already loaded the secrets file before importing this module.
+    """
     if env is None:
-        _load_env_file_once()
+        if load_env:
+            _load_env_file_once()
         cfg = Config.from_env(None, settings_file=settings_file)
         validation_env = None
     else:

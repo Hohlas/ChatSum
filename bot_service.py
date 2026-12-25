@@ -87,9 +87,9 @@ async def _run() -> None:
     from service.ui import (MENU_COMMANDS, build_router, profile_signature,
                             recheck_shares, setup_menu, setup_profile)
 
-    # One bootstrap: loads the secrets file once, builds Config and the core,
-    # and reports both validations through one path.
-    cfg, core = build_runtime()
+    # One bootstrap: the secrets file was already loaded above, so do not
+    # reload it here; build Config and the core, report both validations once.
+    cfg, core = build_runtime(load_env=False)
     print(f"🤖 ChatSum Bot Service starting; {cfg}")
     if cfg.payments_enabled and not cfg.support_contact:
         print("⚠️  BOT_SUPPORT_CONTACT пуст: заполните контакт поддержки перед "

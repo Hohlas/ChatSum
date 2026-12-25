@@ -234,7 +234,7 @@ def _message_sort_key(msg):
     return (msg.get('date', ''), msg.get('message_id', 0))
 
 
-def _iter_source(reader, chat_id, forum_topic_id=None, scan=None):
+def _iter_source(reader, chat_id, forum_topic_id=None, scan=None, max_id=None):
     """Messages of the chat, or of ONE forum topic, newest first.
 
     A forum's feed mixes unrelated threads, so a digest built from it would
@@ -246,7 +246,7 @@ def _iter_source(reader, chat_id, forum_topic_id=None, scan=None):
     if forum_topic_id:
         async def _from_topic():
             for message in await forum_topic_messages(
-                    reader, chat_id, forum_topic_id, scan):
+                    reader, chat_id, forum_topic_id, scan, max_id=max_id):
                 yield message
         return _from_topic()
     return reader.iter_messages(chat_id)
@@ -274,8 +274,12 @@ async def probe_top_id(core, chat_id, client=None, forum_topic_id=None):
 TOPIC_READ_LIMIT = 500
 
 
-async def forum_topic_messages(client, chat_id, topic_id, limit=None):
+async def forum_topic_messages(client, chat_id, topic_id, limit=None, *,
+                               max_id=None):
     """The newest `limit` messages of a forum topic, newest first.
+
+    `max_id` is exclusive and is used for a single-message probe older than
+    the already collected newest page.
 
     `iter_messages(reply_to=...)` sends `messages.getReplies`, the method made
     for a thread. Its pagination is NOT the chat feed's: a NEGATIVE `add_offset`
@@ -306,8 +310,11 @@ async def forum_topic_messages(client, chat_id, topic_id, limit=None):
         print(f"🧵 forum topic info failed id={topic_id}: {type(exc).__name__}")
 
     rows = []
+    kwargs = {}
+    if max_id is not None:
+        kwargs['max_id'] = int(max_id)
     async for message in client.iter_messages(chat_id, reply_to=int(topic_id),
-                                              limit=want):
+                                              limit=want, **kwargs):
         rows.append(message)
     rows.sort(key=lambda item: item.id, reverse=True)
     if rows:
@@ -713,8 +720,13 @@ async def collect_archive_messages(core, chat_id, *, min_id=None, hours=None,
             if oldest_first and not forum_topic_id and min_id:
                 source = reader.iter_messages(
                     chat_id, reverse=True, min_id=cursor_min)
-            elif max_id is not None and not forum_topic_id:
-                source = reader.iter_messages(chat_id, max_id=int(max_id))
+            elif max_id is not None:
+                if forum_topic_id:
+                    source = _iter_source(
+                        reader, chat_id, forum_topic_id, scan=scan,
+                        max_id=int(max_id))
+                else:
+                    source = reader.iter_messages(chat_id, max_id=int(max_id))
             else:
                 source = _iter_source(reader, chat_id, forum_topic_id,
                                       scan=scan)

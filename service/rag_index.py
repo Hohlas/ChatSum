@@ -88,6 +88,20 @@ def normalize_archive_messages(raw_messages: list, excluded_users=None) -> list:
     return result
 
 
+def _probe_has_indexable(items, *, cutoff=None, excluded=None) -> bool:
+    """Whether an older-page probe contains at least one indexable message."""
+    if not items:
+        return False
+    kept = []
+    for item in items:
+        if cutoff is not None:
+            sent = str(item.get("sent_at") or item.get("date") or "")
+            if sent and sent < cutoff:
+                continue
+        kept.append(item)
+    return bool(normalize_archive_messages(kept, excluded))
+
+
 async def load_excluded_users(core, db, owner_id: int, chat_id: int) -> list:
     """Per-chat excluded names from `filters`, falling back to the global list."""
     values = await db.list_filters(owner_id, chat_id, "excluded")
@@ -366,32 +380,49 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                     if rebuild_cap > 0 and total_messages >= rebuild_cap:
                         has_older = False
                         # Exact-cap history must not be labelled truncated:
-                        # only a dropped row or an older page counts.
-                        if (not dropped_by_cap and topic_id is None
-                                and not hit_cutoff and raw_ids
-                                and len(raw) >= page_limit):
+                        # only a dropped row or an older indexable page counts.
+                        topic_at_cap = (topic_id is not None
+                                        and len(raw) >= TOPIC_READ_LIMIT)
+                        chat_at_cap = (topic_id is None
+                                       and len(raw) >= page_limit)
+                        if (not dropped_by_cap and not hit_cutoff and raw_ids
+                                and (topic_at_cap or chat_at_cap)):
                             probe_args = dict(period_args)
                             if retention_days > 0:
                                 probe_args.setdefault("days", retention_days)
                             older = await collect_fn(
                                 core, chat, client=client,
-                                forum_topic_id=None, limit=1,
+                                forum_topic_id=topic_id, limit=1,
                                 max_id=min(raw_ids), **probe_args)
-                            if cutoff is not None and older:
-                                older = [
-                                    item for item in older
-                                    if not (str(item.get("sent_at")
-                                                or item.get("date") or "")
-                                            and str(item.get("sent_at")
-                                                     or item.get("date") or "")
-                                            < cutoff)]
-                            has_older = bool(older)
+                            has_older = _probe_has_indexable(
+                                older, cutoff=cutoff, excluded=excluded)
                         if dropped_by_cap or has_older:
                             truncated = True
                             truncation_reason = (
+                                f"TOPIC_READ_LIMIT={TOPIC_READ_LIMIT}"
+                                if (not dropped_by_cap
+                                    and topic_id is not None)
+                                else
                                 f"BOT_RAG_REBUILD_MAX_MESSAGES={rebuild_cap}")
                         break
                     if topic_id is not None:
+                        # A topic read is one bounded newest-N page; probe one
+                        # older message to distinguish a real cap cut from an
+                        # exact-length topic.
+                        if (not hit_cutoff and raw_ids
+                                and len(raw) >= TOPIC_READ_LIMIT):
+                            probe_args = dict(period_args)
+                            if retention_days > 0:
+                                probe_args.setdefault("days", retention_days)
+                            older = await collect_fn(
+                                core, chat, client=client,
+                                forum_topic_id=topic_id, limit=1,
+                                max_id=min(raw_ids), **probe_args)
+                            if _probe_has_indexable(
+                                    older, cutoff=cutoff, excluded=excluded):
+                                truncated = True
+                                truncation_reason = (
+                                    f"TOPIC_READ_LIMIT={TOPIC_READ_LIMIT}")
                         break
                     if hit_cutoff:
                         break

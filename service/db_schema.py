@@ -745,7 +745,7 @@ CREATE INDEX IF NOT EXISTS idx_rag_chunks_generation
 # table, so a build without FTS5 still starts; `Database.connect` (and backup
 # restore) executes this block only after probing support. The RAG archive
 # works without FTS in lexical-disabled diagnostics mode.
-RAG_FTS_TABLE_SQL = """CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(
+RAG_FTS_TABLE_SQL = """CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
   text,
   prefix = '2 3 4 5 6 7 8',
   tokenize = 'unicode61'

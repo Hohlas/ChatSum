@@ -200,7 +200,7 @@ async def run_sync_pass(core, cfg, db, readers, runner_state, embedder, *,
                 ev(f"rag sync: access failed owner={owner} chat={chat} "
                    f"error={access_error}")
                 continue
-            topic_id, _ = await db.get_chat_topic(owner, chat)
+            topic_id = state["topic_id"]
             fresh = await _chat_hashes_fresh(
                 db, cfg, chat_client, owner, chat,
                 topic_id=topic_id, pause=pause)
@@ -213,9 +213,9 @@ async def run_sync_pass(core, cfg, db, readers, runner_state, embedder, *,
                 embedder=embedder, reindex=True, profile=profile,
                 client=chat_client, collector=collector, pause=pause)
             if outcome.ok:
-                await db.rag_sync_success(owner, chat, stamp)
                 await enforce_chat_limits(db, cfg, owner, chat)
                 await enforce_db_limit(db, cfg, owner)
+                await db.rag_sync_success(owner, chat, stamp)
                 summary["rebuilt"] += 1
                 summary["checked"] += 1
                 ev(f"rag sync: rebuilt owner={owner} chat={chat} "

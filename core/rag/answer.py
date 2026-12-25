@@ -89,7 +89,11 @@ def _get(row, key, default=None):
 
 
 def build_sources(rows: list, chat_labels: dict = None) -> list:
-    """Number evidence messages S1..Sn in the supplied order."""
+    """Number evidence messages S1..Sn in the supplied order.
+
+    A `(0, 0)` identity is malformed and never becomes evidence: it cannot be
+    linked, billed or cited. The same rule is enforced in `billable_messages`.
+    """
     chat_labels = chat_labels or {}
     seen = set()
     sources = []
@@ -98,7 +102,7 @@ def build_sources(rows: list, chat_labels: dict = None) -> list:
         chat_id = int(_get(row, "chat_id", 0))
         message_id = int(_get(row, "message_id", 0))
         key = (chat_id, message_id)
-        if key in seen:
+        if key == (0, 0) or key in seen:
             continue
         seen.add(key)
         number += 1

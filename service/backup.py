@@ -376,9 +376,9 @@ def _read_csv(path: str):
 
 
 def _is_empty(con: sqlite3.Connection) -> bool:
-    tables = list(TABLE_COLUMNS) + ["events", "rag_chat_state",
+    tables = list(TABLE_COLUMNS) + ["events", "ui_nav", "rag_chat_state",
                                     "rag_messages", "rag_rebuild_messages",
-                                    "rag_chunks"]
+                                    "rag_chunks", "rag_chunks_fts"]
     for table in tables:
         try:
             if con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
@@ -386,6 +386,19 @@ def _is_empty(con: sqlite3.Connection) -> bool:
         except sqlite3.Error:
             continue
     return True
+
+
+def _ensure_users_has_summary(con: sqlite3.Connection) -> None:
+    """Add the derived `users.has_summary` column to an old-schema target.
+
+    `SCHEMA` uses `CREATE TABLE IF NOT EXISTS`, so an existing pre-migration
+    database keeps its old `users` table; restore recomputes this flag and
+    must not fail on a missing column.
+    """
+    if "has_summary" not in _table_columns(con, "users"):
+        con.execute(
+            "ALTER TABLE users ADD COLUMN has_summary INTEGER NOT NULL DEFAULT 0")
+        con.commit()
 
 
 def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
@@ -410,6 +423,7 @@ def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
             raise BackupError(
                 f"{db_path} already holds state; pass --force to replace it")
         con.executescript(SCHEMA)
+        _ensure_users_has_summary(con)
         has_fts = fts5_available(con)
         con.executescript(
             "DROP TRIGGER IF EXISTS rag_chats_delete;"

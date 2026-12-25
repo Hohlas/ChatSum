@@ -56,7 +56,9 @@ class RagIndexQueue:
         pending = list(self._pending)
         current = [self._current] if self._current is not None else []
         rerun = sorted(self._rerun)
-        active = sorted(getattr(self.runner_state, "index_in_flight", ()) or ())
+        active = sorted(
+            set(getattr(self.runner_state, "index_in_flight", ()) or ())
+            - set(current))
         ev(f"rag queue: stopping pending={len(pending)} "
            f"current={len(current)} rerun={len(rerun)} "
            f"active={len(active)} pending_keys={pending} "

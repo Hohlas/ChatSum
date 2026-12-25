@@ -2,165 +2,164 @@
 
 Date: 2026-12-25.
 
-## What was done
+## Status and git state
 
-All tasks from `docs/plan.md` were implemented in order.
+The initial implementation of `docs/plan.md` is committed in `1bbe356`
+(`feat: add env file loading and RAG limits enforcement`), which is also
+`origin/main`. That commit includes `docs/plan.md`, `docs/report.md`, all
+implementation files of Tasks 1–10, and did not include `backup/*`. Its parent
+`3580123` is the pushed backup snapshot commit (`backup/*`).
 
-- **Task 1 — `has_summary` consistency and backup/restore integrity.**
-  Added `users.has_summary` to `service/backup.py::TABLE_COLUMNS["users"]`;
-  added `Database.has_finished_summary()` as the single onboarding signal and
-  switched the runner (`runner.owner_has_finished_summary`) and UI
-  (`ui_profile.py`) to that field. `delete_chat` recomputes the owner's flag in
-  the same transaction; `delete_user` removes the user and summaries;
-  `delete_rag_owner` leaves the flag untouched. Backup restore recomputes the
-  flag from restored `summaries` rows, covering old CSVs without the column.
-  Updated `docs/backup.md`. The legacy plain-dict fallback in `ui_profile.py`
-  remains only for old tests/callers; real DB rows use `has_summary`.
-- **Task 2 — FTS prefix migration idempotence and safe restore.**
-  Added `service.db_schema.fts_ddl_needs_prefix_migration()` using a regex for
-  `prefix = '2 3 4 5 6 7 8'`; used it in `Database.connect` and backup
-  restore. Split FTS table creation from trigger recreation so repeated
-  connects do not execute `CREATE VIRTUAL TABLE`; old tables migrate once and
-  stay searchable. Backup restore now refuses a non-empty target before any
-  schema/FTS mutation, leaving rows/FTS/schema unchanged.
-- **Task 3 — full rebuild cap correctness and pruning safety.**
-  Rebuild boundary pages keep the newest messages (`normalized[-remaining:]`);
-  exact-cap history is not reported truncated; an older-page probe detects
-  real over-cap history. Forum topics always use `TOPIC_READ_LIMIT=500`,
-  independent of the page limit. DB-cap pruning joins `rag_chat_state` and
-  only deletes active-generation chunks; orphan-message pruning uses the
-  active cutoff and protects staged rebuild rows. The DB-cap loop continues
-  past the old 64×100 ceiling in bounded batches until the owner has no active
-  chunks or no progress is possible, and logs remaining size/reason.
-- **Task 4 — freshness sync and queue lifecycle fixes.**
-  Moved shared limit helpers to `service/rag_limits.py`; sync rebuilds call
-  both `enforce_chat_limits` and `enforce_db_limit`. `RagIndexBusy` no longer
-  consumes `checked`/`chats_per_pass` and does not stamp success/failure;
-  membership is checked before hash fetching; `pause()` runs before each sync
-  state and each `get_messages` batch; topic hash comparison filters to the
-  stored topic snapshot; retry backoff exponent is capped; `RagIndexQueue.stop`
-  logs active `index_in_flight` keys.
-- **Task 5 — billing diagnostics and Task 1 test gaps.**
-  One `billable_messages()` count now feeds the pre-answer required count, the
-  charge, `diagnostics["billed_messages"]` and the UI footer; malformed `(0,0)`
-  sources are consistently skipped. Added router-level tests for
-  busy/quota/blocked/refusal/no-evidence/provider-error/DB-charge-failure/
-  admin/active cases and an integration onboarding test through `_run_summary`
-  and the runner seam.
-- **Task 6 — configuration bootstrap single load and env-file order.**
-  `validate_config(..., core=...)` accepts an already-loaded core;
-  `build_runtime` loads `MODEL_CONFIG.txt` once. Added dependency-light
-  `env_bootstrap.py`; `bot_service.prepare_environment()` runs before
-  `main`/`service.*` imports; `CHATSUM_ENV_FILE` and `CHATSUM_BOT_CONFIG` are
-  resolved lazily at call time. Added a subprocess env-file ordering test and
-  an actual file-open count test.
-- **Task 7 — legal, help and documentation corrections.**
-  Updated `TERMS.txt` (local `bot_service.db` RAG tables, automatic archive,
-  provider transfer of question/fragments/recent dialog turns); ru/en help
-  and labels (`help.rag.text`, `rag.index_start`/`rag.index_reindex`,
-  `help.limits.text`, `limit.text`, `limit.topup_text`); `README.md` (dialog
-  context, cap name, live report link, current test count);
-  `docs/AlgDescription.md`, `docs/backup.md`, `docs/chat_select.md`.
-- **Task 8 — remaining UI split boundary and `main` seam.**
-  Extracted Guest Mode to `service/ui_guest.py`, inline queries into
-  `service/ui_inline.py::register_inline_handlers`, and plain-link/invite
-  handling to `service/ui_links.py`; `service/ui.py` retains router
-  composition/onboarding/menu/help/chat-add as the documented navigation
-  boundary. `core/run_summary.py::_emit/_emit_file` now route through
-  `main.*` seams. Updated `_ui_source` and added route/seam tests.
-- **Task 9 — test quality and verification gaps.**
-  Replaced the vacuous prompt assertion with checks of `RAG_PROMPT.txt` and
-  `_DEFAULT_RAG_PROMPT`; added UI dialog-memory clearing tests for topic
-  clear, chat deletion and user deletion; added the remaining Task 1–8
-  regression coverage. Re-ran the retrieval latency diagnostic with a fixed
-  harness; results below.
-- **Task 10 — repository hygiene and report truthfulness.**
-  Removed trailing whitespace from `core/run_summary.py` and all new files;
-  kept unrelated/pre-existing `backup/*`, `docs/plan.md` edits unstaged and
-  untouched. This report records the actual checks, changed files and open
-  owner decisions.
+Verification of `1bbe356` found follow-up defects; their fixes and the present
+report are in the working tree, uncommitted at the time of writing. No new
+commit or push was made for this follow-up. The live service continues to
+write `backup/*` files; those runtime changes are not part of these fixes and
+remain unstaged.
+
+## Initial implementation in `1bbe356`
+
+- **Task 1 — `has_summary` consistency and backup/restore.** `users.has_summary`
+  is exported and restored, recomputed from `summaries`, used as the single
+  onboarding signal by UI and runner, and recomputed after `delete_chat`.
+- **Task 2 — FTS prefix migration and safe restore.** Regex-based prefix DDL
+  detection, idempotent table creation/migration, restore refusal before
+  mutating a non-empty target.
+- **Task 3 — rebuild caps and pruning.** Newest-boundary-page slicing,
+  exact-cap handling, forum topic 500-message read, active-generation-only
+  DB-cap pruning, staged rebuild protection, and an uncapped bounded DB-cap
+  loop.
+- **Task 4 — sync and queue.** Shared `service/rag_limits.py`, sync rebuild
+  limits, non-blocking `RagIndexBusy`, membership check before hash reads,
+  topic hash filtering, pause wiring, capped retry backoff, honest stop log.
+- **Task 5 — billing.** One `billable_messages()` count for quota, charge,
+  diagnostics and footer; expanded handler/onboarding tests.
+- **Task 6 — bootstrap.** `validate_config(..., core=...)`, one
+  `MODEL_CONFIG.txt` read, early env loading, lazy `CHATSUM_ENV_FILE` /
+  `CHATSUM_BOT_CONFIG`, model-open count and env-order tests.
+- **Task 7 — legal/help/docs.** Updated `TERMS.txt`, ru/en help, limits/top-up
+  texts, `README.md`, `docs/AlgDescription.md`, `docs/backup.md`,
+  `docs/chat_select.md`, and distinct index/rebuild labels.
+- **Task 8 — UI split and `main` seam.** Guest Mode, inline queries and
+  link/invite handlers extracted; router composition/onboarding/menu/help/chat
+  add remains in `service/ui.py`; `core/run_summary.py` `_emit`/`_emit_file`
+  route through `main.*`.
+- **Task 9 — test quality.** Prompt checks replace the vacuous assertion;
+  dialog-memory clearing tests cover topic clear, chat deletion and user
+  deletion; frozen benchmark helper and thresholds are unchanged.
+- **Task 10 — hygiene.** Trailing whitespace removed, unrelated backup and
+  generated files kept out of the implementation commit.
+
+## Follow-up fixes after verification
+
+- **Restore on an old-schema database.** `service/backup.py` now adds
+  `users.has_summary` with `ALTER TABLE` before recomputing it, so
+  `restore --force` works on a pre-migration copy. `_is_empty()` now also
+  checks `ui_nav` and `rag_chunks_fts`, so a target holding only those rows is
+  not treated as empty. `docs/backup.md` documents the old-schema restore and
+  lists `rag_rebuild_messages` in the `--force` cleanup summary.
+- **FTS DDL idempotence.** `RAG_FTS_TABLE_SQL` uses `CREATE VIRTUAL TABLE IF
+  NOT EXISTS`, preventing concurrent-open races and keeping the compatibility
+  `RAG_FTS_SCHEMA` executable twice.
+- **Rebuild probes.** Older-page probing now filters by retention and excluded
+  subjects before deciding `truncated`; a forum topic that hits
+  `TOPIC_READ_LIMIT` probes one older message and reports the cap only when an
+  older indexable message exists. `core/collect.py` carries the exclusive
+  `max_id` probe through the `GetReplies` topic path.
+- **Malformed sources.** `core/rag/answer.py::build_sources()` rejects
+  `(0, 0)` identities, so a malformed source cannot enter the request, be
+  cited, or be billed; the malformed-citation regression test covers this.
+- **Router-level busy test.** The busy path is now exercised through a real
+  aiogram `Dispatcher`/`Bot`/`MemoryStorage` update, including `StateFilter`,
+  FSM state cleanup, and the `rag.busy` reply, not only a direct handler call.
+- **Sync/pause/queue cleanup.** `rag_sync` reads the topic from the stored
+  `rag_chat_state` row and stamps success only after limit enforcement; tests
+  prove exact pause counts per state/hash batch, repeated busy passes, and
+  `stop()` deduplication of the current key against `index_in_flight`.
+  `ui_rag` imports limit helpers from `service.rag_limits` directly;
+  `ui_links` imports `FSMContext` explicitly.
+- **Single env-file load.** `service/bootstrap.py::build_runtime` accepts
+  `load_env=False`; `bot_service.py` calls `build_runtime(load_env=False)` after
+  `prepare_environment()`, so `dotenv.load_dotenv` runs once in the normal
+  startup. The subprocess test counts that single load.
+- **Disclosure and docs.** `rag.index_disclosure` in ru/en now states that a
+  bounded number of recent dialog turns is sent to the provider; `README.md`
+  describes `docs/plan.md` as the verification-fixes plan; tests assert both
+  the disclosure wording and the backup documentation.
+- **Test assertions.** The two literal `check(..., True)` calls in
+  `test_rag_fts_prefix` were replaced by assertions on the actual FTS DDL.
 
 ## Checks performed
 
 - `./venv/bin/python -m pytest -q tests/test_bot_service.py` — **221 passed,
-  3 warnings** (existing `PydanticDeprecatedSince211` warnings from
+  3 warnings** (the three existing `PydanticDeprecatedSince211` warnings from
   `service/htmlsafe.py:51`).
-- `./venv/bin/python -m py_compile` on all changed/new Python files — clean.
-- `git diff --check` — clean. `git show --check HEAD` (`63e1c32`) still
-  reports trailing whitespace in the historical `core/run_summary.py`; the
-  working tree fixes it, but no commit was made (plan ground rule: do not
-  commit/push unless asked), so `git show --check` can only be clean on the
-  next commit.
-- Public export smoke: `main.py`, `service/ui.py`, `service/outreach.py` —
-  all old top-level names still importable (no missing names).
-- Copy-of-production migration check on `/tmp/opencode/prod_migration_copy.db`
-  (production file untouched):
-  - before: no `users.has_summary`, no `rag_chat_state` sync columns or
-    `archive_uid`, no `rag_rebuild_messages`, FTS DDL without `prefix`;
-  - first `Database.connect()` applied all migrations; row counts unchanged
-    (`users=77`, `summaries=826`, `rag_chat_state=8`, `rag_messages=16992`,
-    `rag_chunks=3737`, `rag_chunks_fts=3737`, `rag_rebuild_messages=0`);
-  - second `Database.connect()` changed no schema/counts; FTS DDL has
-    `prefix = '2 3 4 5 6 7 8'`.
-- Task 9 retrieval latency diagnostic (fixed harness, fresh copies of
-  `bot_service.db`, frozen 180-item dataset, retrieval-only, only
-  `build_fts_query` switched between before/after; thresholds/dataset/
-  `tools/rag_eval_build.py` untouched):
-  - hybrid: recall@10 0.6362 -> 0.6258, MRR 0.5032 -> 0.4989,
-    context_recall 0.6526 -> 0.6487, p95 0.414s -> 0.261s;
-  - lexical: recall@10 0.5248 -> 0.5242, MRR 0.4303 -> 0.4420,
-    context_recall 0.5401 -> 0.5351, p95 0.135s -> 0.181s;
-  - vector: metrics identical (0.6352 / 0.5076 / 0.6557), p95
-    0.261s -> 0.272s (+0.011s). The vector code path is identical in both
-    runs, so this is measurement noise, not a code regression; no threshold
-    was changed.
-- Frozen benchmark helper regression check remains green in
-  `test_rag_fts_prefix` (output `"релиз" AND "пятницу"`, hash unchanged).
+- `./venv/bin/python -m py_compile` on all modified/new Python files — clean.
+- `git diff --check` — clean. `git show --check HEAD` (`1bbe356`) — clean.
+  Historical `git show --check 63e1c32` still reports trailing whitespace in
+  the old `core/run_summary.py`; history was not rewritten.
+- Consistent copy-of-production migration check using SQLite's backup API
+  (`/tmp/opencode/prod_migration_copy_consistent.db`; production untouched):
+  before the copy had no `users.has_summary`, no sync/`archive_uid` columns and
+  no FTS prefix; after `Database.connect()` row counts stayed `users=77`,
+  `summaries=827`, `rag_rebuild_messages` existed, `has_summary` and
+  `archive_uid` were added, and FTS DDL had
+  `prefix = '2 3 4 5 6 7 8'`; a second connect changed nothing and emitted no
+  migration messages.
+- Frozen benchmark files were not changed: `tools/rag_eval_build.py` output
+  remains `"релиз" AND "пятницу"` with the recorded SHA-256.
+- Public facades `main.py`, `service/ui.py`, `service/outreach.py` keep their
+  old top-level names (checked by the suite after the split).
+
+### Retrieval latency diagnostic (Task 9)
+
+Single-run measurement on fresh copies of `bot_service.db` with the frozen
+180-item dataset, retrieval-only, switching only `build_fts_query`; thresholds,
+dataset and `tools/rag_eval_build.py` were not changed:
+
+- hybrid: recall@10 `0.6362 -> 0.6258`, MRR `0.5032 -> 0.4989`,
+  context_recall `0.6526 -> 0.6487`, p95 `0.414s -> 0.261s`;
+- lexical: recall@10 `0.5248 -> 0.5242`, MRR `0.4303 -> 0.4420`,
+  context_recall `0.5401 -> 0.5351`, p95 `0.135s -> 0.181s`;
+- vector: metrics identical (`0.6352 / 0.5076 / 0.6557`), p95
+  `0.261s -> 0.272s` (+0.011s).
+
+The vector code path and metrics did not change, but the harness has no
+repeated runs or variance estimate, so “noise” is not statistically proven;
+the vector p95 change and the small hybrid recall decrease are left as an
+owner decision, not hidden by a threshold change.
 
 ## Changed and new files
 
-New: `env_bootstrap.py`, `service/rag_limits.py`, `service/ui_guest.py`,
-`service/ui_links.py`.
+Committed in `1bbe356` (see `git show --stat 1bbe356`): the initial plan
+implementation, including `docs/plan.md`, `docs/report.md`, new
+`env_bootstrap.py`, `service/rag_limits.py`, `service/ui_guest.py`,
+`service/ui_links.py`, and modified source/test/doc files.
 
-Modified: `README.md`, `TERMS.txt`, `bot_service.py`, `core/run_summary.py`,
-`docs/AlgDescription.md`, `docs/backup.md`, `docs/chat_select.md`,
-`docs/report.md`, `main.py`, `service/backup.py`, `service/bootstrap.py`,
-`service/config.py`, `service/db.py`, `service/db_chats.py`,
-`service/db_rag.py`, `service/db_schema.py`, `service/db_summaries.py`,
-`service/i18n.py`, `service/rag_index.py`, `service/rag_query.py`,
-`service/rag_queue.py`, `service/rag_sync.py`, `service/runner.py`,
-`service/ui.py`, `service/ui_admin_panel.py`,
-`service/ui_filters_settings.py`, `service/ui_history.py`,
-`service/ui_inline.py`, `service/ui_profile.py`,
-`tests/test_bot_service.py`.
+Follow-up worktree modifications (uncommitted relative to `1bbe356`):
+`README.md`, `bot_service.py`, `core/collect.py`, `core/rag/answer.py`,
+`docs/backup.md`, `docs/report.md`, `service/backup.py`,
+`service/bootstrap.py`, `service/db_schema.py`, `service/i18n.py`,
+`service/rag_index.py`, `service/rag_queue.py`, `service/rag_sync.py`,
+`service/ui_links.py`, `service/ui_rag.py`, `tests/test_bot_service.py`.
 
-Pre-existing unrelated working-tree changes left untouched and unstaged:
-`backup/events/2026-12.csv`, `backup/state/*.csv`, and the owner's
-`docs/plan.md` edit. Nothing was committed or pushed.
+Runtime-only unstaged changes written by the live service: `backup/events/*`,
+`backup/state/*`. They are not part of this work.
 
 ## Owner decisions and remaining risks
 
-- **Production migrations need a service restart.** The live process still
-  runs pre-plan code; the copy-of-production check proves the migrations and
-  idempotence, but they apply to `bot_service.db` only when the service
-  restarts.
-- **Historical commit check.** `git show --check HEAD` remains red because
-  commit `63e1c32` already contains trailing whitespace in
-  `core/run_summary.py`; the working tree is clean. History was not rewritten.
-  A future commit (only plan files, no `backup/*`/generated/owner files) would
-  make `git show --check` clean.
-- **Generated `outreach/plan.json`.** It is tracked; whether generated plan
-  files should be ignored by git remains an owner decision. It was not deleted
-  or staged.
-- **Latency measurement.** Vector p95 differed by +0.011s while the vector
-  code and metrics were identical; treated as noise. If the owner wants a
-  stricter latency gate, that is a separate decision; no acceptance threshold
-  was changed.
-- **Accepted trade-offs.** Sync edit/delete detection still triggers one full
-  paged rebuild (expensive on large archives); forum topics remain capped at
-  the newest 500 messages; dialog memory is process-local and clears on
-  restart/archive UID change/deletion. DB-cap pruning is owner-scoped and
-  bounded per batch, but may iterate many batches while a DB stays above cap.
+- **Restart required.** The live service is still running pre-plan code and
+  `bot_service.db` is still unmigrated; the migration copy check proves the
+  code path, but migrations apply only after a service restart.
+- **Generated `outreach/plan.json`.** Still tracked and untouched; whether it
+  should be ignored by git remains an owner decision.
+- **Forum topics.** Still capped at the newest 500 messages; the older-message
+  probe relies on Telegram's `GetReplies` offset behaviour and has unit tests
+  but has not been checked live against Telegram.
+- **Accepted trade-offs.** Sync edit/delete detection triggers a full paged
+  rebuild; permanent reader-access failures retry at the bounded sync interval
+  without a terminal disabled state; dialog memory is process-local and clears
+  on restart/archive UID change/deletion; DB-cap pruning is owner-scoped and
+  bounded per batch.
 - **UI boundary.** Onboarding/menu/help/router composition and chat-add entry
   points remain in `service/ui.py` by design; Guest Mode, inline queries and
   link/invite handling live in dedicated modules.

@@ -188,7 +188,7 @@ CI запускает их на Python 3.14 с `requirements.lock`; адресн
 - `docs/AlgDescription.md` — устройство сервиса и инварианты.
 - `docs/chat_select.md` — выбор и добавление чатов, рассылка.
 - `docs/backup.md` — форматы резервных копий и восстановление.
-- `docs/plan.md` — план и контракты RAG-проверки.
+- `docs/plan.md` — план исправлений по итогам проверки RAG.
 - `docs/RAG_verification_report.md` — результаты проверки RAG.
 - `docs/RAG_implementation_report_(retrieval-only).md` — ранний retrieval-only
   baseline RAG.
