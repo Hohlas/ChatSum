@@ -46,6 +46,12 @@ def startup_notice_text(*, moment, uptime, elapsed, readers, schedules,
     ])
 
 
+def prepare_environment() -> None:
+    """Load the secrets/env file before main/service imports capture paths."""
+    from env_bootstrap import load_env_file_once
+    load_env_file_once()
+
+
 async def _run() -> None:
     from datetime import datetime, timedelta, timezone
     import json
@@ -53,6 +59,7 @@ async def _run() -> None:
     import time
     from aiogram.exceptions import TelegramRetryAfter
 
+    prepare_environment()
     started_monotonic = time.monotonic()
 
     # One INFO line per handled update (aiogram.event) + our `ev()` lines;

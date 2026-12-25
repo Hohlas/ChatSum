@@ -751,13 +751,7 @@ RAG_FTS_TABLE_SQL = """CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(
   tokenize = 'unicode61'
 )"""
 
-RAG_FTS_SCHEMA = """
-CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
-  text,
-  prefix = '2 3 4 5 6 7 8',
-  tokenize = 'unicode61'
-);
-
+RAG_FTS_TRIGGERS_SCHEMA = """
 CREATE TRIGGER IF NOT EXISTS rag_chats_delete AFTER DELETE ON chats
 BEGIN
   DELETE FROM rag_chunks_fts
@@ -790,6 +784,10 @@ BEGIN
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
 END;
 """
+
+# Combined schema for callers that need both the table and its cleanup
+# triggers (fresh restore / compatibility import).
+RAG_FTS_SCHEMA = RAG_FTS_TABLE_SQL + ";\n" + RAG_FTS_TRIGGERS_SCHEMA
 
 # Cleanup triggers without an FTS table (SQLite built without FTS5).
 RAG_CLEANUP_SCHEMA = """
@@ -836,6 +834,23 @@ def fts5_available(con) -> bool:
         return True
     except Exception:
         return False
+
+
+import re as _re
+
+_FTS_PREFIX_RE = _re.compile(r"prefix\s*=\s*'2 3 4 5 6 7 8'")
+
+
+def fts_ddl_needs_prefix_migration(sql) -> bool:
+    """Whether a saved `rag_chunks_fts` DDL lacks the desired prefix index.
+
+    SQLite stores the original CREATE text (including spaces around `=`), so
+    a plain `"prefix=" in sql` check was false even for a freshly created
+    table. Empty/None SQL (no table) is not a migration target.
+    """
+    if not sql:
+        return False
+    return _FTS_PREFIX_RE.search(str(sql)) is None
 
 
 RAG_TABLES = ("rag_chat_state", "rag_messages", "rag_rebuild_messages",

@@ -39,10 +39,12 @@ MENU_COMMANDS = [
 def _has_finished_summary(row) -> bool:
     """Explicit «has seen a finished summary» signal.
 
-    Real DB rows carry `users.has_summary`, set when a summary is recorded.
-    `msg_used` is not used because archive questions now spend the same
-    message balance. Old plain-dict callers without the field keep the legacy
-    `msg_used > 0` fallback for compatibility.
+    Real DB rows carry `users.has_summary`, the single onboarding signal
+    maintained by `add_summary`, `delete_chat` and backup restore; the runner
+    reads the same column through `Database.has_finished_summary()`. `msg_used`
+    is not used because archive questions now spend the same message balance.
+    The legacy `msg_used > 0` fallback stays only for old plain-dict
+    callers/tests that do not carry the field.
     """
     if row is None:
         return False

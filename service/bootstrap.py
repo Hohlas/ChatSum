@@ -14,12 +14,8 @@ from service.config import Config
 
 
 def _load_env_file_once() -> None:
-    try:
-        from dotenv import load_dotenv
-    except Exception:
-        return
-    path = os.environ.get("CHATSUM_ENV_FILE", "/etc/chatsum/chatsum.env")
-    load_dotenv(path, override=False)
+    from env_bootstrap import load_env_file_once
+    load_env_file_once()
 
 
 def report_config_errors(errors) -> None:
@@ -45,7 +41,8 @@ def build_runtime(env=None, settings_file=None, model_config_file=None):
     core = main.new_core(model_config_file=model_config_file)
     errors = list(cfg.validate() or ())
     errors.extend(main.validate_config(
-        env=validation_env, model_config_file=model_config_file) or ())
+        env=validation_env, model_config_file=model_config_file,
+        core=core) or ())
     report_config_errors(errors)
     main._check_llm_key_chars(core)
     return cfg, core

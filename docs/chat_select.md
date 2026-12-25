@@ -4,7 +4,8 @@ How public group chats are found, chosen, entered, and served by a digest — an
 what each side owns. This is the single place for the topic: it absorbed the
 "Chat discovery" section of `docs/AlgDescription.md` and the former
 `docs/plan.md` / `docs/report.md` (the report lives in the campaign's CSV files
-now, not in a document). `docs/plan.md` still exists as an empty placeholder.
+now, not in a document). `docs/plan.md` holds the current implementation plan
+and `docs/report.md` the implementation report.
 
 Next door: `docs/AlgDescription.md` holds the service's own invariants
 (deployment, roles, DB, quota, publication health); `docs/CONTEXT_HANDOFF.md`

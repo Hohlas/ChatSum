@@ -1,912 +1,597 @@
-# ChatSum RAG fixes and hardening plan
+# ChatSum RAG verification fixes — implementation plan
 
-Date: 2026-12-24.
+Date: 2026-12-25.
 Status: implementation plan for a separate agent.
-Owner decisions are recorded below; do not silently change them.
+This plan replaces the previous `docs/plan.md`. It lists only the defects found
+during verification of commit `63e1c32`; it is not a new feature plan.
 
-## Scope
+## Scope and ground rules
 
-This plan covers the follow-up fixes agreed after the RAG v1 review:
-
-1. Meter archive questions in the existing message quota (sold via Telegram
-   Stars) and explain the charge in the bot help.
-2. Recover an interrupted `rag_chat_state.status = 'indexing'` on startup.
-3. Make a full archive rebuild cover the available history, not only the last
-   `BOT_RAG_MAX_INDEX_MESSAGES` messages.
-4. Make RAG database-size pruning owner-scoped; do **not** redesign the
-   per-owner archive into a shared archive.
-5. Deferred for a separate project: RAG evaluation gates, benchmark question
-   regeneration and independent judges (`docs/RAG_verification_report.md`).
-   Do not change retrieval thresholds or benchmark data in this plan. A
-   retrieval-only before/after diagnostic on the existing frozen dataset is
-   allowed for Task 8 (see its acceptance), but it does not turn the deferred
-   gates into a PASS and must not modify dataset/manifest hashes.
-6. Add archive freshness reconciliation for Telegram edits/deletes and add
-   bounded per-chat conversation memory.
-7. Coalesce repeated queue enqueues while a chat is already being processed,
-   without losing new messages.
-8. Improve Russian FTS matching without adding a new dependency (FTS prefix
-   index/query).
-9. Remove the per-row Python vector scan overhead while keeping an exact
-   cosine ranking; no ANN dependency.
-10. Split the remaining monoliths (`main.py`, `service/ui.py`,
-    `service/outreach.py`) by responsibility, preserving public imports.
-11. Remove duplicate configuration parsing/validation by introducing one
-    bootstrap and one shared parser layer; keep `CoreConfig` and `Config` as
-    two layer views because the core and service have different lifecycles.
-12. Set and test an explicit SQLite `busy_timeout` (the current implicit
-    default is 5000 ms, see Task 12).
-
-Out of scope: changing `BOT_RAG_ENABLED`, `BOT_RAG_ADMIN_ONLY`, retrieval
-quality knobs (`BOT_RAG_FINAL_CHUNKS`, `BOT_RAG_CONTEXT_WINDOW`, embedding
-model), the synthetic benchmark, or any production secrets.
-
-## Data model clarification for Task 4
-
-The archive is **not** shared between users today:
-
-- `chats` is unique by `(owner_id, chat_id)`.
-- `rag_chat_state` is keyed by `(owner_id, chat_id)`.
-- `rag_messages` and `rag_chunks` carry `owner_id` and `chat_id`; user-facing
-  RAG reads/writes are scoped by `owner_id`. The intentional exceptions today
-  are the global disk helpers (`count_rag_chunks`,
-  `prune_rag_oldest_chunks`) — Task 4 changes the deletion helper — and the
-  date-based retention sweep (`prune_all_rag_archives`), which intentionally
-  applies the configured retention period to every owner.
-- `memberships` is shared per reader account, not per owner, but it stores
-  only membership records; it is not the message archive.
-
-If two owners add the same Telegram chat, each owner gets a separate snapshot,
-separate filters and separate retention. Sharing would require a permission
-and filter redesign, not a local fix. Task 4 therefore only changes pruning:
-one owner's indexing must never delete another owner's archive.
-
-## Ground rules for the implementing agent
-
-- Load `code` skill before editing. Start each task with tests, using the
-  existing `./venv/bin/python -m pytest -q tests/test_bot_service.py` runner.
-- Keep one change per task; do not mix a refactor with a behavior change.
-- Run the targeted group while iterating and the full suite before handoff:
-  `./venv/bin/python -m pytest -q tests/test_bot_service.py` (currently 206
-  passed, 3 existing Pydantic warnings).
-- Add checks to `tests/test_bot_service.py`; new top-level test functions must
-  be added to `TEST_SEQUENCE` near the bottom of that file. Keep the CLI mode
-  (`./venv/bin/python tests/test_bot_service.py ...`) working.
+- Fix the findings below without changing RAG evaluation thresholds, the
+  frozen benchmark dataset, `tools/rag_eval_build.py`, or its recorded hashes.
+- Do not modify `docs/audit.md` unless the owner explicitly asks.
+- Keep code, identifiers, comments, plan text and audit notes in English.
+- User-facing texts must be updated in both Russian and English catalogs
+  together, and `TERMS.txt`, `README.md`, `docs/AlgDescription.md` and
+  `docs/backup.md` must match the implemented behavior.
+- Load the `code` skill before editing code. Start each task with a failing
+  test, then fix, then run the targeted group and the full suite:
+  `./venv/bin/python -m pytest -q tests/test_bot_service.py`.
+- Add every new top-level test group to `TEST_SEQUENCE` in
+  `tests/test_bot_service.py`; keep the CLI test mode working.
 - Database migrations must be idempotent for an existing `bot_service.db`.
-- Never log message text, questions/answers, keys or session strings. Keep
-  raw RAG data out of git and out of CSV backups as it is today.
-- Keep secrets only in the environment/secrets file. Do not commit keys.
-- Update the Russian and English i18n catalogs together. User-facing strings
-  must not hard-code a Stars rate if the rate is configurable.
-- Do not change source files outside the task's listed files without noting
-  why in the task summary.
+  Never log message text, questions/answers, API keys or session strings.
+- Do not add RAG tables to the CSV backup. Do not commit secrets, personal
+  `backup/` snapshots or generated work files.
+- Do not rewrite existing git history without explicit owner approval.
+- Do not commit or push unless the owner explicitly asks. When preparing a
+  commit, stage only files that belong to this plan.
+- After every migration, test on a temporary copy of the real database and
+  record any migration that cannot be tested on the copy.
+- The live service must be restarted before migrations and behavior changes
+  take effect; do not restart it as part of tests.
 
-## Task 1 — Meter archive questions in messages and update help
+## Priority order
 
-### Normative billing rules
+1. Task 1 — `has_summary` consistency and backup/restore integrity.
+2. Task 2 — FTS prefix migration idempotence.
+3. Task 3 — full rebuild cap correctness and pruning safety.
+4. Task 4 — freshness sync and queue lifecycle fixes.
+5. Task 5 — billing diagnostics and Task 1 test gaps.
+6. Task 6 — configuration bootstrap single load and env-file order.
+7. Task 7 — legal, help and documentation corrections.
+8. Task 8 — remaining UI split boundary and `main` seam.
+9. Task 9 — test quality and verification gaps.
+10. Task 10 — repository hygiene and report truthfulness.
 
-- The existing currency remains **messages** (`users.msg_limit`,
-  `users.msg_used`); Stars packages and `BOT_MESSAGES_PER_STAR` do not change.
-- One archive question is billed for the number of **unique evidence messages
-  included in the answer-model request** after retrieval, dedupe and
-  `BOT_RAG_MAX_CONTEXT_CHARS` capping (`len(outcome.sources)` before the LLM
-  call). This is the cost-driving context, not the usually smaller cited list.
-- Preserve the full `quota.access_verdict` decision: the billing decision
-  record carries `allowed` and `reason` (`'' | no_quota | blocked`). A
-  `blocked` user is refused with the existing blocked message and **never**
-  gets a top-up button; only `no_quota` on a finite quota gets top-up. A
-  finite-quota user (`messages_left is not None`, `reason == 'no_quota'` or
-  `messages_left < required_messages`) must have at least `required_messages`
-  left before the model call. If not, do not call the model; return a clear
-  `no_quota` result with `required_messages` and `remaining_messages`.
-- The top-up keyboard is attached only when `cfg.payments_enabled` is true
-  (`runner_ui._quota_topup_kb` already returns `None` when sales are
-  disabled); tests cover both payment states.
-- Charge only when the final status is `answered` (a grounded answer with at
-  least one valid citation is delivered). Do not charge for `no_evidence`,
-  `no_quota`, `blocked`, `error`, provider errors, `refused`, or
-  `refused_uncited`.
-- Record the charge with `db.add_messages_used(owner_id, charged)` for every
-  `answered` outcome, **including admins and `active` plans**, matching
-  `service/runner.py` summary accounting: `unlimited` means the pre-check
-  never blocks them, not that `msg_used` stays untouched. Keep provider token
-  accounting in `token_usage` with `runs=0` as today.
-- `charge_answered` returns a success/failure result. Set
-  `diagnostics["billed_messages"]` only after a successful DB write; on a DB
-  failure log it, keep the delivered answer, set `billing_failed` (and do not
-  show a “billed” footer). Tests cover admin, active, limited and DB failure.
-- Allow one archive question in flight per user; reject a concurrent question
-  with a localized busy message instead of risking a double question/charge.
+## Task 1 — `has_summary` consistency and backup/restore integrity
 
-### Onboarding side effect to fix
+### Problems
 
-`users.msg_used` currently doubles as “has this guest seen a summary?” in
-`service/ui_profile.py::is_novice` and `menu_minimal` (both check
-`msg_used == 0`), and `service/ui_summary.py` passes `is_novice(...)` as the
-first-summary flag, while `service/runner.py` uses
-`db.count_summaries_all(owner_id) == 0`. Charging archive questions into the
-same `msg_used` would make a guest who asks an archive question before a
-summary stop being a novice in the UI while the runner still treats the first
-summary as first. Fix this in Task 1:
-
-- Add an explicit “has finished summary” signal (prefer
-  `count_summaries_all(owner_id) > 0`, or a `has_summary` field/derived helper)
-  and use it in `is_novice`, `menu_minimal`, and every `first_summary` /
-  `first_run_cap` call site; keep admin behavior unchanged. The docstrings of
-  `is_novice`/`menu_minimal` must stop claiming `msg_used` grows only on
-  summaries.
-- Tests: “archive question first, then first summary” preserves novice menu,
-  applies `BOT_FIRST_SUMMARY_MESSAGES` in both UI and runner, and charges the
-  archive question and summary independently.
+- `service/backup.py::TABLE_COLUMNS["users"]` omits `has_summary`. Exporting
+  and restoring a user who has summaries sets `has_summary=0` while
+  `summaries` rows are restored; UI and runner then disagree.
+- `service/db_chats.py::delete_chat` deletes `summaries` but leaves
+  `users.has_summary=1`. After deleting a user's only summarized chat, the UI
+  still treats the user as non-novice while `service/runner.py` sees
+  `count_summaries_all(owner_id) == 0` and applies the first-summary cap.
+- `service/ui_profile.py` uses `users.has_summary`; `service/runner.py:810`
+  still uses `count_summaries_all(owner_id) == 0`. The two onboarding signals
+  must have one owner and one update policy.
+- `service/db_summaries.py::count_summaries_all` still has a stale docstring
+  claiming `msg_used` grows only on summaries.
 
 ### Implementation
 
-1. Add a pure helper in `service/rag_billing.py` (new module):
-   - `billable_messages(sources) -> int`: number of unique evidence messages;
-   - a small decision record carrying `allowed`, `reason`, `required`,
-     `remaining`;
-   - `check_quota(db, cfg, owner_id, required)` using
-     `quota.access_verdict(await db.get_user(owner_id), cfg.is_admin(owner_id))`;
-     return `blocked` separately from `no_quota`;
-   - `charge_answered(db, owner_id, outcome) -> bool` (or equivalent),
-     returning whether `add_messages_used` succeeded and logging failures
-     without losing a delivered answer.
-2. In `service/rag_query.py::ask_archive`, add optional injectable billing
-   callbacks (default `None`) so `tools/rag_eval.py` and retrieval-only calls
-   remain unchanged:
-   - call the pre-answer check after `sources` are built and before
-     `build_request_messages` / the model call;
-   - on denial, return `AskOutcome(True, "no_quota", answer="", sources=[],
-     diagnostics={...required_messages, remaining_messages, reason...},
-     coverage=coverage)` (or a distinct `blocked` status if the UI needs it)
-     without invoking the model; preserve `reason` for blocked users;
-   - after validation, when `status == "answered"`, invoke the charge callback;
-     set `diagnostics["billed_messages"] = len(sources)` only when the charge
-     callback reports success, otherwise set `diagnostics["billing_failed"]`;
-   - update the `AskOutcome` status comment and ensure `render_answer_html`
-     never renders quotes for `no_quota`/`blocked`.
-3. In `service/ui_rag.py::on_rag_question`:
-   - fix the state transition so `rag.busy` is reachable: check/insert the
-     per-user in-flight key in `UiState.rag_in_flight` **before** clearing
-     `RagUI.waiting_question`; if busy, send `rag.busy` and leave the waiting
-     state intact. For the accepted question keep the FSM state until the
-     answer/refusal is sent and clear the state and in-flight key in
-     `finally` (so a second message while the first is running is still routed
-     to this handler and gets `rag.busy`). Test through the router/dispatcher
-     or an equivalent state-transition test, not only a direct handler call.
-   - on `no_quota`, send a localized message with
-     `rag.quota_needed(required, left)` and the existing quota top-up keyboard
-     only when `cfg.payments_enabled`; on `blocked`, send the existing blocked
-     text with no top-up keyboard;
-   - for a successfully charged answer, append a short localized footer such
-     as `Списано сообщений: N` / `Billed messages: N` when
-     `diagnostics["billed_messages"] > 0`; no footer when
-     `billing_failed` or not charged.
-4. Update help and legal/user texts, including corrections for stale UI/access
-   wording found in the current catalogs (`service/i18n.py` currently says
-   the button is in the main menu, describes a chat/period filter, and says
-   administrator-only, while the actual UI is per-chat with no filter screen
-   and `BOT_CONFIG.txt` has `BOT_RAG_ADMIN_ONLY=0`):
-   - `service/i18n.py`, ru and en: `help.rag.text`, `rag.ask_prompt`,
-     `rag.index_disclosure`, `rag.quota_needed`, `rag.busy`, `rag.billed`,
-     and the limits/top-up wording. State that the question button lives in
-     the chat menu, there is no separate chat/period filter screen, and
-     access follows the actual enabled/admin-only settings (do not hard-code
-     “administrator only” if the tracked config is open). Remove unused
-     `rag.choose_*`/period strings if no filter flow remains. Explain:
-     - the same message balance is used for summaries and archive questions;
-     - a successful answer spends the evidence messages passed to the model
-       (usually tens of messages, even when only 1–2 citations are shown);
-     - no charge when no model answer is delivered;
-     - the bot checks the balance before calling the model and offers top-up
-       with the missing number only when payments are enabled.
-   - `TERMS.txt` sections 2/3 and **section 7**: describe archive answers as
-     part of the paid service and the message-based charge; replace the
-     false “Тексты ваших сообщений бот не хранит.” with a disclosure that the
-     RAG archive stores raw indexed message texts locally, keeps them with
-     retention/pruning and per-owner isolation, excludes them from the CSV
-     backup, and sends the question and retrieved fragments to the chat-model
-     provider; do not hard-code a Stars rate. Add a test/checklist item that
-     the privacy wording matches the enabled RAG behavior.
-   - Update `README.md` and `docs/AlgDescription.md` RAG sections:
-     `docs/AlgDescription.md` default/access statements must match the tracked
-     config or say “default in code vs tracked setting”; `README.md` has no
-     “never spend quota” sentence — its actual stale claims are the
-     edits/deletes and no-dialog-memory limitations (covered by Tasks 6A/6B);
-     update the billing/access descriptions where present rather than citing
-     a non-existent line.
-5. Do not change billing of summaries, Stars packages, share refunds or
-   `tools/rag_eval.py` behavior.
+1. Choose `users.has_summary` as the single “has finished summary” signal:
+   - add `has_summary` to `service/backup.py::TABLE_COLUMNS["users"]`;
+   - add a DB helper (for example
+     `Database.has_finished_summary(owner_id) -> bool`) that reads
+     `users.has_summary` (or a shared derived helper) and use it from both
+     `service/ui_profile.py` and `service/runner.py` instead of maintaining
+     two independent rules;
+   - keep `count_summaries_all` only for history/statistics, and update its
+     docstring.
+2. Maintain the flag at every mutation point:
+   - `service/db_summaries.py::add_summary` already sets `has_summary=1`;
+   - in `service/db_chats.py::delete_chat`, after deleting the summaries,
+     recompute the owner's flag inside the same transaction:
+     `has_summary = 1` iff at least one `summaries` row for that owner remains;
+   - check `delete_user`, `delete_rag_owner` and any admin history-cleanup path
+     for the same invariant; add tests for each path that deletes summaries.
+3. Make backup restore correct for old and new snapshots:
+   - after all state tables are restored in `service/backup.py::restore`,
+     recompute `users.has_summary` from the restored `summaries` rows for
+     every user (this covers old CSV files that do not have the column);
+   - for exports, include `has_summary` in `users.csv`;
+   - add a round-trip test with a user who has a summary: export -> restore ->
+     `has_summary == 1` and UI/runner agree; also test restoring an old CSV
+     that lacks `has_summary` (must be recomputed, not left at 0);
+   - update `docs/backup.md` to mention `users.has_summary`.
+4. Add regression tests for the onboarding flow:
+   - archive question first, then first summary: both UI `is_novice` /
+     `menu_minimal` and runner `first_summary` / `first_run_cap` agree;
+   - delete the only summarized chat: both become novice/first-summary again;
+   - restore from backup: both use the restored state;
+   - keep the legacy plain-dict fallback in `ui_profile.py` only where old
+     tests/callers need it, and document that real DB rows use `has_summary`.
 
 ### Tests / acceptance
 
-- Pure tests: unique-source count; finite quota enough/not enough; admin and
-  `active` unlimited; `blocked` reason preserved and no top-up; charge only on
-  `answered`; refusal/error/`no_evidence` charge zero; DB charge failure
-  leaves `billed_messages` unset and `billing_failed` set.
-- Handler-level test with fake `Message`/`FSM`/DB (and router/state test):
-  insufficient quota makes zero model calls, changes no `msg_used`, sends the
-  top-up keyboard (or no keyboard when payments disabled); an answered
-  question adds exactly `len(sources)` to `msg_used`; provider error/refusal
-  adds zero; a second message while the first is running reaches `rag.busy`
-  and state is cleared in `finally`.
-- Onboarding test: archive question first, then first summary (UI and runner
-  agree on `first_summary` and cap).
-- i18n/terms tests: both languages contain the charge explanation and correct
-  per-chat/no-filter UI description; no stale “questions do not spend the
-  message quota” claim; `TERMS.txt` section 7 discloses local RAG storage and
-  provider transfer.
-- Eval regression: `tools/rag_eval.py` calls `ask_archive` without billing
-  callbacks and produces the same statuses/metrics.
+- `test_rag_onboarding` covers UI and runner through the real helper/seam,
+  not only pure `first_run_cap`.
+- `test_backup` covers `has_summary` export, restore and old-CSV recomputation.
+- No call site still uses `msg_used` to decide whether the user is a novice.
 - Full suite green.
 
-## Task 2 — Recover interrupted RAG indexing on startup
+## Task 2 — FTS prefix migration idempotence and safe restore
+
+### Problems
+
+- `service/db.py::_migrate_rag_fts_prefix` and `service/backup.py::restore`
+  check `"prefix=" in sql`, but `service/db_schema.py` writes
+  `prefix = '2 3 4 5 6 7 8'` with spaces. SQLite stores the original DDL text,
+  so the check is always false after a fresh create.
+- Every `Database.connect()` and `backup.restore()` drops and recreates
+  `rag_chunks_fts` and copies all `rag_chunks` into it. On a large database
+  this is a full FTS rebuild on every start; `restore(force=False)` also
+  mutates an existing database before refusing to overwrite it.
 
 ### Implementation
 
-1. Add `Database.recover_interrupted_rag_indexing()` (in `service/db_rag.py`):
-   - find `rag_chat_state` rows with `status = 'indexing'`;
-   - for each, delete staged chunks/FTS rows and any staged rebuild-message
-     rows whose generation is not the row's `active_generation` (if
-     `active_generation IS NULL`, delete all chunks/FTS/staging rows of that
-     owner/chat); preserve the active generation's chunks and `rag_messages`
-     so the old snapshot stays readable;
-   - set `status = 'failed'`, `last_error = 'interrupted by service restart'`
-     and commit per row or in one transaction;
-   - return the number of recovered rows; calling it twice is a no-op.
-2. Call it in `bot_service.py` immediately after `Database(...).connect()`
-   and before starting the RAG queue, UI or polling. Log the recovered count
-   with `ev(...)`; do not include chat text.
-3. Keep `run_index_job`'s normal success/failure paths unchanged. A recovered
-   chat can be retried by the next summary's incremental job or by the admin
-   rebuild button; `rag_chat_state.active_generation` remains usable meanwhile.
-   Recovery only handles interrupted `indexing` jobs; it does not recover
-   in-memory queue entries (see Task 7 shutdown policy).
+1. Add one pure DDL inspection helper (for example
+   `core/rag/retrieval.py::fts_ddl_needs_prefix_migration(sql)` or a shared
+   helper in `service/db_schema.py`) that parses the saved `sqlite_master.sql`
+   with a regex such as `re.search(r"prefix\s*=\s*'2 3 4 5 6 7 8'", sql)`:
+   - return false when the desired prefix index is already present;
+   - return true for an old table with no `prefix`, and for a table with a
+     different prefix declaration.
+2. Use that helper in both `service/db.py::_migrate_rag_fts_prefix` and
+   `service/backup.py::restore`; keep the drop/recreate/rebuild inside one
+   transaction and preserve cleanup triggers.
+3. In `backup.restore`, do not run schema/FTS migration against a non-empty
+   target when `force=False`. Check `_is_empty` / refusal before any mutation
+   of the target database, or run the whole restore in a transaction that is
+   rolled back on refusal. Add a test that a refused restore leaves the target
+   logically unchanged (rows, FTS matches and schema).
+4. Add tests that prove idempotence rather than only checking the final DDL:
+   - old table without prefix migrates and stays searchable;
+   - second and third `Database.connect()` do not execute `DROP TABLE
+     rag_chunks_fts` / `CREATE VIRTUAL TABLE` again (instrument the connection
+     or expose a small testable decision helper);
+   - fresh DB created with the new DDL does not trigger migration;
+   - backup restore with an old FTS table migrates once and a subsequent
+     `Database.connect()` does not rebuild it again.
 
 ### Tests / acceptance
 
-- Create an in-memory DB with one `indexing` row that has active gen 1 and
-  staged gen 2 chunks + FTS rows: after recovery status is `failed`, error is
-  set, gen 1 chunks remain readable, gen 2 chunks/FTS are gone.
-- Create an `indexing` row with no active generation: staged chunks are
-  removed, status becomes `failed`, no crash.
-- Rows with `idle`/`failed` are untouched; second recovery returns 0.
-- Add a startup wiring check or unit seam proving `bot_service.py` calls
-  recovery before queue start.
+- `test_rag_fts_prefix` and backup tests assert both searchability and the
+  absence of repeated drop/recreate; existing FTS query tests stay green.
+- No Python dependency changes; `tools/rag_eval_build.py` and frozen hashes
+  stay untouched.
 
-## Task 3 — Full rebuild covers available history
+## Task 3 — Full rebuild cap correctness and pruning safety
 
-### Problem and chosen semantics
+### Problems
 
-`run_index_job(reindex=True)` currently calls the collector once with
-`limit=BOT_RAG_MAX_INDEX_MESSAGES` and newest-first ordering, so a "full"
-rebuild indexes only the newest 2000 messages and replaces the old generation.
-Fix it with paged newest-first collection while keeping atomic generation swap.
-
-- `BOT_RAG_MAX_INDEX_MESSAGES` becomes the **page/batch ceiling**, not the
-  total rebuild ceiling. Keep its current value (2000) and update its comment
-  in `BOT_CONFIG.txt`.
-- Add `BOT_RAG_REBUILD_MAX_MESSAGES` (default `0` = no total cap) to
-  `SERVICE_SETTING_KEYS`, `service/config.py`, `BOT_CONFIG.txt` and docs. A
-  non-zero value is a safety ceiling; hitting it must be reported, never
-  silent.
-- Full rebuild respects `BOT_RAG_RETENTION_DAYS` (when non-zero, stop before
-  messages older than the cutoff) and the existing per-chat chunk/DB limits.
-- **Forum topics remain capped at the newest `TOPIC_READ_LIMIT` (500) messages
-  in this task.** Telethon/Telegram `messages.getReplies` pagination is
-  explicitly different from the chat feed (`core/collect.py` comments measure
-  a negative `add_offset` returning an empty page); no live API verification
-  is available here, so do not assume `max_id` can page older topic messages.
-  Keep the existing help/docs statement “topic is capped at the newest 500”.
-  Extending topic coverage beyond 500 requires a separate live-verified
-  change, not a guess in this task.
-- Rebuild staging must not keep the whole snapshot in memory: page rows are
-  written to a new generation-scoped staging table
-  (`rag_rebuild_messages`, PK `(owner_id, chat_id, generation, message_id)`,
-  same normalized columns as `rag_messages`, not in CSV backup) as pages
-  arrive; chunks/vectors still go into the new generation; `swap_rag_generation`
-  moves the staging rows into `rag_messages` and deletes old generation data in
-  one transaction, then removes staged rows. Failure/recovery discards the new
-  generation's staging rows. This bounds peak memory to a page + batch.
+- `service/rag_index.py:325-331` slices a page with `normalized[:remaining]`.
+  The collector returns each page sorted oldest-to-newest, so on the boundary
+  page the oldest messages are kept and newer messages are dropped, while
+  `last_message_id` advances to the newest raw id. The dropped messages can
+  never be fetched by a later incremental run.
+- `service/rag_index.py:341-346` sets `truncated=True` whenever
+  `total_messages >= rebuild_cap`, even when the history has exactly the cap
+  and nothing was dropped.
+- `service/rag_index.py:298-302` passes `limit=page_limit` for a forum topic.
+  With `BOT_RAG_MAX_INDEX_MESSAGES` configured below 500, the topic is cut
+  below the documented newest-500 cap without a truncation note.
+- `service/db_rag.py:291-295` selects chunks for
+  `prune_rag_oldest_chunks` without restricting to the active generation.
+  Pruning during a concurrent rebuild can delete staged chunks of the new
+  generation; `_prune_rag_orphan_messages` also computes its minimum over all
+  generations.
+- `service/rag_queue.py:78-101` limits DB-cap pruning to 64 rounds of at most
+  100 chunks. A large owner archive can remain above the cap while the
+  warning claims the owner has no chunks left or only non-RAG data remains.
 
 ### Implementation
 
-1. Extend `core/collect.py::collect_archive_messages` with an optional
-   `max_id` upper bound (exclusive) for the normal chat feed (pass through to
-   Telethon `iter_messages`), leaving default behavior identical for summaries
-   and existing tests. For forum topics keep the existing bounded
-   `forum_topic_messages(..., limit=TOPIC_READ_LIMIT)` read; if a paged loop
-   calls it again with `max_id`, it returns no more pages unless a future
-   live-verified change replaces it. Expose the existing
-   `_archive_text`/normalization as one public helper (e.g.
-   `archive_message_text`) reused by Task 6A; do not create a second
-   normalization path.
-2. Add `rag_rebuild_messages` to the schema with an idempotent migration and
-   cleanup triggers (chat delete/topic change delete it with the other RAG
-   tables). Add DB methods to append a page, discard a generation (including
-   staging rows), and let `swap_rag_generation` copy staging rows into
-   `rag_messages` atomically; preserve the existing `messages=` keyword for
-   callers/tests that supply an in-memory snapshot, but the rebuild path uses
-   staging.
-3. In `service/rag_index.py::run_index_job` rebuild branch:
-   - page newest-first with `max_id` starting at `None`, `limit=page_limit`,
-     `days=cfg.rag_retention_days or None`; forum-topic chats use the single
-     bounded newest-500 read;
-   - normalize each page with the existing excluded-user filter and write it
-     to staging; stop when a page is empty/shorter than the requested page,
-     when the retention cutoff is reached, or when `rag_rebuild_max_messages`
-     is hit;
-   - chunk/embed in existing `rag_index_batch_size` batches and store chunks
-     in the new generation exactly as now;
-   - cover duplicate message ids on page boundaries with upsert/ignore and
-     guard against a non-advancing `max_id` cursor;
-   - preserve atomic behavior: old active generation remains readable during
-     the build; any failure calls `discard_rag_generation` (chunks + staging)
-     and leaves old state untouched with `status='failed'`;
-   - report `pages`, `truncated`, `truncation_reason` in
-     `IndexOutcome.as_dict()` and a UI note when a configured cap was reached;
-   - define the progress contract explicitly instead of unspecified
-     “meaningful” updates: `_notify_progress` payload gains
-     `phase: "collect" | "index"`, `pages`, and keeps `done`, `total`,
-     `messages`, `chunks`; during collection `total=None`,
-     `done=pages_done`, `messages=collected_so_far`, `chunks=0`; during
-     indexing use the existing batch `done/total` semantics. Update the UI
-     callback in `service/ui_rag.py` to choose `rag.index_progress_collect`
-     when `phase == "collect"` (new ru/en key, e.g.
-     `"Индексация: собрано сообщений {messages}, страниц {pages}…"`) and
-     keep `rag.index_progress` for index batches; add
-     `rag.index_truncated` (ru/en, with the cap/reason wording) and render
-     tests for both payload shapes.
-4. Centralize post-rebuild limits: both admin UI rebuild and queue rebuild
-   call retention/per-chat cap enforcement after success (currently the queue
-   does it but the UI path does not). Keep `BOT_RAG_MAX_CHUNKS_PER_CHAT`
-   behavior; if it trims a full rebuild, surface coverage/cap in the UI note.
-5. Update help (`help.rag.text`), `README.md` and `docs/AlgDescription.md`:
-   rebuild covers available history for normal chats within retention and
-   caps; mention the configurable safety cap; keep the documented forum-topic
-   newest-500 cap; remove any misleading “newest 2000 only” wording.
+1. Fix the rebuild cap and truncation state:
+   - when a page exceeds `remaining`, keep the newest messages of that page
+     (for example `normalized[-remaining:]`) and record whether any rows were
+     actually dropped;
+   - set `truncated`/`truncation_reason` only when at least one message is
+     excluded or a following older page exists; do not report truncation
+     solely because `total_messages == rebuild_cap`;
+   - after hitting the cap, either probe one older page to determine whether
+     history remains or use an explicit `dropped_by_cap`/`has_older` flag;
+     test both exact-cap and over-cap histories;
+   - keep the cursor at the newest collected message id and ensure dropped
+     older messages are not silently reclassified as “not indexed”.
+2. Fix forum-topic rebuild semantics:
+   - always call the topic collector with `limit=TOPIC_READ_LIMIT` (500),
+     independent of `BOT_RAG_MAX_INDEX_MESSAGES`, or explicitly pass the
+     topic cap separately from the page cap;
+   - keep the existing newest-500 docs/help text; add a test with
+     `BOT_RAG_MAX_INDEX_MESSAGES=100` proving a topic still reads up to 500
+     messages and reports the cap only when actually truncated.
+3. Restrict DB-cap pruning to active generations:
+   - `prune_rag_oldest_chunks` must join `rag_chat_state` and delete only
+     chunks whose `generation == active_generation` for the owner (or for the
+     selected owner/chat); never delete chunks of an inactive/staged
+     generation;
+   - `_prune_rag_orphan_messages` must compute its message cutoff only from
+     active-generation chunks (and avoid deleting messages needed by a staged
+     rebuild);
+   - add a test with an active generation 1 and staged generation 2 for the
+     same owner/chat: pruning while the rebuild is staged leaves generation 2
+     chunks/messages intact.
+4. Fix DB-cap loop termination:
+   - loop while `size > max_bytes` and the owner still has active chunks,
+     pruning bounded batches (for example up to 100 chunks per batch) without
+     the hard 64-iteration ceiling; protect against no-progress loops;
+   - log the warning only when the owner has no chunks left or no further
+     progress is possible; include remaining size and reason in the log;
+   - test with a fake DB-size function / many chunks that pruning continues
+     past the old 6400-chunk ceiling and stops cleanly when the owner is empty.
+5. Add tests for rebuild cap boundary pages, exact-cap/no-truncation,
+   over-cap truncation, retention cutoff, topic cap with a small page limit,
+   and active-vs-staged pruning.
 
 ### Tests / acceptance
 
-- Fake collector supports `max_id` and returns 3 pages of messages: rebuild
-  indexes all pages, order is chronological, old active generation stays
-  readable until swap, final active generation has all messages/chunks, and
-  staging rows are removed after swap.
-- Page failure on page 2 discards the new generation (chunks, FTS and staging
-  rows), leaves active gen 1 and `status='failed'`, and a retry succeeds.
-- A large multi-page fixture proves only a page/batch, not the whole snapshot,
-  is held in memory at once (fake embedder/collector instrumentation).
-- `rag_rebuild_max_messages` stops at the cap and marks outcome truncated;
-  `rag_retention_days` stops collection at the cutoff.
-- Forum-topic rebuild test proves the existing newest-500 cap and help/doc
-  text stay consistent; no unverified topic pagination is promised.
-- Progress payload and i18n rendering test for collect and index phases plus
-  truncated note; incremental mode still reads only from `last_message_id` and
-  remains unchanged.
+- Boundary cap test proves newest messages survive and older ones are the only
+  ones omitted; exact cap does not set `truncated`.
+- Topic rebuild with a small page limit still uses the 500-message topic cap.
+- Two-owner/two-generation pruning test proves owner isolation and no deletion
+  of staged generation data.
+- Full suite green; no schema changes beyond existing RAG tables.
 
-## Task 4 — Owner-scoped pruning
+## Task 4 — Freshness sync and queue lifecycle fixes
+
+### Problems
+
+- `service/rag_sync.py:193-201` performs a full rebuild after an edit/delete
+  but does not call `enforce_chat_limits` or `enforce_db_limit` afterwards,
+  unlike the queue and admin UI paths.
+- `service/rag_sync.py:168-177, 208-210` increments `checked` before a busy
+  rebuild and leaves `last_sync_at` unchanged on `RagIndexBusy`. With the
+  default `BOT_RAG_SYNC_CHATS_PER_PASS=1`, a busy oldest chat is selected on
+  every pass and can permanently block all other due chats.
+- `service/rag_sync.py:188-196` checks hashes without calling `pause()`;
+  `service/rag_queue.py::stop` logs only `_pending/_current/_rerun`, so an
+  in-flight sync pass or rebuild is reported as `current=0`.
+- Before hash checks, sync does not verify reader membership; a non-member
+  chat accumulates failures/backoff instead of being handled explicitly.
+- `rag_message_hashes` compares every `rag_messages` row of a chat even for a
+  forum topic; the topic-snapshot invariant is not enforced or tested.
+- `retry_delay_seconds` computes `2 ** (failures - 1)` and can raise
+  `OverflowError` after enough failures.
 
 ### Implementation
 
-1. Change `service/db_rag.py::prune_rag_oldest_chunks` to require an
-   `owner_id` scope (keyword parameter; or keep a private helper for tests
-   only). Select only that owner's chunks ordered by `sent_to, id`; clean up
-   orphan `rag_messages` only for affected `(owner_id, chat_id)` pairs.
-   Never delete another owner's chunks in this path.
-2. Replace `service/rag_queue.py::_enforce_db_limit` with an explicit
-   owner-scoped design:
-   - signature `_enforce_db_limit(owner_id)` — remove the unused `chat_id`
-     argument; logging may include the current chat separately;
-   - remove the startup call that has no owner. At worker startup only log/alert
-     if the DB is above `BOT_RAG_DB_MAX_MB`; do not delete anything without an
-     owner context;
-   - after an owner's indexing work, loop in small bounded batches while the
-     DB file is above the cap: select/prune the oldest chunks of **that owner
-     only**, using that owner's chunk count (not the global
-     `count_rag_chunks()` drop formula), then recompute file size; stop when
-     the owner has no chunks or the size is under the cap; avoid deleting more
-     of the owner's archive than the estimated excess requires;
-   - if still over after this owner's chunks are exhausted, log a clear
-     warning (and optionally an ops alert with cooldown) and stop; do **not**
-     touch other owners or non-RAG tables;
-   - keep retention pruning (`prune_all_rag_archives(cutoff)`) date-based and
-     global by policy, because it applies the configured retention equally to
-     every archive; do not use it as disk-pressure eviction.
-3. Add/clarify comments and docs that archives are isolated per owner (see
-   the data-model clarification above) and that `BOT_RAG_DB_MAX_MB` is a
-   global safety cap, not a cross-owner deletion license. Note that the
-   DB-limit path calls `VACUUM`, which rewrites the SQLite file, so tests
-   assert logical rows/content, never file bytes.
+1. After a successful sync-triggered rebuild, call the same post-index limit
+   functions as the queue/UI (`enforce_chat_limits`, `enforce_db_limit`).
+   Avoid an import cycle by moving the shared limit helpers to a small module
+   or importing them locally; test that both limits run on a sync rebuild.
+2. Make busy handling non-blocking and bounded:
+   - do not count `RagIndexBusy` against `checked`/`BOT_RAG_SYNC_CHATS_PER_PASS`;
+   - do not stamp `last_sync_at` as a successful check, and do not increment
+     `sync_failures`;
+   - continue to the next due chat in the same pass; add a test with
+     `chats_per_pass=1`, first chat busy, second chat due -> second is checked;
+   - ensure repeated busy passes eventually inspect other due chats.
+3. Apply the low-priority pause everywhere:
+   - call `pause()` before each sync state and before each `get_messages`
+     batch inside `_chat_hashes_fresh`; pass `pause` into that helper;
+   - make `RagIndexQueue.stop()` also log the active sync/rebuild key from
+     `runner_state.index_in_flight` (ids/counts only) so the log never claims
+     there is no current work while a sync rebuild is cancelled.
+4. Add reader/membership handling:
+   - before hash fetching, resolve the chat/reader and check membership using
+     the same indexer rules; skip or record a specific failure without an
+     infinite retry loop for a chat the reader cannot access;
+   - keep `RagIndexBusy` separate from permanent failures.
+5. Enforce topic-snapshot hash comparison:
+   - add an optional `topic_id` filter to `rag_message_hashes` (or compare
+     only rows belonging to the stored topic snapshot);
+   - pass the current chat/topic state from sync; add a mixed-row test.
+6. Cap the retry backoff exponent (for example `min(failures - 1, 20)`) and
+   add a large-failure test proving no `OverflowError`.
+7. Add tests for all sync failure/busy/limit/pause/membership/topic paths.
 
 ### Tests / acceptance
 
-- Two owners have chunks; triggering the size cap while processing owner B
-  removes only B's oldest chunks in bounded batches; A's chunks, messages and
-  FTS matches are logically unchanged (row counts, ids, texts, hashes/FTS
-  queries), even though `VACUUM` may rewrite the file.
-- Worker startup with an over-cap DB deletes no chunks and logs the warning.
-- If B has no chunks while the DB is over cap, no deletion occurs and a
-  warning is logged; processing another chat never evicts A.
-- Drop estimation uses the current owner's chunk count, not the global count.
-  Retention cutoff still removes old chunks for both owners.
-- Existing chat cap `prune_rag_chat_max_chunks` remains owner/chat scoped.
+- Busy first chat does not prevent checking the next due chat.
+- Sync rebuild invokes both limit helpers.
+- Pause is invoked during hash checks and rebuild; stop log includes active
+  sync/rebuild work.
+- Large failure count returns the bounded interval without exception.
+- Existing sync tests remain green.
 
-## Task 6A — Archive freshness for edits and deletes
+## Task 5 — Billing diagnostics and Task 1 test gaps
 
-Implement pull-based eventual reconciliation; no live Telethon event hooks
-are required in this task. Document that it is periodic, not immediate, and
-that the admin rebuild button gives an immediate fresh snapshot.
+### Problems
+
+- `service/rag_query.py:366` writes `diagnostics["billed_messages"] =
+  len(sources)`, while charging uses
+  `service/rag_billing.py::billable_messages(outcome.sources)`. The values
+  normally match because `build_sources` deduplicates, but a malformed source
+  with `(chat_id, message_id) = (0, 0)` is counted differently by the two
+  paths.
+- Task 1 acceptance tests are incomplete: `rag.busy` is tested by a direct
+  handler call rather than router/dispatcher, no handler tests cover
+  `blocked` without top-up, refusal/no-evidence/provider error with zero
+  charge, `billing_failed` without footer, actual admin/`active` charges, or
+  the real UI/runner first-summary cap. Updated limits/top-up texts are not
+  tested.
 
 ### Implementation
 
-1. Add idempotent columns via migration in `Database.connect` (check
-   `PRAGMA table_info` before `ALTER TABLE`):
-   - `rag_chat_state.last_sync_at TEXT` — last successful check/attempt
-     completion or attempt timestamp as defined below;
-   - `rag_chat_state.sync_failures INTEGER NOT NULL DEFAULT 0`;
-   - `rag_chat_state.last_sync_error TEXT` (optional but useful for ops/UI,
-     never contains message text).
-   Do not add RAG tables to CSV backup.
-2. Add config keys to `SERVICE_SETTING_KEYS`, `Config`, `BOT_CONFIG.txt`:
-   - `BOT_RAG_SYNC_INTERVAL_HOURS=24` (`0` disables periodic checks);
-   - `BOT_RAG_SYNC_BATCH_MESSAGES=100` (Telegram `get_messages(ids=...)`
-     batch size);
-   - optionally `BOT_RAG_SYNC_CHATS_PER_PASS=1` to bound reader work.
-3. Define the due/retry policy explicitly:
-   - eligible rows: `enabled = 1`, `active_generation IS NOT NULL`, and
-     `status IN ('idle', 'failed')`; skip `status = 'indexing'` and stale
-     embedding profiles;
-   - initial/NULL policy: migration backfills `last_sync_at` from
-     `last_indexed_at` where available; the due predicate treats
-     `COALESCE(last_sync_at, last_indexed_at)` as the last check and, if both
-     are NULL, due immediately (rare; documented). New/rebuilt/incrementally
-     updated archives stamp `last_sync_at` with the successful index time so
-     rollout does not trigger every archive on the first pass;
-   - failure backoff: on a check/rebuild failure increment `sync_failures`,
-     set `last_sync_error`, stamp `last_sync_at` as the attempt time, and
-     retry no sooner than `min(interval, 15 minutes * 2^(failures-1))`; on a
-     successful no-change check or successful rebuild reset `sync_failures=0`,
-     clear `last_sync_error`, and stamp the success time. `RagIndexBusy` is
-     treated as “retry next pass” without incrementing the permanent failure
-     count (or with the same bounded backoff; specify and test one policy).
-4. New `service/rag_sync.py` (pure decision helpers + I/O orchestration):
-   - select due chats using the indexer's reader/pin/membership rules;
-   - load stored `(message_id, content_hash)` pairs for the owner/chat and
-     fetch the same ids from Telethon in batches (`get_messages(chat_id,
-     ids=...)`); missing message or a changed text hash means stale;
-   - **hash normalization is single-source:** expose/reuse the existing
-     collector text extraction (`core/collect.py::_archive_text`, exposed as
-     the public helper from Task 3) and `core/rag/chunking.py::message_content_hash`;
-     do not hash raw `message.text` differently. Add a round-trip test that an
-     unchanged message produces the identical stored hash and triggers no
-     rebuild;
-   - if nothing changed, update sync state and move on;
-   - if anything changed, request a full rebuild via the existing
-     `run_index_job(reindex=True)` (new Task 3 paged/staged rebuild) under the
-     same reader/index locks; on success stamp state; on `RagIndexBusy` retry
-     next pass; on failure apply the retry policy above;
-   - never log or persist message text; compare hashes only; handle
-     FloodWait/errors through the existing reader error policy;
-   - for forum topics compare only messages belonging to the topic snapshot;
-     keep the existing newest-500 topic cap visible in UI/help;
-   - record the accepted cost/risk: every detected edit/delete triggers a
-     full paged rebuild (correct and atomic, but expensive on large archives);
-     targeted chunk updates are a later optimization.
-5. Integrate with `RagIndexQueue` as a low-priority pass (after pending
-   incremental work, paused while summaries are in flight), or a separate
-   started task in `bot_service.py` sharing `runner_state.index_in_flight`
-   and reader locks. Update `get_messages` fake seams for tests.
-6. Update `help.rag.text` ru/en, `docs/AlgDescription.md` and `README.md`:
-   edits/deletes are picked up by a periodic hash check; before the next
-   check the snapshot can be stale; reindex now for an immediate refresh.
-   Correct the actual stale README limitation lines (edits/deletes and no
-   dialog memory) and remove the old “edits and deletes are not tracked”
-   wording once implemented.
+1. Use one billing-count helper for the pre-answer required count, the actual
+   charge, `diagnostics["billed_messages"]` and the footer count. Define what
+   happens to malformed sources once and test it; do not count `len(sources)`
+   and `billable_messages(sources)` independently.
+2. Add handler/router tests with fake Message/FSM/DB:
+   - a second message while the first question is running reaches the router
+     and receives `rag.busy`; state is cleared in `finally`;
+   - finite quota too low: zero model calls, `msg_used` unchanged, top-up
+     keyboard present only when payments are enabled;
+   - `blocked`: existing blocked text, never a top-up keyboard;
+   - refused/refused_uncited/no_evidence/provider error: zero charge and no
+     billed footer;
+   - DB charge failure: answer delivered, `billing_failed` set, no billed
+     footer;
+   - admin and `active` users: actual `add_messages_used` called for an
+     answered question.
+3. Add an integration-level onboarding test that calls the real
+   `_run_summary`/runner first-summary seam (or a faithful fake seam), not
+   only `first_run_cap`, and asserts UI and runner agree after archive
+   questions and after chat deletion.
+4. Add assertions for updated `help.limits.text` / `limit.text` ru/en texts.
 
 ### Tests / acceptance
 
-- Unchanged chat: one fake `get_messages` check, no rebuild, sync state
-  updated, stored hash built through the same normalization path matches.
-- Edited message or missing/deleted message: rebuild is requested and after
-  it the archive contains the new text / no deleted message; hashes checked
-  without logging text; a fake mismatch round-trip catches raw-vs-normalized
-  hashing bugs.
-- NULL/backfill policy: existing row with `last_indexed_at` waits one
-  interval; NULL/NULL is due immediately; failed sync applies bounded backoff
-  and resets on success; `indexing` rows are skipped; disabled/empty/stale
-  profiles are skipped; `interval_hours=0` disables the pass; busy reader
-  retries later.
-- Full-rebuild cost path is covered by a fake failure test (old archive stays
-  readable, status/error recorded, retry later works).
+- All new handler/router tests pass without network or live Telegram.
+- Billing count is consistent across pre-check, charge, diagnostics and footer.
+- No behavior change for `tools/rag_eval.py` calls without billing callbacks.
 
-## Task 6B — Bounded conversation memory
+## Task 6 — Configuration bootstrap single load and env-file order
 
-### Scope and privacy
+### Problems
 
-Keep a small in-memory conversation history (no new disk table, no raw
-question/answer persistence across restarts), bounded by turns and TTL.
-This matches the existing `MemoryStorage` UI lifecycle and avoids storing
-questions in backups. Previous turns are context only; every factual claim
-in the new answer must still be supported by fresh retrieved sources.
+- `service/bootstrap.py::build_runtime` calls `main.new_core()` (which loads
+  `MODEL_CONFIG.txt` via `load_model_config`) and then `main.validate_config()`
+  opens the same file again when no `*_MODEL` variable is in the environment.
+- `bot_service.py` now imports `main` and `service.*` before `build_runtime()`
+  loads the env file. Module-level constants such as
+  `service.config.CONFIG_FILE` (`CHATSUM_BOT_CONFIG`) and `main.ENV_FILE`
+  (`CHATSUM_ENV_FILE`) are therefore captured before a value present only in
+  `/etc/chatsum/chatsum.env` is loaded.
 
 ### Implementation
 
-1. Add `rag_chat_state.archive_uid TEXT` by an idempotent migration: a new
-   random/unique token generated whenever the archive is created/recreated,
-   fully rebuilt, or its chat topic changes/clears. The row is deleted on
-   archive/chat/user deletion; a subsequent recreation gets a new UID. The
-   dialog store key includes `(owner_id, chat_id, archive_uid)` and is
-   validated against current DB state on every question, so stale history is
-   ignored after chat deletion, topic change/clear, user deletion, archive
-   recreation or full rebuild even if the in-memory entry has not expired.
-   Map explicit DB/UI invalidation points as well: UI archive delete,
-   `delete_chat`, `delete_user`, `delete_rag_owner`, topic update trigger
-   path, full rebuild. An incremental refresh keeps the same UID and keeps
-   history (documented).
-2. Add `service/rag_dialog.py` with a small injectable `RagDialogStore`:
-   - bounded per-key deque of last `N` turns (`question`, `answer`,
-     `created_at`), TTL e.g. 30 minutes, max entries bounded to avoid
-     unbounded memory; injectable clock for tests;
-   - `get(key, now)`, `append(key, question, answer, now)`, `clear(key)`,
-     `clear_owner(owner_id)` / `clear_chat(owner, chat)` helpers;
-   - optional config keys `BOT_RAG_DIALOG_TURNS=5`,
-     `BOT_RAG_DIALOG_TTL_MIN=30` (0 turns disables memory).
-3. Extend `service/rag_query.py::ask_archive` with optional
-   `conversation=None` and `search_query=None` arguments:
-   - use `search_query` (built from the current question plus recent user
-     questions, length-capped) for retrieval; keep the displayed question
-     unchanged;
-   - pass `conversation` into `core/rag/answer.py::build_request_messages`.
-     **Citation format is explicit:** current sources alone are numbered
-     `S1..Sn`; before passing prior answers as history, strip all `[S#]`
-     markers from them (for example, `правило [S1]` becomes `правило`) or
-     relabel them with a form that cannot be parsed as a current citation;
-     choose stripping and state it in the prompt. Prior answers are marked as
-     conversation context, not evidence. Validation only accepts current
-     `[S#]` markers.
-   - keep default arguments unchanged for eval/tools.
-4. Update `RAG_PROMPT.txt` and `_DEFAULT_RAG_PROMPT`/prompt tests: allow
-   follow-ups using conversation context, require citations only from current
-   evidence, refuse when current evidence is insufficient; update restart
-   loading expectations if the prompt text changes.
-5. In `ui_rag.py`, obtain/inject the dialog store via `UiState` (constructed
-   in `service/ui.py`/`bot_service.py`), load history for the selected chat
-   and current `archive_uid`, build `search_query`, pass it to
-   `ask_archive`, append only `answered` turns, and clear/invalidate history
-   in the paths defined above; config `BOT_RAG_DIALOG_TURNS=0` disables it.
-   Keep archive questions' billing count based on fresh sources.
-6. Update help texts ru/en and docs: bot remembers the last N questions in
-   the current chat for TTL minutes; context is sent to the provider with the
-   new question; restart/new archive/topic change/delete clears it; mention
-   the per-chat UI and remove “no dialog memory”.
+1. Make model configuration load once:
+   - extend `main.validate_config` with an optional already-loaded core/model
+     parameter (for example `core=None` or `loaded_model=...`), while keeping
+     `validate_config(env=None, model_config_file=None)` compatible for tools
+     and tests;
+   - in `build_runtime`, build `core = main.new_core(model_config_file=...)`
+     once and pass that core/loaded model into `validate_config`, so
+     `MODEL_CONFIG.txt` is opened once in production-like env;
+   - add a test that counts actual file opens (not only
+     `load_model_config` calls) with an env lacking `GEMINI_MODEL`.
+2. Fix env-file load order:
+   - load the secrets/env file before importing `main` and `service.*` in
+     `bot_service.py` (for example a tiny bootstrap loader imported/called
+     before those imports, or restore an early `load_dotenv` call);
+   - avoid import-time capture of overridable paths: resolve
+     `CHATSUM_BOT_CONFIG` / `CHATSUM_ENV_FILE` lazily at call time or refresh
+     after env loading, while preserving defaults and precedence;
+   - add a subprocess or reload test with a temporary env file setting
+     `CHATSUM_BOT_CONFIG` and verify `Config.from_env` sees it.
+3. Keep `Config.from_env`, `main.new_core()` with no arguments and
+   `main.load_env_config` as compatibility seams; do not merge `CoreConfig`
+   and `Config`, do not change defaults or `BOT_CONFIG.txt` precedence.
 
 ### Tests / acceptance
 
-- Store tests: TTL expiry, max turns, owner/chat/UID isolation, clear,
-  disabled; archive UID change ignores old history.
-- Prompt build test: previous turns appear without `[S#]` markers (or with
-  unambiguous non-current labels), current sources remain S1..Sn, prompt says
-  previous turns are not evidence; a prior answer containing `[S1]` plus a new
-  source S1 cannot be confused with a current citation.
-- `ask_archive` uses the merged search query for embedding/retrieval but
-  returns/validates citations only from current sources; default calls are
-  unchanged.
-- Invalidation tests: UI archive delete, chat delete, topic change/clear,
-  user delete and full rebuild make old history unusable; incremental refresh
-  keeps it; config disable ignores it.
+- `test_config_bootstrap` proves one model-file read, one builder call, one
+  validation report, and preserved compatibility seams.
+- Env-file ordering test passes; no secret values are printed.
+- Existing config/default/redaction/`/model` tests remain green.
 
-## Task 7 — Queue coalescing during an active job
+## Task 7 — Legal, help and documentation corrections
+
+### Problems
+
+- `TERMS.txt:33` says raw texts are stored “в отдельной локальной базе”, but
+  RAG tables are in the same `bot_service.db`; it also omits that recent
+  dialog turns are sent to the chat-model provider.
+- `help.rag.text` ru/en says indexing is an explicit action and only chosen
+  chats enter the archive, and names a non-existent button
+  “Индексировать для поиска”. Actual behavior creates/updates the archive
+  automatically after a successful summary when RAG is enabled; the UI button
+  is “Пересобрать архив”.
+- `help.limits.text` and `limit.text` ru/en still describe charging only for
+  a successful summary and do not mention the shared balance with archive
+  questions.
+- `docs/AlgDescription.md` still says `rag_chat_state` is explicit opt-in.
+- `README.md` says the model receives only numbered fragments (ignoring
+  dialog context), has a stale “206 groups” count, dead links to the deleted
+  `docs/RAG_implementation_report (retrieval-only).md`, and does not mention
+  `BOT_RAG_REBUILD_MAX_MESSAGES`.
+- `docs/backup.md` omits `rag_rebuild_messages` from the excluded RAG table
+  list and does not mention `users.has_summary`.
+- `docs/chat_select.md` still calls `docs/plan.md` an empty placeholder.
+- `rag.index_start` and `rag.index_reindex` use the same label, although the
+  first is a first build and the second is a rebuild.
 
 ### Implementation
 
-1. In `service/rag_queue.py::RagIndexQueue`:
-   - keep `_pending_set` for waiting jobs; add `_rerun` set for keys whose
-     `enqueue` arrives while `_current == key`;
-   - `enqueue(owner, chat)`: if key is pending or equals `_current`, add to
-     the appropriate coalescing set and return `False` without appending a
-     second queue entry;
-   - in the worker `finally`, after clearing `_current`, if the key is in
-     `_rerun`, discard it and enqueue once more (this preserves messages that
-     arrived while the current incremental job was running);
-   - ensure the existing “batch hit `rag_max_index_messages` -> re-enqueue”
-     path still produces one follow-up run, not an infinite loop.
-2. Make shutdown behavior explicit and honest: the queue is in-memory only
-   and `stop()` cancels the worker, so pending/rerun keys are not durable.
-   On `stop()` (and before cancellation) log count and `(owner_id, chat_id)`
-   keys for pending, current and rerun work with `ev(...)`; do not claim a
-   drain. Task 2 recovery handles only `rag_chat_state.status='indexing'`
-   rows, not queued keys; a chat whose pending refresh was dropped is refreshed
-   by the next summary or admin rebuild. Document this limitation in the task
-   summary/help if needed; do not silently lose it.
+1. Correct `TERMS.txt` sections 2/3/7:
+   - state that raw indexed texts live in the service's local database in
+     dedicated RAG tables, isolated per owner, pruned by retention and
+     excluded from CSV backup;
+   - state that a question, retrieved fragments and bounded recent dialog
+     turns are sent to the chat-model provider;
+   - describe automatic archive creation when RAG is enabled (or accurately
+     describe what the code does), without hard-coding a Stars rate.
+2. Update ru/en help and UI strings:
+   - `help.rag.text`: remove the explicit-opt-in claim; explain that when RAG
+     is enabled a successful summary queues the chat archive automatically;
+     keep the admin rebuild/delete explanation and newest-500 topic cap;
+   - replace the non-existent button name with the actual label; make
+     `rag.index_start` say “Индексировать” / “Index” and keep
+     `rag.index_reindex` as “Пересобрать” / “Rebuild”;
+   - update `help.limits.text`, `limit.text` and related top-up strings in
+     both languages to mention the shared balance for summaries and archive
+     answers.
+3. Update `docs/AlgDescription.md` (automatic archive lifecycle, not explicit
+   opt-in), `README.md` (dialog context, test count, cap name, links),
+   `docs/backup.md` (RAG staging table, `has_summary`) and
+   `docs/chat_select.md` (remove stale placeholder claim).
+4. Resolve README links against the actual files in the tree; do not point to
+   a deleted path. If a report was intentionally removed, remove the dead
+   reference and explain it in the same change.
+5. Add tests asserting the corrected wording in ru/en and `TERMS.txt` (no
+   “отдельной локальной базе”, no “явное действие”, no stale “only summary”
+   limit claim, provider transfer includes recent turns).
 
 ### Tests / acceptance
 
-- `enqueue` during `_current` returns False, stores one rerun flag, and after
-  the job completes exactly one additional job runs; duplicate calls during
-  the current job still produce one rerun.
-- A new message produced during the current job is picked up by the rerun.
-- Stop/cancel test: pending/current/rerun keys are logged (IDs/count only) and
-  no false “drained” claim is made; Task 2 recovery test proves only
-  `indexing` rows are reset.
-- Waiting coalescing and existing queue tests remain valid; update/add
-  `test_rag_queue`.
+- Help/terms/docs tests pass; no user-facing claim contradicts the actual
+  automatic archive lifecycle, storage location or shared billing balance.
+- README has no dead links and the documented test count matches the suite.
 
-## Task 8 — Russian FTS prefix matching (bounded, not a stemmer)
+## Task 8 — Remaining UI split boundary and `main` seam
+
+### Problems
+
+- `service/ui.py` still contains large cohesive handler groups: Guest Mode
+  (~240 lines), inline queries (~105), link handling (~75), plus
+  onboarding/menu/help. Task 10 required extracting all substantial groups or
+  reporting with a reason which group is deliberately left; the report only
+  listed the leftovers.
+- `core/run_summary.py` imports `_emit`/`_emit_file` directly, so patching
+  `main._emit`/`main._emit_file` does not affect calls through `run_summary`.
 
 ### Implementation
 
-1. Add a deterministic query-term normalization helper in
-   `core/rag/retrieval.py` (no dependency):
-   - for Cyrillic word tokens of length >= 5, strip the longest matching
-     Russian inflectional suffix from an explicit frozen ordered list
-     (`иями, ями, ами, ого, его, ому, ему, ыми, ими, ая, яя, ое, ее, ые, ие,
-     ую, юю, ой, ей, ый, ий, ах, ях, ов, ев, ам, ям, ом, ем, ью, ия, ие,
-     а, я, о, е, ы, и, у, ю, ь`), requiring the remaining prefix length >= 4;
-     tokens shorter than 5 or non-Cyrillic tokens are not truncated;
-   - examples that must be tests: `сообщения` -> `сообщени` and `сообщение`
-     -> `сообщени` (both match), `релизы` -> `релиз` and `релиз` stays
-     `релиз` (both match), `описание`/`описания` -> `описани`, short `идея`
-     and `дела` are not over-truncated.
-   - This is a documented heuristic, **not** a full Russian stemmer; record
-     its limitations in the task summary.
-2. Use FTS5's built-in prefix capability, still no new dependency:
-   - change `rag_chunks_fts` DDL in `service/db_schema.py` to
-     `USING fts5(text, prefix='2 3 4 5 6 7 8', tokenize='unicode61')`
-     (lengths aligned with typical truncated prefixes; longer prefixes remain
-     valid FTS5 queries without a dedicated prefix index — document this);
-   - add an idempotent migration in `Database.connect`/backup restore: detect
-     an existing FTS table created without `prefix=` (inspect
-     `sqlite_master.sql`), drop/recreate it with the new DDL, rebuild its rows
-     from `rag_chunks.text` (and preserve cleanup triggers), inside a
-     transaction; test both fresh DB and old-schema DB;
-   - in `core/rag/retrieval.py::build_fts_query`, emit `"<prefix>"*` queries
-     for terms whose normalized prefix length >= 3, exact quoted terms for
-     shorter tokens, preserving sanitization, `OR` semantics and term limit.
-   - **Do not change `tools/rag_eval_build.py::build_fts_and_query`.**
-     Its `AND`/stopword semantics are deliberately different for benchmark
-     absence checks; aligning it would change synthetic data/absence
-     guarantees. Leave the frozen dataset/manifest untouched and add a
-     regression assertion that its output/hash is unchanged.
-3. Retrieval quality check (diagnostic only, not a gate change): on a private
-   copy of the DB with the existing frozen dataset (if available in the run
-   directory), run `tools/rag_eval.py --retrieval-only` before and after the
-   FTS/query change and record recall@10, MRR and context_recall deltas in the
-   task summary. Do not change thresholds, dataset or manifest hashes. If the
-   frozen dataset/DB copy is unavailable in the execution environment, record
-   “not measured” rather than claiming improvement; unit tests below are
-   still mandatory.
+1. Either extract the remaining substantial groups or explicitly justify each
+   retained group in `docs/report.md`/`docs/AlgDescription.md`:
+   - preferred: move Guest Mode handlers to `service/ui_guest.py`, inline
+     query handling into existing `service/ui_inline.py` (or a dedicated
+     module), and link handling into a cohesive module;
+   - keep onboarding/menu/help/router composition in `service/ui.py` only if
+     documented as the intentional navigation boundary and its handlers stay
+     thin;
+   - use `register_*_handlers(router, ...)` with explicit dependencies, do not
+     duplicate callback routes, preserve public names and `_ui_source` tests.
+2. Fix the `main` seam:
+   - route `_emit`/`_emit_file` through `_seam` in `core/run_summary.py` or
+     provide forwarding hooks so existing `main.*` monkeypatches affect
+     `run_summary` calls;
+   - add a test patching `main._emit` and `main._emit_file` and verifying the
+     patched callable is used.
+3. Keep behavior identical; run the full suite after each extraction.
 
 ### Tests / acceptance
 
-- SQLite FTS5 test on `сообщение`/`сообщения`: both queries built from either
-  inflected word match both documents via the truncation helper; `релиз` and
-  `релизы` likewise; short/non-Cyrillic tokens stay exact; query sanitization
-  cannot inject operators.
-- Migration test: old `rag_chunks_fts` without prefix is rebuilt and existing
-  chunks remain searchable; running migration twice is safe.
-- Frozen benchmark helper output/dataset hash regression check passes; no
-  change to `tools/rag_eval_build.py`; no Python dependency changes.
-- Existing retrieval tests keep passing; before/after retrieval-only delta is
-  recorded or explicitly marked “not measured” with reason.
+- Old public names and routes remain available; no duplicate callback routes.
+- Any group left in `service/ui.py` has an explicit reason in the report.
+- `main._emit`/`main._emit_file` seam test passes; full suite green.
 
-## Task 9 — Vector ranking without per-row Python scan overhead
+## Task 9 — Test quality and verification gaps
+
+### Problems
+
+- `tests/test_bot_service.py:25243-25250` ends a prompt test with `or True`,
+  so it always passes and checks neither `RAG_PROMPT.txt` nor
+  `_DEFAULT_RAG_PROMPT`.
+- Task 1 handler/router and admin/active charge coverage is missing (see
+  Task 5).
+- There is no test that the FTS migration is not rerun, no sync forum-topic
+  test, no UI dialog-memory clear test for chat/user/topic deletion, and no
+  rebuild cap boundary-page test.
+- `docs/report.md` records a vector-branch p95 increase
+  (`0.201 -> 0.216 s`), while Task 9 acceptance says p95 must not regress;
+  this is a verification gap, not a reason to change thresholds.
 
 ### Implementation
 
-Keep exact cosine ranking; do not add FAISS/sqlite-vec/hnswlib. The scan is
-bounded per query by the selected chats (`BOT_RAG_MAX_CHUNKS_PER_CHAT=1500`
-per chat) and globally by the DB cap; `ask_archive` can query multiple chats
-when `chat_ids=None` or a multi-chat filter is used, so do not claim the
-candidate count is always <= 1500. Optimize the implementation rather than
-changing the algorithm:
-
-1. Add a DB query for vector scoring that selects only `id`, `chat_id` and
-   `embedding` (not `c.*` text/message_ids blobs), scoped by owner/chats/
-   active generation/model/fingerprint/chunker as today.
-2. Add a pure vectorized ranker in `core/rag/retrieval.py` (or a helper) that:
-   - preserves the old `rank_vectors` skip semantics for malformed rows: wrong
-     dimension, non-finite values and zero norm are skipped, not allowed to
-     fail the whole query; validate/mask rows before or while building the
-     matrix (one validation/masking pass is allowed; the elimination target is
-     the per-row Python cosine/frombuffer scoring loop, not validation);
-   - groups rows by expected dimension and unpacks valid embeddings into one
-     contiguous `float32` matrix with numpy; normalizes defensively and
-     computes `matrix @ query`, selecting top-k with deterministic tie/order
-     semantics matching the old `rank_vectors` (descending score, then id
-     ascending);
-   - returns ids/scores; **before** `reciprocal_rank_fusion`,
-     `dedupe_overlapping`, `diversify_by_chat` and context expansion, load
-     full chunk rows for all top-`BOT_RAG_VECTOR_TOP` vector candidates (and
-     lexical candidates as today) via an owner-scoped batched
-     `rag_chunks_by_ids` query into `rows_by_id`. Do not wait until the final
-     selected chunks: dedupe needs `message_ids` and context needs
-     `first_message_id`/`last_message_id`/`chat_id`.
-3. Keep a compatibility wrapper for `rank_vectors` used by tests; keep
-   `AskOutcome` diagnostics (`vector_candidates`,
-   `vector_candidates_kept`) unchanged.
-4. Add a synthetic benchmark/check in tests (e.g. 1500 vectors) confirming
-   identical ordering to the reference implementation and a generous latency
-   smoke check; do not make CI flaky with a tight wall-clock assertion.
+1. Replace the vacuous prompt assertion with checks of the actual loaded
+   `RAG_PROMPT.txt` and `_DEFAULT_RAG_PROMPT`: current-evidence citation
+   requirement, previous-turns context-only wording, refusal when evidence is
+   insufficient, and no stale claim that previous turns are evidence.
+2. Add the regression tests specified in Tasks 1–8:
+   - `has_summary` backup/restore and delete-chat agreement;
+   - FTS migration no-rebuild on repeated connect/restore;
+   - rebuild cap boundary/exact/over-cap, topic 500 cap, active-generation
+     pruning;
+   - sync busy/limits/pause/membership/topic/backoff;
+   - dialog memory clearing and stale-UID isolation;
+   - bootstrap one-file-read and env-file order;
+   - UI/router billing and busy cases.
+3. Re-run the Task 9 latency check with a fixed harness and record p95 for
+   lexical/vector/hybrid before and after. If vector p95 still regresses
+   beyond measurement noise, report it explicitly as an owner decision item
+   rather than silently changing the acceptance threshold.
+4. Keep the frozen benchmark helper `tools/rag_eval_build.py` and its output
+   hash regression check untouched.
 
 ### Tests / acceptance
 
-- Vectorized ranking equals the old implementation on random vectors,
-  zero vectors, bad dimensions, non-finite values, and score ties.
-- `ask_archive` returns the same selected chunks/order on a fixture corpus,
-  including dedupe overlap and context-window expansion results; full rows are
-  loaded for top-k candidates before dedupe/diversify (assert no missing
-  `message_ids`/context fields).
-- Retrieval latency p95 does not regress and vector SQL no longer transfers
-  chunk text; no new packages or lock changes.
+- No test contains a tautological assertion such as `or True`.
+- Every new behavior has a failing test before the fix and a passing test
+  after it.
+- Full suite `./venv/bin/python -m pytest -q tests/test_bot_service.py` green;
+  `py_compile` clean on all changed files.
+- Latency/p95 result is recorded honestly; no thresholds or dataset changed.
 
-## Task 10 — Split the remaining monoliths
+## Task 10 — Repository hygiene and report truthfulness
 
-This is a behavior-preserving refactor. Do it in small mechanical commits/
-steps, run the full suite after each extraction, and never mix logic changes.
+### Problems
 
-1. **`main.py`** (currently ~2200 lines): keep `main.py` as the public façade;
-   extract cohesive implementation modules under `core/`:
-   - run/config bootstrap helpers that are not config readers remain thin
-     wrappers;
-   - chunk analysis and summary creation (`_analyze_chunk`, `create_summary`,
-     `run_analysis*`) into e.g. `core/run_summary.py`;
-   - keep every name imported by `bot_service.py`, tools and tests re-exported
-     from `main.py`. Audit monkeypatched `main.*` seams in tests and patch the
-     owning module or preserve a forwarding hook; do not break test seams.
-2. **`service/ui.py`** (currently ~5900 lines): keep `build_router`, shared
-   state and main menu wiring; extract **all** substantial cohesive handler
-   groups, not only three:
-   - `service/ui_summary_run.py` — summary period/send/run/cancel/hold and
-     publish/share handlers (~lines 1861–2468 as currently grouped);
-   - `service/ui_filters_settings.py` — filters, chat settings, delivery and
-     period/settings screens (~lines 2704–3029);
-   - `service/ui_schedules.py` — schedule creation/edit/limit handlers
-     (`sch*`/`chatsch*`, ~lines 3029–3944);
-   - `service/ui_admin_panel.py` — admin panel, users, grants, model panel
-     and admin callbacks (`adm:*`, ~lines 3944–5849);
-   - `service/ui_limits.py` — limits, Stars top-up, payments, invite/profile
-     support screens;
-   - `service/ui_history.py` — history/chat list navigation handlers;
-   - keep `register_*_handler` functions taking explicit dependencies; do not
-     duplicate callback routes; preserve `MENU_COMMANDS` and public imports.
-     The target is that `service/ui.py` is router composition/navigation and
-     shared state, not the owner of the admin/schedule/publish/filter groups;
-     report any group deliberately left behind and why.
-3. **`service/outreach.py`** (currently ~4200 lines): split by existing
-   logical groups and keep `service/outreach.py` as a re-export façade for
-   callers/tests:
-   - `outreach_plan.py` — plan file sync, manual reports/CSV;
-   - `outreach_probe.py` — probes, rescans, gate/verify notices;
-   - `outreach_joins.py` — join/leave/presence/account pacing;
-   - `outreach_dispatch.py` — campaign tick, target dispatch, report rows.
-4. Update imports and tests; verify no public function/constant disappears
-   from the old module paths (re-export if moved). Keep line-level behavior
-   identical; do not reformat whole files.
-
-### Tests / acceptance
-
-- Full suite green after each module extraction; no changed log messages,
-  callback data, config or user texts.
-- `git diff --check` clean; import smoke checks for old module paths.
-- If a file split would require risky behavior changes, leave a clear
-  remaining-boundary note rather than forcing it.
-
-## Task 11 — One configuration bootstrap and shared parser layer
+- `core/run_summary.py` has 107 lines with trailing whitespace; `git show
+  --check 63e1c32` fails while `docs/report.md` says `git diff --check` was
+  clean.
+- Commit `63e1c32` includes files the report itself calls pre-existing and
+  unrelated: personal `backup/*`, `outreach/plan.json`, full changes to
+  `docs/plan.md`/`docs/audit.md`, and deletion of the old implementation
+  report.
+- `docs/report.md` says nothing was committed and that `docs/audit.md` only
+  had whitespace cleanup, which does not match the commit contents.
+- The live process is still running code from before the commit; migrations
+  have not been applied to production.
 
 ### Implementation
 
-Do not merge the two dataclasses into one: `CoreConfig` must remain usable by
-core tools/tests without the service layer, and `Config` carries service/UI
-settings. Fix the duplicate parsing/validation instead.
-
-1. Add a shared pure parser module (e.g. `core/config_parse.py` imported by
-   both layers) with explicit **two error modes**, preserving current behavior:
-   - strict helpers (`parse_int`, `parse_float`, `parse_bool`) raise
-     `ValueError` with the key name, matching `service/config.py`'s current
-     `_int_env`/`_float_env`/`_bool_env` behavior;
-   - lenient helpers return `None` on missing/invalid input, matching
-     `core/config.py`'s current `_int_env` and `main.validate_config` reporting
-     path; add unit tests for both modes and error messages.
-   Replace only the actual duplicated helpers (`core/config.py` has `_int_env`
-   only; `service/config.py` has int/float/bool) and keep their error
-   behavior identical.
-2. Add one runtime bootstrap module `service/bootstrap.py` with
-   `build_runtime(env=None, settings_file=None, model_config_file=None)`
-   that:
-   - loads the environment/secrets file once at the entry point;
-   - builds `Config` via `Config.from_env` and builds the core via a new
-     optional `main.new_core(model_config_file=None)` parameter (default
-     `MODEL_CONFIG_FILE`), so `build_runtime` passes `model_config_file` and
-     `MODEL_CONFIG.txt` is loaded **once**;
-   - runs both validations through one report path and returns `(cfg, core)`;
-   - is used by `bot_service.py`; keep `Config.from_env`,
-     `main.new_core()` with no argument, `main.load_env_config` as
-     compatibility seams for tests/tools.
-3. Define explicit key registries instead of assuming parsing tables exist:
-   - add `CORE_ENV_KEYS` (the env names read by `build_core_config` and
-     `main.validate_config`) in `core/config.py`/`core/config_schema` and
-     `SERVICE_ENV_KEYS` in `service/config.py` (secrets + env fallback names
-     read by `Config.from_env`), plus existing `SERVICE_SETTING_KEYS` for
-     `BOT_CONFIG.txt` and a `MODEL_CONFIG_KEYS` set where model config is
-     loaded; keep reads driven by the same registries or assert parity in
-     tests;
-   - test that `CORE_ENV_KEYS` and `SERVICE_ENV_KEYS` are disjoint, that
-     every `BOT_CONFIG.txt` key is in `SERVICE_SETTING_KEYS`, that
-     `MODEL_CONFIG` keys have one owner, and that `main.validate_config` uses
-     the core registry. Document the two-view architecture in
-     `docs/AlgDescription.md` and `BOT_CONFIG.txt` comments (no new config
-     file format).
-4. Do not change defaults or precedence: `BOT_CONFIG.txt` remains the source
-   for service settings, `MODEL_CONFIG.txt` for model/RAG embedding profile,
-   secrets stay in env/secrets file.
+1. Fix whitespace and verify checks over all changed files, including newly
+   created files:
+   - remove trailing whitespace from `core/run_summary.py` (and any new
+     files added by this plan);
+   - run `git diff --check` and, after staging or committing, `git show
+     --check`; treat both as mandatory gates.
+2. Prepare future commits with only implementation files:
+   - do not stage `backup/*`, personal snapshots, generated
+     `outreach/plan.json`, or owner-only edits to `docs/audit.md`;
+   - decide with the owner whether generated `outreach/plan.json` should be
+     ignored by git or kept tracked; do not silently delete user data;
+   - do not rewrite commit `63e1c32` without explicit owner approval; if
+     cleanup is requested, use a separate revert/cleanup commit and document
+     it.
+3. Correct `docs/report.md` (or replace it with an accurate report):
+   - record actual test counts, warnings, `git show --check` status, changed
+     files and deferred/owner-decision items;
+   - remove claims that are not true after the fixes;
+   - explicitly state that production migrations require a service restart.
+4. Before handoff, run a fresh copy-of-production migration check and record
+   the result; keep `/tmp/opencode` artifacts out of git.
 
 ### Tests / acceptance
 
-- Config tests pass for defaults, env overrides, `BOT_CONFIG.txt` precedence,
-  redaction, and `/model` preservation of RAG keys.
-- Shared parser tests cover strict/lenient semantics and preserve exact
-  current error behavior.
-- Key ownership test uses the explicit registries and passes; startup
-  bootstrap test proves `build_runtime` loads `MODEL_CONFIG.txt` once, calls
-  both builders once and reports validation errors once; `main.new_core()`
-  compatibility still works.
-
-## Task 12 — Explicit SQLite busy timeout
-
-The audit claim “there is no busy_timeout” was overstated: in this
-environment `aiosqlite 0.22.1`/`sqlite3` already defaults to `timeout=5.0`
-and a fresh connection reports `PRAGMA busy_timeout = 5000`. Make the policy
-explicit and testable anyway:
-
-1. Add a shared constant in `service/db_common.py` (or `service/db.py` if no
-   cycle; e.g. `SQLITE_BUSY_TIMEOUT_MS = 10000`) and execute
-   `PRAGMA busy_timeout = <value>` immediately after `aiosqlite.connect()`,
-   before schema/migrations; keep WAL and `synchronous=NORMAL` as they are.
-2. Align the actual SQLite connections, not an invented “copy probe”:
-   - `service/backup.py::_connect_read` currently uses `timeout=10` for both
-     read-only and fallback export connections — use the shared constant or
-     explicitly document why export keeps 10 s while restore uses the policy;
-   - `service/backup.py::restore` currently calls
-     `sqlite3.connect(db_path)` with the 5 s default — pass the shared
-     constant/timeout and set `PRAGMA busy_timeout` to match;
-   - CLI writers that open the same DB — `tools/ops_send.py`,
-     `tools/post_ops.py`, `tools/create_ops_topics.py` currently hard-code
-     `timeout=5.0` and `PRAGMA busy_timeout=5000` — import the shared
-     constant or explicitly align them to the same value; add a check so the
-     values cannot drift silently.
-3. Update the DB comment in `service/db_schema.py`/`docs/AlgDescription.md`
-   with the chosen value and why (background RAG queue + UI writers share
-   one SQLite file).
-
-### Tests / acceptance
-
-- New check: a connected `Database` reports the configured
-  `PRAGMA busy_timeout`; backup export/restore connections use the shared
-  policy; CLI writer constants match the documented policy; backup tests pass.
-- No schema change, no data migration.
+- `git diff --check` and `git show --check` on the final commit are clean.
+- Commit contains no unrelated backup/generated/owner files.
+- Report matches the actual checks and files; full suite remains green.
 
 ## Execution order and handoff checklist
 
-1. Task 1 (billing/help) — highest user/cost risk; test with both finite
-   quota and admin.
-2. Task 2 (startup recovery) — small and independent.
-3. Task 4 (owner-scoped pruning) — small, do together with the Task 2 SQL
-   tests.
-4. Task 3 (paged full rebuild) — enables Task 6A; keep old generation atomic.
-5. Task 7 (queue coalescing), Task 8 (FTS prefix), Task 9 (vectorized
-   ranking), Task 12 (busy timeout) — independent hardening.
-6. Task 6A (freshness sync) then Task 6B (dialog memory) — depend on Task 3
-   for rebuild and Task 7 for queue serialization.
-7. Task 11 (bootstrap/parsers), then Task 10 (monolith splits) — refactors
-   last, with full suite after every extraction.
+1. Task 2 (FTS migration) and Task 1 (`has_summary`) first — data integrity
+   and startup cost.
+2. Task 3 (rebuild/pruning) and Task 4 (sync/queue).
+3. Task 5 (billing diagnostics/tests), Task 6 (bootstrap/env order).
+4. Task 7 (texts/docs), Task 8 (UI split/seam).
+5. Task 9 (test gaps/latency) and Task 10 (hygiene/report) last, before
+   handoff.
 
-Before handoff, the implementing agent must:
+Before handoff the implementing agent must:
 
-- run `./venv/bin/python -m pytest -q tests/test_bot_service.py` and report
-  the exact pass count/warnings;
-- run `./venv/bin/python -m py_compile` on changed Python files and
-  `git diff --check`;
-- list every changed file and any deferred edge case;
-- update `docs/AlgDescription.md`, `README.md`, `TERMS.txt` and bot help
-  texts for the behavior changes that affect users;
+- run `./venv/bin/python -m pytest -q tests/test_bot_service.py` and report the
+  exact pass count and warnings;
+- run `./venv/bin/python -m py_compile` on every changed/new Python file;
+- run `git diff --check` and `git show --check` and report both;
+- test migrations on a temporary copy of `bot_service.db` and confirm
+  idempotence;
+- list every changed file, every owner-decision item and every deferred edge;
 - not commit or push unless the owner explicitly asks.

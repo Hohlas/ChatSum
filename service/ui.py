@@ -93,7 +93,9 @@ from service.ui_inline import (_inline_chat_name, _inline_result,  # noqa: F401
                               share_note_take_target, _share_pick_kb,
                               _inline_command_hint, _inline_command_hints,
                               _inline_period_hint, SHARE_NOTE_TTL_SEC,
-                              SHARE_NOTE_MARK, INLINE_ANSWER_LIMIT)
+                              SHARE_NOTE_MARK, INLINE_ANSWER_LIMIT,
+                              INLINE_RESULT_LIMIT, INLINE_CACHE_SEC,
+                              register_inline_handlers)
 from service.ui_keyboards import (main_menu_kb, help_kb, help_section_kb,  # noqa: F401
                                  _support_link, _support_button, _contact_kb,
                                  menu_reply_kb, _menu_keyboard, chat_picker_kb,
@@ -176,6 +178,8 @@ from service.ui_limits import (register_limits_commands,  # noqa: F401
                                register_limits_handlers)
 from service.ui_schedules import register_schedules_handlers  # noqa: F401
 from service.ui_summary_run import register_summary_run_handlers  # noqa: F401
+from service.ui_guest import register_guest_handlers  # noqa: F401
+from service.ui_links import register_link_handlers  # noqa: F401
 
 class UiState:
     """Per-process UI state: reply-keyboard screens, share notes, sample, etc.
@@ -230,12 +234,6 @@ DELIVERY_LABELS = {code: label for code, label, _ in DELIVERY_CHOICES}
 # `help.<code>.text` (the section body). Admin-panel screens are deliberately
 # outside the scope of user help.
 
-# The inline share («📤 Отправить саммари в чат»): how many of the owner's chats a single
-# inline query offers, and how long Telegram may cache an answer. The answer is
-# personal (`is_personal=True`), so nothing is reused between users; the cache
-# only saves the repeated keystrokes of one picker dialog.
-INLINE_RESULT_LIMIT = 20
-INLINE_CACHE_SEC = 60
 # How many results one answer may carry. Telegram refused the whole answer with
 # «Entity too large» (23.11.2026, 10 times against 5 sent shares): twenty rich
 # digests of ~15 KB each make a request the server will not take, and the
@@ -680,368 +678,15 @@ def build_router(cfg, db, readers, scheduler=None, *,
               if section == "contact" else help_section_kb(back or None))
         await _show_screen(cb, body, kb)
 
-    # ── inline: «📤 Отправить саммари в чат» ────────────────────────────────────────
-    @router.inline_query()
-    async def on_inline_query(inline: InlineQuery, bot):
-        """Отправка саммари в чат от имени самого пользователя (inline mode).
+    register_inline_handlers(router, cfg=cfg, db=db,
+                             alert_service=alert_service, ui_state=ui_state,
+                             inline_cache=inline_cache)
 
-        Кнопка «📤 Отправить саммари в чат» под готовым саммари несёт
-        `switch_inline_query_chosen_chat`: клиент спрашивает, в какой чат
-        отправить, и запускает инлайн-запрос. Выбранный результат Telegram
-        доставляет как СОБСТВЕННОЕ сообщение пользователя (с пометкой
-        «via @bot») — в чате виден гость, а не аккаунт-читатель, и ни один наш
-        аккаунт ничего не постит (docs/AlgDescription.md, «В чат от себя»).
-
-        Отдаются только саммари самого спрашивающего, ответ помечен
-        `is_personal=True`: чужое и закэшированное между пользователями сюда не
-        попадает.
-        """
-        user = inline.from_user
-        if user is None:
-            await bot.answer_inline_query(inline.id, [], cache_time=5,
-                                          is_personal=True)
-            return
-        if (inline.query or "").startswith(inline_publish.QUERY_PREFIX):
-            # A PUBLICATION asking for its own text (reserve route, see
-            # `service/inline_publish.py` and `BOT_PUBLISH_INLINE`): the runner
-            # stored the exact text it would have posted, and the account will
-            # send this result into the chat itself — so the post goes out from
-            # the account with a «via @bot» mark and no «Forwarded from» header,
-            # which no Premium is needed for. Only the publishing account is
-            # answered; a stranger who types a token gets an empty picker.
-            served = inline_cache.peek(inline.query, user.id)
-            if not served:
-                await bot.answer_inline_query(inline.id, [], cache_time=0,
-                                              is_personal=True)
-                return
-            result = InlineQueryResultArticle(
-                id="pub",
-                title=(served["title"] or "…")[:64],
-                input_message_content=InputRichMessageContent(
-                    rich_message=InputRichMessage(html=served["html"])))
-            await bot.answer_inline_query(inline.id, [result], cache_time=0,
-                                          is_personal=True)
-            return
-        # «@bot» at the start of a message is intercepted by inline mode: the
-        # panel opens (no chat id arrives, so nothing can run there) and shows
-        # the three working commands; a period typed into it gets one hint in the
-        # short form. The typed line for the header rides a token in the query
-        # string; the rest of the query is the chat's name for the share picker.
-        name, token = share_note_split(inline.query or "")
-        if not (inline.query or "").strip():
-            # The panel opened by typing «@ChatSummariBot» into the field: an
-            # inline query carries no chat, so nothing can be summarized here.
-            # Answer with the three commands that DO work (the period goes
-            # before the mention, so the sent message reaches the bot) instead
-            # of the digest list — that list is the share picker's job, and the
-            # share button already opens it with the chat's name as the query.
-            await bot.answer_inline_query(
-                inline.id, _inline_command_hints(cfg.bot_username or "..."),
-                cache_time=0, is_personal=True)
-            return
-        typed = mention.parse_query(name, cfg.bot_username or "")
-        if typed is not None:
-            await bot.answer_inline_query(
-                inline.id,
-                [_inline_period_hint(typed["code"], cfg.bot_username or "…")],
-                cache_time=0, is_personal=True)
-            return
-        row, _, may_enter, _ = await register_and_check(alert_service, db, cfg, user)
-        if not may_enter:
-            await bot.answer_inline_query(inline.id, [], cache_time=5,
-                                          is_personal=True)
-            return
-        reader_key = engine.reader_key(cfg, user.id)
-        note, note_chat, note_summary = share_note_take_target(
-            ui_state, token, user.id)
-        if note_summary:
-            specific = await db.get_inline_summary(note_summary, user.id,
-                                                   reader_key)
-            rows = [specific] if specific is not None else []
-        else:
-            rows = await db.list_inline_summaries(
-                user.id, reader_key, INLINE_RESULT_LIMIT)
-        results = _inline_results(rows, name, note=note,
-                                  note_chat_id=note_chat)
-        ev(f"inline query user_id={user.id} query={name[:60]!r} "
-           f"results={len(results)}")
-        try:
-            await bot.answer_inline_query(inline.id, results,
-                                          cache_time=(0 if note
-                                                      else INLINE_CACHE_SEC),
-                                          is_personal=True)
-        except Exception as exc:
-            # A server or client that refuses rich content inside an inline
-            # result must not leave the user with an empty picker: the same
-            # digest goes as plain text (or as its links), once.
-            ev(f"inline share rich refused: {type(exc).__name__}")
-            try:
-                await bot.answer_inline_query(
-                    inline.id, _inline_results(rows, name, rich=False,
-                                               note=note,
-                                               note_chat_id=note_chat),
-                    cache_time=INLINE_CACHE_SEC, is_personal=True)
-            except Exception as again:
-                ev(f"inline share failed: {type(again).__name__}")
-
-
-    # ── Guest Mode: a mention in a chat the bot is NOT a member of ────────
-    async def _mention_answer(bot, message, text: str) -> None:
-        """The ONE reply a guest mention is allowed (`answerGuestQuery`).
-
-        It lands in the chat as the bot's own message, so it is a status line,
-        not the digest: the digest is a report of many parts and belongs in the
-        caller's DM (or in the chat as a publication).
-        """
-        query_id = getattr(message, "guest_query_id", None)
-        if not query_id:
-            return
-        try:
-            await bot.answer_guest_query(
-                guest_query_id=str(query_id),
-                result=InlineQueryResultArticle(
-                    id="chat-sum",
-                    title=(text or "ChatSum")[:60],
-                    input_message_content=InputTextMessageContent(
-                        message_text=text)))
-        except Exception as exc:
-            ev(f"mention answer failed: {type(exc).__name__}")
-
-    async def _mention_chat_dm(bot, caller, chat) -> None:
-        """Continue a «chat is not connected» mention in the caller's DM.
-
-        The update already carries the chat id, title and @username, so the
-        person does not have to find and name the same chat again. Only a
-        registered caller can be written to: a bot cannot open a DM with a
-        stranger who never pressed Start. A failed send is logged and ignored —
-        the answer in the chat has already been given.
-        """
-        title = escape_html(getattr(chat, "title", "") or str(chat.id))
-        public = (getattr(chat, "username", "") or "").lstrip("@")
-        try:
-            if public:
-                kb = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text=t("mention.chat_add"),
-                        callback_data=f"madd:{int(chat.id)}:{public}")]])
-                text = t("mention.chat_dm", chat=title)
-            else:
-                kb = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text=t("mention.chat_link"),
-                        callback_data=f"maddlink:{int(chat.id)}")]])
-                text = t("mention.chat_dm_private", chat=title)
-            await bot.send_message(caller.id, text, reply_markup=kb)
-        except Exception as exc:
-            ev(f"mention chat dm failed user_id={caller.id}: "
-               f"{type(exc).__name__}")
-
-    @router.guest_message()
-    async def on_guest_message(message: Message, bot):
-        """`@BotName 200` in someone's chat: run a summary for the caller.
-
-        Guest Mode gives the chat, the forum topic and the caller without the bot
-        joining anything. A chat the caller's reader account is already inside is
-        added to his list on the spot; a mention never makes an account JOIN a
-        chat on someone's word. `+` publishes the digest back into the chat, and
-        only the service owner may publish from a reader account (same rule as
-        the button).
-        """
-        caller = message.guest_bot_caller_user or message.from_user
-        chat = message.chat
-        if caller is None or chat is None:
-            return
-        if getattr(caller, "is_bot", False) or int(caller.id) == GROUP_ANONYMOUS_BOT_ID:
-            # An anonymous group admin posts as Telegram's service account
-            # (GroupAnonymousBot, 2000000011). There is no DM to open with it,
-            # so a run would charge the message budget and deliver nothing. Say
-            # whose name to use instead (01.12.2026).
-            ev(f"mention anonymous user_id={caller.id} chat_id={chat.id}")
-            await _mention_answer(
-                bot, message,
-                t("mention.anonymous", bot=cfg.bot_username or "..."))
-            return
-        # A guest update is evidence that the mention reached us at all: without
-        # this line a refusal left no trace anywhere (23.11.2026 — the client was
-        # opening inline mode instead, and the log could not tell).
-        ev(f"guest message user_id={caller.id} chat_id={chat.id} "
-           f"thread={getattr(message, 'message_thread_id', None) or '-'} "
-           f"text_len={len(message.text or '')}")
-        username = cfg.bot_username or "…"
-        requested = mention.parse_query(message.text or "",
-                                        cfg.bot_username or "")
-        if requested is None:
-            await _mention_answer(bot, message,
-                                  t("mention.grammar", bot=username))
-            return
-        # A private conversation is not a chat: there is no participant list a
-        # reader account could be in, and the service does not summarize one.
-        # Saying «чат не подключён» here was wrong twice — the reason and the
-        # probe behind it (a User entity used to raise TypeError in
-        # `engine._is_participant`). The honest sentence is the same one the
-        # add screen uses.
-        if getattr(chat, "type", "") == "private" or int(chat.id) > 0:
-            await _mention_answer(bot, message, t("add.private"))
-            return
-        row = await db.get_user(caller.id)
-        if row is None:
-            await _mention_answer(bot, message,
-                                  t("mention.start_first", bot=username))
-            return
-        access = quota.access_verdict(row, cfg.is_admin(caller.id))
-        if not access.allowed:
-            await _mention_answer(
-                bot, message,
-                t("mention.blocked") if access.reason == "blocked"
-                else t("mention.no_quota", bot=username))
-            return
-        now = time.monotonic()
-        last = ui_state.mention_last.get(int(chat.id), 0.0)
-        if now - last < MENTION_COOLDOWN_SEC:
-            # Silent in the chat on purpose: a rate limited chat must not get
-            # one more message per attempt — that is the noise this cooldown
-            # exists to prevent. The log still keeps the dropped request, or a
-            # second guest mentioning the bot in the same minute would vanish
-            # without a trace (01.12.2026).
-            ev(f"mention cooldown user_id={caller.id} chat_id={chat.id} "
-               f"wait={int(MENTION_COOLDOWN_SEC - (now - last))}s")
-            return
-        ui_state.mention_last[int(chat.id)] = now
-        chat_row_id = await db.chat_row_id(caller.id, chat.id)
-        if chat_row_id is None:
-            # Not in THIS caller's list. Any account the pool already has
-            # inside is reused; the caller's own reader is preferred, so a
-            # mention keeps the account the person already uses. One DB query
-            # picks the candidate (`joined_readers`), then at most ONE
-            # permissions request verifies the chosen one — never N checks for
-            # N accounts. A mention never joins: a stale record means «no
-            # reader», and `verify_reused_reader` corrects it for the next try.
-            chosen = await engine.pick_chat_reader(
-                cfg, db, chat.id, fallback="",
-                available=set(readers or {}),
-                prefer=engine.reader_key(cfg, caller.id))
-            if chosen:
-                chosen = await verify_reused_reader(
-                    db, readers, chosen, "", chat.id,
-                    getattr(chat, "username", None),
-                    getattr(chat, "title", None),
-                    publish_cache=publish_cache)
-            if not chosen:
-                # No record to reuse: the caller's own account may still be
-                # inside with nothing written down (23.11.2026: «чат не был
-                # подключён, но я в нём состоял»). One live check, never a join.
-                key = engine.reader_key(cfg, caller.id)
-                client = (readers or {}).get(key)
-                if client is not None:
-                    try:
-                        if await engine.check_membership(
-                                client, chat.id,
-                                getattr(chat, "username", None)):
-                            chosen = key
-                    except Exception:
-                        chosen = ""
-            if not chosen:
-                await _mention_answer(bot, message,
-                                      t("mention.no_chat", bot=username))
-                # The caller already named the chat; the DM should remember it
-                # while the intent is hot, not ask him to find it again.
-                if await db.get_user(caller.id) is not None:
-                    await _mention_chat_dm(bot, caller, chat)
-                return
-            chat_row_id = await db.ensure_chat_row(
-                caller.id, chat.id, getattr(chat, "username", None), chosen)
-            # The pin rides the new row; the membership row is written for the
-            # CHOSEN account, so the next run asks the same one instead of
-            # falling back to the caller's reader again.
-            await db.upsert_membership(
-                chosen, chat.id, username=getattr(chat, "username", None),
-                title=getattr(chat, "title", None), join_state="joined")
-            ev(f"mention chat added user_id={caller.id} chat_id={chat.id} "
-               f"reader={chosen}")
-
-        chat_row = await db.get_chat_for_owner_reader(
-            chat_row_id, caller.id, engine.reader_key(cfg, caller.id))
-        if chat_row is None:
-            await _mention_answer(bot, message,
-                                  t("mention.no_chat", bot=username))
-            return
-
-        # The topic of the mention wins over the chat's own pin: asking inside
-        # «Руководители ПВЗ» is a deliberate choice, while the pin is the
-        # chat's default. Outside a topic the pin stands.
-        topic_id = _row_field(chat_row, "topic_id")
-        topic_title = _row_field(chat_row, "topic_title")
-        thread = getattr(message, "message_thread_id", None)
-        if (getattr(message, "is_topic_message", False) and thread
-                and int(thread) > 1):
-            if int(thread) != topic_id:
-                topic_id, topic_title = int(thread), None
-        parsed = main.parse_chat_command_args("sum " + requested["code"])
-        if parsed is None:
-            await _mention_answer(bot, message,
-                                  t("mention.grammar", bot=username))
-            return
-        wants_publish = bool(requested["publish"])
-        publish = wants_publish and cfg.is_admin(caller.id)
-        # The reader must be inside the chat; the base knows it, and the runner
-        # re-checks. Saying «Собираю…» and refusing a second later in the DM is
-        # a promise we cannot keep (23.11.2026, @example_phuket: the join request
-        # had never been approved), so the chat gets the truth and the DM gets
-        # the instruction the runner sends with it.
-        reader_key = await engine.reader_for_chat(cfg, db, caller.id, chat.id)
-        membership = await db.get_membership(reader_key, chat.id)
-        joined = (membership is not None
-                  and membership["join_state"] == "joined")
-        if not joined:
-            # The record can be stale: an account may have joined by hand, or a
-            # join request may have been approved after the campaign gave up
-            # (23.11.2026, @example_phuket: campaignreader was inside, the base said
-            # «none»). A mention may CORRECT the record, never create a
-            # membership — this is «am I inside?», not a join.
-            client = (readers or {}).get(reader_key)
-            if client is not None:
-                try:
-                    inside = await engine.check_membership(
-                        client, chat.id, _row_field(chat_row, "username"))
-                except Exception:
-                    inside = False
-                if inside:
-                    await db.upsert_membership(
-                        reader_key, chat.id,
-                        username=_row_field(chat_row, "username"),
-                        title=_row_field(chat_row, "title"),
-                        join_state="joined")
-                    ev(f"mention membership confirmed reader={reader_key} "
-                       f"chat={chat.id}")
-                    joined = True
-        # A guest reply is a REAL message in that chat, and Telegram gives a
-        # guest bot no way to remove it later: there is no delete method for a
-        # guest/inline message (only `editMessageText` by `inline_message_id`),
-        # and the bot is not a member there. So the chat gets no digest from
-        # the bot: the digest goes to the DM, and with «+» it lands in the chat
-        # as a publication from the reader account. What the chat does see is
-        # the reader's one-second «collecting» line below (owner's rule,
-        # 23.11.2026); only a request the user must act on is answered with a
-        # guest reply.
-        if not joined:
-            await _mention_answer(bot, message, t("mention.not_joined"))
-        else:
-            # The chat sees a «collecting» line for a second — the only proof
-            # that a mention does something, since the digest itself arrives in
-            # the DM (owner's rule, 23.11.2026). From the reader account, which
-            # is the member here; the bot cannot post in this chat at all.
-            client = (readers or {}).get(reader_key)
-            if client is not None:
-                _show_mention_ping(ui_state, client, chat.id, topic_id)
-        ev(f"mention run user_id={caller.id} chat_id={chat.id} "
-           f"topic={topic_id or '-'} period={requested['code']} "
-           f"publish={int(publish)} reader={reader_key} joined={int(joined)}")
-        await runner.run_for_owner(core, ops_channel,
-            alert_service, runner_state, cfg, db, bot, readers, caller.id, chat.id, parsed,
-            origin="mention", publish=publish,
-            forum_topic_id=topic_id, forum_topic_title=topic_title,
-            publish_cache=publish_cache, inline_cache=inline_cache)
-
+    register_guest_handlers(
+        router, cfg=cfg, db=db, readers=readers, core=core,
+        ops_channel=ops_channel, publish_cache=publish_cache,
+        inline_cache=inline_cache, alert_service=alert_service,
+        runner_state=runner_state, ui_state=ui_state)
 
     # ── extracted handler groups (Task 10) ────────────────────────────────
     register_history_handlers(router, cfg=cfg, db=db, scheduler=scheduler,
@@ -1052,7 +697,8 @@ def build_router(cfg, db, readers, scheduler=None, *,
         router, cfg=cfg, db=db, readers=readers, engine_state=engine_state,
         alert_service=alert_service, user_reader=_user_reader,
         language_view=_language_view, states=UI,
-        cancel_words=CANCEL_WORDS, delivery_labels=DELIVERY_LABELS)
+        cancel_words=CANCEL_WORDS, delivery_labels=DELIVERY_LABELS,
+        ui_state=ui_state)
     sched_custom_period = register_schedules_handlers(
         router, cfg=cfg, db=db, alert_service=alert_service,
         scheduler=scheduler, user_reader=_user_reader, states=UI,
@@ -1072,116 +718,12 @@ def build_router(cfg, db, readers, scheduler=None, *,
         engine_state=engine_state, outreach_state=outreach_state,
         alert_service=alert_service, scheduler=scheduler, states=UI,
         cancel_words=CANCEL_WORDS, cancel_texts=CANCEL_TEXTS,
-        iso=_iso, now_utc=_now_utc)
+        iso=_iso, now_utc=_now_utc, ui_state=ui_state)
 
-    # ── a chat reference sent as a plain message ──────────────────────────
-    # Registered last: every flow that expects its own text (the add form, a
-    # custom period, a filter name, a schedule time) has already had its say,
-    # so a chat reference is only caught when no other screen is waiting for
-    # input.
-    @router.message(StateFilter(None), F.text)
-    async def on_ref_in_text(message: Message, state: FSMContext):
-        """A chat reference in any message offers to connect that chat.
-
-        Two kinds count. A private invite link (`t.me/+...`) counts wherever it
-        sits in the text — that is how such links arrive. A public reference
-        (`@username`, `t.me/name`) counts only when the whole message IS that
-        reference: a username inside ordinary speech must not pop up a join
-        button.
-
-        Nothing is joined before «✅ Подключить»: a forwarded or accidental link
-        must never pull the reader account into a chat silently. And a message
-        that clearly tries to be a link but cannot be used (a link to a single
-        message, `t.me/c/…/…`) gets a short answer instead of silence — silence
-        is what a person reads as «the bot ignored me».
-        """
-        user = message.from_user
-
-        async def allowed() -> bool:
-            """The access check every reader-spending step passes first.
-
-            Called only when the message really asks for something: a stray
-            text must not register the sender (`register_and_check` writes the
-            user row), so the reference is read before the door is checked.
-            """
-            _row, _is_admin, ok, _ = await may_spend(alert_service, db, cfg, user)
-            if not ok:
-                await _reply_no_access(message)
-            return ok
-
-        text = (message.text or "").strip()
-        target = _ref_in_text(text)
-        if target is None:
-            if refs.looks_like_chat_link(text):
-                if await allowed():
-                    row = await db.get_user(user.id)
-                    await message.answer(
-                        t("add.bad_ref"),
-                        reply_markup=chat_picker_kb(
-                            channels=not is_novice(row, cfg.is_admin(user.id))))
-                return
-            # Ordinary text outside any form. Silence reads as «the bot ignored
-            # me»; a short route with two buttons is the cheapest answer. The
-            # sender is NOT registered here: a stray line must not create a user
-            # row, and the callbacks register him the moment he presses one.
-            row = await db.get_user(user.id)
-            if row is not None and str(row["plan"] or "") == "blocked":
-                await message.answer(t("common.blocked"))
-                return
-            if user is not None:
-                await _nav(db, user.id, "text.idle")
-            await message.answer(
-                t("text.route"),
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text=t("sample.button"),
-                                          callback_data="sample")],
-                    [InlineKeyboardButton(text=t("menu.button"),
-                                          callback_data="menu:main")],
-                ]))
-            return
-        if not await allowed():
-            return
-        await state.update_data(pending_ref=target)
-        await message.answer(
-            t("add.invite_confirm", link=escape_html(target)),
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text=t("add.invite_yes"),
-                                     callback_data="add:inv:yes"),
-                InlineKeyboardButton(text=t("add.invite_no"),
-                                     callback_data="add:inv:no"),
-            ]]))
-
-    @router.callback_query(F.data == "add:inv:yes")
-    async def cb_invite_yes(cb: CallbackQuery, state: FSMContext):
-        await _ack(cb)
-        link = (await state.get_data()).get("pending_ref")
-        await state.clear()
-        # The buttons are one-shot: a second press must not join twice.
-        try:
-            await cb.message.edit_reply_markup(reply_markup=None)
-        except TelegramBadRequest:
-            pass
-        if not link:
-            await cb.message.answer(t("add.invite_lost"))
-            return
-        row, is_admin, ok, _ = await may_spend(alert_service, db, cfg, cb.from_user)
-        if not ok:
-            await cb.message.answer(_no_access_text())
-            return
-        await _add_chat(ops_channel, alert_service, cb.message, db, cfg, cb.from_user, readers, link,
-                        _user_reader(cb.from_user),
-                        novice=is_novice(row, is_admin),
-                        publish_cache=publish_cache, engine_state=engine_state)
-
-    @router.callback_query(F.data == "add:inv:no")
-    async def cb_invite_no(cb: CallbackQuery, state: FSMContext):
-        await state.clear()
-        try:
-            await cb.message.edit_text(t("common.cancelled"))
-        except TelegramBadRequest:
-            await _ack(cb, t("common.cancelled"))
-            return
-        await _ack(cb)
+    register_link_handlers(
+        router, cfg=cfg, db=db, readers=readers, ops_channel=ops_channel,
+        alert_service=alert_service, publish_cache=publish_cache,
+        engine_state=engine_state, user_reader=_user_reader)
 
     ui_rag.register_rag_handlers(
         router, cfg=cfg, db=db, readers=readers, core=core,

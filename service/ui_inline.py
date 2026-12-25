@@ -10,18 +10,22 @@ import secrets
 import time
 
 from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
-                           InlineQueryResultArticle,
+                           InlineQuery, InlineQueryResultArticle,
                            InlineQueryResultCachedDocument,
                            InputRichMessage, InputRichMessageContent,
                            InputTextMessageContent, SwitchInlineQueryChosenChat)
 
-from service import i18n, runner
+from service import engine, i18n, inline_publish, mention, runner
 from service.i18n import t
+from service.log import ev
 from service.digest import _summary_markers
 from service.htmlsafe import escape_html
+from service.ui_flow import register_and_check
 from service.uiformat import _fmt_ts, period_human, period_label
 
 INLINE_ANSWER_LIMIT = 6
+INLINE_RESULT_LIMIT = 20
+INLINE_CACHE_SEC = 60
 SHARE_NOTE_TTL_SEC = 600
 SHARE_NOTE_MARK = " ~"
 
@@ -315,3 +319,111 @@ SHARE_INLINE_DELAY = 1.5
 # cannot open is usually gone for good (kicked, deleted), so a shorter interval
 # would only spend requests on an account that is the pipeline's bottleneck:
 # four looks an hour change no verdict, one does.
+
+
+def register_inline_handlers(router, *, cfg, db, alert_service, ui_state,
+                             inline_cache) -> None:
+    """Register the inline-query handler (share picker and publish token)."""
+    # ── inline: «📤 Отправить саммари в чат» ────────────────────────────────────────
+    @router.inline_query()
+    async def on_inline_query(inline: InlineQuery, bot):
+        """Отправка саммари в чат от имени самого пользователя (inline mode).
+
+        Кнопка «📤 Отправить саммари в чат» под готовым саммари несёт
+        `switch_inline_query_chosen_chat`: клиент спрашивает, в какой чат
+        отправить, и запускает инлайн-запрос. Выбранный результат Telegram
+        доставляет как СОБСТВЕННОЕ сообщение пользователя (с пометкой
+        «via @bot») — в чате виден гость, а не аккаунт-читатель, и ни один наш
+        аккаунт ничего не постит (docs/AlgDescription.md, «В чат от себя»).
+
+        Отдаются только саммари самого спрашивающего, ответ помечен
+        `is_personal=True`: чужое и закэшированное между пользователями сюда не
+        попадает.
+        """
+        user = inline.from_user
+        if user is None:
+            await bot.answer_inline_query(inline.id, [], cache_time=5,
+                                          is_personal=True)
+            return
+        if (inline.query or "").startswith(inline_publish.QUERY_PREFIX):
+            # A PUBLICATION asking for its own text (reserve route, see
+            # `service/inline_publish.py` and `BOT_PUBLISH_INLINE`): the runner
+            # stored the exact text it would have posted, and the account will
+            # send this result into the chat itself — so the post goes out from
+            # the account with a «via @bot» mark and no «Forwarded from» header,
+            # which no Premium is needed for. Only the publishing account is
+            # answered; a stranger who types a token gets an empty picker.
+            served = inline_cache.peek(inline.query, user.id)
+            if not served:
+                await bot.answer_inline_query(inline.id, [], cache_time=0,
+                                              is_personal=True)
+                return
+            result = InlineQueryResultArticle(
+                id="pub",
+                title=(served["title"] or "…")[:64],
+                input_message_content=InputRichMessageContent(
+                    rich_message=InputRichMessage(html=served["html"])))
+            await bot.answer_inline_query(inline.id, [result], cache_time=0,
+                                          is_personal=True)
+            return
+        # «@bot» at the start of a message is intercepted by inline mode: the
+        # panel opens (no chat id arrives, so nothing can run there) and shows
+        # the three working commands; a period typed into it gets one hint in the
+        # short form. The typed line for the header rides a token in the query
+        # string; the rest of the query is the chat's name for the share picker.
+        name, token = share_note_split(inline.query or "")
+        if not (inline.query or "").strip():
+            # The panel opened by typing «@ChatSummariBot» into the field: an
+            # inline query carries no chat, so nothing can be summarized here.
+            # Answer with the three commands that DO work (the period goes
+            # before the mention, so the sent message reaches the bot) instead
+            # of the digest list — that list is the share picker's job, and the
+            # share button already opens it with the chat's name as the query.
+            await bot.answer_inline_query(
+                inline.id, _inline_command_hints(cfg.bot_username or "..."),
+                cache_time=0, is_personal=True)
+            return
+        typed = mention.parse_query(name, cfg.bot_username or "")
+        if typed is not None:
+            await bot.answer_inline_query(
+                inline.id,
+                [_inline_period_hint(typed["code"], cfg.bot_username or "…")],
+                cache_time=0, is_personal=True)
+            return
+        row, _, may_enter, _ = await register_and_check(alert_service, db, cfg, user)
+        if not may_enter:
+            await bot.answer_inline_query(inline.id, [], cache_time=5,
+                                          is_personal=True)
+            return
+        reader_key = engine.reader_key(cfg, user.id)
+        note, note_chat, note_summary = share_note_take_target(
+            ui_state, token, user.id)
+        if note_summary:
+            specific = await db.get_inline_summary(note_summary, user.id,
+                                                   reader_key)
+            rows = [specific] if specific is not None else []
+        else:
+            rows = await db.list_inline_summaries(
+                user.id, reader_key, INLINE_RESULT_LIMIT)
+        results = _inline_results(rows, name, note=note,
+                                  note_chat_id=note_chat)
+        ev(f"inline query user_id={user.id} query={name[:60]!r} "
+           f"results={len(results)}")
+        try:
+            await bot.answer_inline_query(inline.id, results,
+                                          cache_time=(0 if note
+                                                      else INLINE_CACHE_SEC),
+                                          is_personal=True)
+        except Exception as exc:
+            # A server or client that refuses rich content inside an inline
+            # result must not leave the user with an empty picker: the same
+            # digest goes as plain text (or as its links), once.
+            ev(f"inline share rich refused: {type(exc).__name__}")
+            try:
+                await bot.answer_inline_query(
+                    inline.id, _inline_results(rows, name, rich=False,
+                                               note=note,
+                                               note_chat_id=note_chat),
+                    cache_time=INLINE_CACHE_SEC, is_personal=True)
+            except Exception as again:
+                ev(f"inline share failed: {type(again).__name__}")

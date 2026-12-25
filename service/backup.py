@@ -52,8 +52,10 @@ from collections import defaultdict
 from service.db import SCHEMA
 from service.db_common import (SQLITE_BUSY_TIMEOUT_MS,
                                SQLITE_BUSY_TIMEOUT_SEC)
-from service.db_schema import (RAG_FTS_SCHEMA, RAG_CLEANUP_SCHEMA,
-                               RAG_FTS_TABLE_SQL, fts5_available)
+from service.db_schema import (RAG_FTS_SCHEMA, RAG_FTS_TRIGGERS_SCHEMA,
+                               RAG_CLEANUP_SCHEMA, RAG_FTS_TABLE_SQL,
+                               fts5_available,
+                               fts_ddl_needs_prefix_migration)
 
 STATE_SUBDIR = "state"
 EVENTS_SUBDIR = "events"
@@ -66,7 +68,8 @@ EVENTS_SUBDIR = "events"
 # target has.
 TABLE_COLUMNS = {
     "users": ("tg_user_id", "username", "display_name", "plan", "msg_limit",
-              "msg_used", "pub_used", "is_admin", "sample_seen", "created_at"),
+              "msg_used", "pub_used", "is_admin", "sample_seen",
+              "has_summary", "created_at"),
     "invites": ("code", "created_by", "max_uses", "uses", "expires_at",
                 "created_at"),
     # `reader` and the topic columns are the chat's pins: without them a
@@ -401,17 +404,23 @@ def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
     con = sqlite3.connect(db_path, timeout=SQLITE_BUSY_TIMEOUT_SEC)
     con.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_MS)}")
     try:
+        # Refuse a non-empty target BEFORE any schema/FTS mutation, so a
+        # refused restore leaves the existing database logically unchanged.
+        if not force and not _is_empty(con):
+            raise BackupError(
+                f"{db_path} already holds state; pass --force to replace it")
         con.executescript(SCHEMA)
         has_fts = fts5_available(con)
         con.executescript(
             "DROP TRIGGER IF EXISTS rag_chats_delete;"
             "DROP TRIGGER IF EXISTS rag_chats_topic_update;")
-        con.executescript(RAG_FTS_SCHEMA if has_fts else RAG_CLEANUP_SCHEMA)
         if has_fts:
             row = con.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' "
                 "AND name='rag_chunks_fts'").fetchone()
-            if row is not None and "prefix=" not in (row[0] or ""):
+            if row is None:
+                con.execute(RAG_FTS_TABLE_SQL)
+            elif fts_ddl_needs_prefix_migration(row[0]):
                 con.execute("BEGIN")
                 try:
                     con.execute("DROP TABLE rag_chunks_fts")
@@ -423,10 +432,10 @@ def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
                 except Exception:
                     con.rollback()
                     raise
+            con.executescript(RAG_FTS_TRIGGERS_SCHEMA)
+        else:
+            con.executescript(RAG_CLEANUP_SCHEMA)
         con.execute("BEGIN")
-        if not force and not _is_empty(con):
-            raise BackupError(
-                f"{db_path} already holds state; pass --force to replace it")
         counts = {}
         if force:
             # RAG archive is rebuildable and NOT in the snapshot. On an
@@ -490,6 +499,13 @@ def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
                     f"VALUES ({placeholders})", values)
                 archived += len(values)
         counts["events"] = archived
+        # `users.has_summary` is derived from the restored summaries: this
+        # repairs old snapshots that predate the column and any snapshot whose
+        # stored flag disagreed with its summary rows.
+        con.execute(
+            "UPDATE users SET has_summary = CASE WHEN EXISTS ("
+            "  SELECT 1 FROM summaries s WHERE s.owner_id = users.tg_user_id"
+            ") THEN 1 ELSE 0 END")
         con.commit()
         return counts
     finally:

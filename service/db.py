@@ -19,8 +19,9 @@ from service.db_common import (DELIVERY_FORMATS, DEFAULT_DELIVERY,  # noqa: F401
                                SQLITE_BUSY_TIMEOUT_MS, SQLITE_BUSY_TIMEOUT_SEC,
                                _user_filter_sql, _utcnow_iso, _msknow_iso,
                                EVENT_DETAIL_MAX)
-from service.db_schema import (SCHEMA, RAG_FTS_SCHEMA, RAG_CLEANUP_SCHEMA,  # noqa: F401  (re-export facade)
-                               RAG_FTS_TABLE_SQL)
+from service.db_schema import (SCHEMA, RAG_FTS_SCHEMA, RAG_FTS_TABLE_SQL,  # noqa: F401  (re-export facade)
+                               RAG_FTS_TRIGGERS_SCHEMA, RAG_CLEANUP_SCHEMA,
+                               fts_ddl_needs_prefix_migration)
 from service.db_users import UsersQueries
 from service.db_payments import PaymentsQueries
 from service.db_invites import InvitesQueries
@@ -63,10 +64,19 @@ class Database(UsersQueries, PaymentsQueries, InvitesQueries, ChatQueries, Summa
         await self._db.executescript(
             "DROP TRIGGER IF EXISTS rag_chats_delete;"
             "DROP TRIGGER IF EXISTS rag_chats_topic_update;")
-        await self._db.executescript(
-            RAG_FTS_SCHEMA if self.rag_fts_enabled else RAG_CLEANUP_SCHEMA)
         if self.rag_fts_enabled:
+            # Create the virtual table only when absent; repeated connects
+            # must not execute CREATE VIRTUAL TABLE / rebuild the FTS index.
+            cur = await self._db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' "
+                "AND name='rag_chunks_fts'")
+            row = await cur.fetchone()
+            if row is None:
+                await self._db.execute(RAG_FTS_TABLE_SQL)
             await self._migrate_rag_fts_prefix()
+            await self._db.executescript(RAG_FTS_TRIGGERS_SCHEMA)
+        else:
+            await self._db.executescript(RAG_CLEANUP_SCHEMA)
         await self._db.commit()
         return self
 
@@ -76,7 +86,7 @@ class Database(UsersQueries, PaymentsQueries, InvitesQueries, ChatQueries, Summa
             "SELECT sql FROM sqlite_master WHERE type='table' "
             "AND name='rag_chunks_fts'")
         row = await cur.fetchone()
-        if row is None or "prefix=" in (row[0] or ""):
+        if row is None or not fts_ddl_needs_prefix_migration(row[0]):
             return
         await self._db.execute("BEGIN")
         try:

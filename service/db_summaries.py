@@ -64,17 +64,30 @@ class SummaryQueries:
     async def count_summaries_all(self, owner_id: int) -> int:
         """How many finished summaries this owner has, across all chats.
 
-        The onboarding UI asks one question — «has this person seen a summary
-        yet?» — and it is not about one chat. `users.msg_used` answers it in
-        most screens (it grows only on a clean run), but the run path needs the
-        count BEFORE the current run is stored, and a summary whose history row
-        failed is still a summary the user saw.
+        History/statistics only. The onboarding decision (novice/menu_minimal
+        and the runner's first-summary cap) uses `has_finished_summary()`, the
+        single `users.has_summary` signal; `msg_used` also grows on archive
+        questions and must not be used for that decision.
         """
         cur = await self._db.execute(
             "SELECT COUNT(*) AS n FROM summaries WHERE owner_id = ?",
             (int(owner_id),))
         row = await cur.fetchone()
         return int(row["n"]) if row else 0
+
+    async def has_finished_summary(self, owner_id: int) -> bool:
+        """The owner's single «has seen a finished summary» signal.
+
+        Reads `users.has_summary`, maintained by `add_summary`, `delete_chat`
+        and backup restore. Both the UI (`service/ui_profile.py`) and the
+        runner (`service/runner.py`) use this field, never `msg_used` or a
+        live count of summary rows.
+        """
+        cur = await self._db.execute(
+            "SELECT has_summary FROM users WHERE tg_user_id = ?",
+            (int(owner_id),))
+        row = await cur.fetchone()
+        return bool(int(row["has_summary"] or 0)) if row is not None else False
 
     async def get_summary(self, summary_id: int,
                           owner_id: int) -> Optional[aiosqlite.Row]:

@@ -230,14 +230,15 @@ MESSAGES: dict[str, dict[str, str]] = {
             "конкретного чата, отдельного экрана выбора чатов и периода нет: "
             "вопрос всегда относится к выбранному чату и всему его "
             "проиндексированному архиву.\n\n"
-            "<b>Сначала проиндексируйте чат.</b> Откройте чат → «⚙️ Настройки "
-            "саммари» → «🔎 Индексировать для поиска». Индексация — явное "
-            "действие для каждого чата: только выбранные вами чаты попадают в "
-            "архив. «🔄 Переиндексировать» заново снимает снимок чата, «🗑 "
-            "Удалить индекс» удаляет индекс и сохранённые сообщения этого "
-            "чата. Полная пересборка покрывает доступную историю чата в "
-            "пределах срока хранения и настроенных лимитов (для форумной темы "
-            "по-прежнему не больше 500 последних сообщений).\n\n"
+            "<b>Архив создаётся автоматически.</b> Когда поиск по архиву "
+            "включён, успешное саммари ставит чат в очередь и создаёт или "
+            "обновляет его архив. Администратор может открыть экран архива в "
+            "настройках чата: «♻️ Индексировать» создаёт или обновляет архив, "
+            "«♻️ Пересобрать» заново снимает снимок чата, «🗑 Удалить индекс» "
+            "удаляет индекс и сохранённые сообщения этого чата. Полная "
+            "пересборка покрывает доступную историю чата в пределах срока "
+            "хранения и настроенных лимитов (для форумной темы по-прежнему не "
+            "больше 500 последних сообщений).\n\n"
             "<b>Как спросить.</b> Нажмите «🔎 Спросить по архиву» в меню чата "
             "и отправьте вопрос одним сообщением. Бот найдёт подходящие "
             "фрагменты и ответит на языке интерфейса. Под ответом — список "
@@ -396,7 +397,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "help.limits.text": (
             "📊 <b>Лимиты и пополнение</b>\n\n"
-            "Сообщения списываются за успешное саммари.\n\n"
+            "Сообщения списываются за успешное саммари и успешные ответы по "
+            "архиву чатов — это общий баланс.\n\n"
             "Отправка готового саммари в исходный чат возвращает {percent} % "
             "списанных за него сообщений: один раз за саммари и не больше "
             "{per_day} отправок в сутки. Саммари уходит от вашего имени — "
@@ -864,7 +866,8 @@ MESSAGES: dict[str, dict[str, str]] = {
             "📊 <b>Лимит сообщений</b>: {used}/{limit}\n"
             "Осталось {left}\n"
             "\n"
-            "<i>Сообщения списываются за успешное саммари.\n"
+            "<i>Сообщения списываются за успешное саммари и успешные ответы "
+            "по архиву чатов.\n"
             "Отправка саммари в исходный чат возвращает {percent} % "
             "списанных за него сообщений.</i>"
         ),
@@ -885,6 +888,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "\n"
             "<i>Звёзды покупаются в самом Telegram — в магазине приложений "
             "или в @PremiumBot. Бот данные карты не запрашивает.</i>\n"
+            "Баланс общий для саммари и ответов по архиву.\n"
             "\n"
             "Выберите пакет:"
         ),
@@ -2234,8 +2238,8 @@ MESSAGES: dict[str, dict[str, str]] = {
             "сообщений-источников, переданных модели, из общего баланса "
             "сообщений."
         ),
-        "rag.index_start": "♻️ Пересобрать архив",
-        "rag.index_reindex": "♻️ Пересобрать архив",
+        "rag.index_start": "♻️ Индексировать",
+        "rag.index_reindex": "♻️ Пересобрать",
         "rag.index_delete": "🗑 Удалить индекс",
         "rag.index_delete_confirm": (
             "Удалить индекс и сохранённые сообщения этого чата?"
@@ -2341,13 +2345,14 @@ MESSAGES: dict[str, dict[str, str]] = {
             "menu; there is no separate chat/period filter screen: a question "
             "always applies to the selected chat and its whole indexed "
             "archive.\n\n"
-            "<b>Index a chat first.</b> Open a chat → «⚙️ Summary settings» → "
-            "«🔎 Index for search». Indexing is an explicit action per chat: "
-            "only chats you choose enter the archive. «🔄 Reindex» rebuilds the "
-            "chat snapshot, «🗑 Delete index» removes the index and stored "
-            "messages of that chat. A full rebuild covers the chat's available "
-            "history within retention and configured caps (a forum topic is "
-            "still capped at the newest 500 messages).\n\n"
+            "<b>The archive is created automatically.</b> When archive search "
+            "is enabled, a successful summary queues the chat and creates or "
+            "updates its archive. An administrator can open the archive screen "
+            "in chat settings: «♻️ Index» creates or updates the archive, "
+            "«♻️ Rebuild» rebuilds the chat snapshot, «🗑 Delete index» removes "
+            "the index and stored messages of that chat. A full rebuild covers "
+            "the chat's available history within retention and configured caps "
+            "(a forum topic is still capped at the newest 500 messages).\n\n"
             "<b>How to ask.</b> Tap «🔎 Ask the archive» in the chat menu and "
             "send one question in a single message. The bot finds relevant "
             "fragments and answers in the interface language. Under the answer "
@@ -2510,7 +2515,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "help.limits.text": (
             "📊 <b>Limits & top-up</b>\n\n"
-            "Messages are spent on a successful summary.\n\n"
+            "Messages are spent on a successful summary and successful "
+            "archive answers — one shared balance.\n\n"
             "Sending a finished summary into its source chat returns {percent} % "
             "of the messages it was charged: once per summary and at most "
             "{per_day} sends a day. The summary goes out from your own name — "
@@ -2945,7 +2951,8 @@ MESSAGES: dict[str, dict[str, str]] = {
             "📊 <b>Message limit</b>: {used}/{limit}\n"
             "{left} left\n"
             "\n"
-            "<i>Messages are charged for a successful summary.\n"
+            "<i>Messages are charged for a successful summary and successful "
+            "archive answers.\n"
             "Sending a summary into its source chat returns {percent} % "
             "of the messages it charged.</i>"
         ),
@@ -2962,6 +2969,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "\n"
             "<i>Stars are bought inside Telegram — in the app store or in "
             "@PremiumBot. The bot never asks for card details.</i>\n"
+            "The balance is shared by summaries and archive answers.\n"
             "\n"
             "Pick a package:"
         ),
@@ -4250,8 +4258,8 @@ MESSAGES: dict[str, dict[str, str]] = {
             "successful question spends the evidence messages passed to the "
             "model from the shared message balance."
         ),
-        "rag.index_start": "♻️ Rebuild archive",
-        "rag.index_reindex": "♻️ Rebuild archive",
+        "rag.index_start": "♻️ Index",
+        "rag.index_reindex": "♻️ Rebuild",
         "rag.index_delete": "🗑 Delete index",
         "rag.index_delete_confirm": (
             "Delete the index and stored messages of this chat?"

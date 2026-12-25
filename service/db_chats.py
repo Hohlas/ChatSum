@@ -342,6 +342,13 @@ class ChatQueries:
         await self._db.execute(
             "DELETE FROM chats WHERE id = ? AND owner_id = ?",
             (int(chat_row_id), int(owner_id)))
+        # Keep the single onboarding signal in step with the history rows:
+        # deleting the owner's only summarized chat makes him a novice again.
+        await self._db.execute(
+            "UPDATE users SET has_summary = CASE WHEN EXISTS ("
+            "  SELECT 1 FROM summaries s WHERE s.owner_id = ?"
+            ") THEN 1 ELSE 0 END WHERE tg_user_id = ?",
+            (int(owner_id), int(owner_id)))
         await self._db.commit()
         files = []
         for path in paths:

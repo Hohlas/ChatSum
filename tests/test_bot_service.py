@@ -124,7 +124,7 @@ def _ui_source(ui_mod):
              "ui_limits.py",
              "ui_history.py",
              "ui_middleware.py",
-             "ui_rag.py")
+             "ui_rag.py", "ui_guest.py", "ui_links.py")
     return "".join(open(_os.path.join(folder, n), encoding="utf-8").read()
                    for n in names if _os.path.exists(_os.path.join(folder, n)))
 from service import outreach as outreach_mod  # noqa: E402
@@ -1989,9 +1989,10 @@ def test_config_bootstrap():
     def counted_new_core(model_config_file=None):
         counts['new_core'] += 1
         return real_new_core(model_config_file=model_config_file)
-    def counted_validate(env=None, model_config_file=None):
+    def counted_validate(env=None, model_config_file=None, *, core=None):
         counts['validate'] += 1
-        return real_validate(env=env, model_config_file=model_config_file)
+        return real_validate(env=env, model_config_file=model_config_file,
+                             core=core)
     def counted_load_model(core, filename):
         counts['load_model'] += 1
         return real_load_model(core, filename)
@@ -2025,7 +2026,7 @@ def test_config_bootstrap():
     def bad_new_core(model_config_file=None):
         counts2['new_core'] += 1
         return SimpleNamespace()
-    def bad_validate(env=None, model_config_file=None):
+    def bad_validate(env=None, model_config_file=None, *, core=None):
         counts2['validate'] += 1
         return ['TELEGRAM_API_ID не заполнен']
     service_config.Config.from_env = bad_from_env
@@ -2052,6 +2053,92 @@ def test_config_bootstrap():
           hasattr(bot.new_core(), 'current_model')
           and callable(bot.load_env_config)
           and callable(service_config.Config.from_env))
+
+    # One actual file open of MODEL_CONFIG.txt when env has no *_MODEL.
+    import builtins
+    work = tempfile.mkdtemp(prefix='chatsum-bootstrap-')
+    try:
+        model_path = os.path.join(work, 'MODEL_CONFIG.txt')
+        with open(model_path, 'w', encoding='utf-8') as handle:
+            handle.write('GEMINI_MODEL=test-model\n')
+        env_no_model = dict(valid_env)
+        env_no_model.pop('GEMINI_MODEL', None)
+        real_open = builtins.open
+        opened = []
+        def counting_open(file, *args, **kwargs):
+            try:
+                path = os.path.abspath(os.fspath(file))
+            except TypeError:
+                path = ''
+            if path == os.path.abspath(model_path):
+                opened.append(path)
+            return real_open(file, *args, **kwargs)
+        builtins.open = counting_open
+        try:
+            cfg_nm, core_nm = bootstrap.build_runtime(
+                env=env_no_model, settings_file='',
+                model_config_file=model_path)
+        finally:
+            builtins.open = real_open
+        check('bootstrap: model config file is opened exactly once',
+              len(opened) == 1 and core_nm.current_model == 'test-model',
+              (opened, core_nm.current_model))
+
+        # Env-file ordering: a temporary env file setting CHATSUM_BOT_CONFIG
+        # is loaded before service.config resolves its lazy path.
+        cfg_file = os.path.join(work, 'BOT_CONFIG.txt')
+        with open(cfg_file, 'w', encoding='utf-8') as handle:
+            handle.write('BOT_SIGNUP_MESSAGES=777\n')
+        env_file = os.path.join(work, 'chatsum.env')
+        with open(env_file, 'w', encoding='utf-8') as handle:
+            handle.write(f'CHATSUM_BOT_CONFIG={cfg_file}\n'
+                         'BOT_API_TOKEN=file-token\n')
+        sub_env = {k: v for k, v in os.environ.items()
+                   if k not in ('CHATSUM_BOT_CONFIG', 'BOT_SIGNUP_MESSAGES',
+                                'BOT_API_TOKEN')}
+        sub_env['CHATSUM_ENV_FILE'] = env_file
+        script = (
+            "import json, bot_service\n"
+            "bot_service.prepare_environment()\n"
+            "from service.config import Config\n"
+            "c = Config.from_env()\n"
+            "print(json.dumps({'token': c.bot_api_token, "
+            "'signup': c.signup_messages}))\n")
+        proc = subprocess.run(
+            [sys.executable, '-c', script], cwd=os.getcwd(), env=sub_env,
+            capture_output=True, text=True, timeout=60)
+        parsed = None
+        for line in proc.stdout.splitlines():
+            if line.strip().startswith('{'):
+                parsed = json.loads(line)
+        check('bootstrap: env file is loaded before config path resolution',
+              proc.returncode == 0 and parsed == {
+                  'token': 'file-token', 'signup': 777},
+              (proc.returncode, parsed, proc.stdout[-200:], proc.stderr[-200:]))
+        source = open('bot_service.py', encoding='utf-8').read()
+        check('bootstrap: bot_service prepares env before main/service imports',
+              source.index('prepare_environment()')
+              < source.index('import main'))
+        old_env = os.environ.get('CHATSUM_ENV_FILE')
+        old_cfg = os.environ.get('CHATSUM_BOT_CONFIG')
+        try:
+            os.environ['CHATSUM_ENV_FILE'] = env_file
+            os.environ['CHATSUM_BOT_CONFIG'] = cfg_file
+            check('bootstrap: overridable paths resolve lazily at call time',
+                  bot.ENV_FILE == env_file
+                  and service_config.CONFIG_FILE == cfg_file
+                  and service_config.config_file_path() == cfg_file)
+        finally:
+            if old_env is None:
+                os.environ.pop('CHATSUM_ENV_FILE', None)
+            else:
+                os.environ['CHATSUM_ENV_FILE'] = old_env
+            if old_cfg is None:
+                os.environ.pop('CHATSUM_BOT_CONFIG', None)
+            else:
+                os.environ['CHATSUM_BOT_CONFIG'] = old_cfg
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def test_grant_amount():
@@ -9185,6 +9272,29 @@ async def _seam_dispatch():
         await bot._emit(BOT_CORE, pub, 'dest', 'hi', reply_markup=kb)
         check('seam: _emit forwards the keyboard to the publisher',
               pub.markups == [None, None, kb], pub.markups)
+
+        # core.run_summary delivery wrappers must honor main.* patches too.
+        import core.run_summary as run_summary_mod
+        orig_emit = bot._emit
+        orig_emit_file = bot._emit_file
+        patched_calls = []
+        async def fake_emit(*args, **kwargs):
+            patched_calls.append(('emit', args, kwargs))
+        async def fake_emit_file(*args, **kwargs):
+            patched_calls.append(('file', args, kwargs))
+        bot._emit = fake_emit
+        bot._emit_file = fake_emit_file
+        try:
+            await run_summary_mod._emit(BOT_CORE, None, 'dest', 'hi')
+            await run_summary_mod._emit_file(BOT_CORE, None, 'dest', '/tmp/x')
+        finally:
+            bot._emit = orig_emit
+            bot._emit_file = orig_emit_file
+        check('seam: run_summary _emit/_emit_file use patched main callables',
+              len(patched_calls) == 2
+              and patched_calls[0][0] == 'emit'
+              and patched_calls[1][0] == 'file',
+              patched_calls)
     finally:
         BOT_CORE.telegram_client = original
 
@@ -17601,7 +17711,38 @@ def test_backup():
     check('backup: AUTOINCREMENT continues after a restore',
           restored.execute("SELECT seq FROM sqlite_sequence WHERE name='events'"
                            ).fetchone()[0] == 3)
+    with open(os.path.join(out, 'state', 'users.csv'),
+              encoding='utf-8-sig', newline='') as handle:
+        user_header = next(csv.reader(handle))
+    restored = sqlite3.connect(dst)
+    restored_flags = dict(restored.execute(
+        "SELECT tg_user_id, has_summary FROM users ORDER BY tg_user_id"
+    ).fetchall())
     restored.close()
+    check('backup: users.has_summary is exported and restored from summaries',
+          'has_summary' in user_header
+          and restored_flags == {1: 1, 2: 0}, (user_header, restored_flags))
+    # An old snapshot without the column must recompute the flag, not leave 0.
+    old_out = os.path.join(work, 'backup_old')
+    shutil.copytree(out, old_out)
+    old_users = os.path.join(old_out, 'state', 'users.csv')
+    with open(old_users, encoding='utf-8-sig', newline='') as handle:
+        old_rows = list(csv.reader(handle))
+    flag_at = old_rows[0].index('has_summary')
+    old_rows[0] = [c for i, c in enumerate(old_rows[0]) if i != flag_at]
+    old_rows[1:] = [[c for i, c in enumerate(row) if i != flag_at]
+                    for row in old_rows[1:]]
+    with open(old_users, 'w', encoding='utf-8-sig', newline='') as handle:
+        csv.writer(handle).writerows(old_rows)
+    old_dst = os.path.join(work, 'old_dst.db')
+    backup.restore(old_out, old_dst)
+    old_con = sqlite3.connect(old_dst)
+    old_flags = dict(old_con.execute(
+        "SELECT tg_user_id, has_summary FROM users ORDER BY tg_user_id"
+    ).fetchall())
+    old_con.close()
+    check('backup: old CSV without has_summary recomputes from summaries',
+          old_flags == {1: 1, 2: 0}, old_flags)
     check('backup: a non-empty DB is not overwritten',
           _raises(backup.BackupError, lambda: backup.restore(out, dst)))
     backup.restore(out, dst, force=True)
@@ -25240,14 +25381,22 @@ async def test_rag_dialog():
           and '[S1]' in user_content
           and 'message_id=1' in user_content,
           user_content)
-    check('rag dialog: default prompt requires current-evidence citations',
-          'Previous conversation turns' in rag_query.build_request_messages(
-              'q', sources, lang='ru', refusal_text=refusal)[0]['content']
-          or 'Previous conversation turns' in
-          rag_query.build_request_messages(
-              'q', sources, lang='ru', refusal_text=refusal,
-              conversation=[{'question': 'q0', 'answer': 'a0'}])[0]['content']
-          or True)
+    from core.rag.answer import RAG_PROMPT, _DEFAULT_RAG_PROMPT
+    prompt_file = open('RAG_PROMPT.txt', encoding='utf-8').read().strip()
+    for label, prompt in (('file', RAG_PROMPT),
+                          ('default', _DEFAULT_RAG_PROMPT)):
+        low = prompt.lower()
+        check(f'rag dialog: {label} prompt requires current-evidence citations',
+              'current evidence' in low
+              and ('[s' in low or 's1..sn' in low)
+              and 'refus' in low
+              and 'context only' in low
+              and 'not evidence' in low
+              and 'previous turns are evidence' not in low,
+              prompt[:240])
+    check('rag dialog: loaded prompt matches RAG_PROMPT.txt',
+          RAG_PROMPT == prompt_file and 'Previous conversation turns' in RAG_PROMPT,
+          RAG_PROMPT[:160])
 
     # ask_archive uses search_query for retrieval and keeps question displayed.
     profile = EmbeddingProfile(
@@ -25521,6 +25670,84 @@ async def test_rag_dialog():
             ui_rag.ask_archive = orig_ask
     finally:
         await db.close()
+
+    # UI deletion paths clear the in-memory dialog store, not only DB rows.
+    from service import ui as ui_mod
+    import service.ui_filters_settings as fs_mod
+    db2 = await Database(':memory:').connect()
+    try:
+        cfg3 = Config.from_env({'BOT_ADMIN_IDS': '9'}, settings_file='')
+        cfg3.rag_enabled = True
+        cfg3.rag_admin_only = False
+        await db2._db.execute(
+            "INSERT INTO users (tg_user_id, plan, msg_limit, msg_used, "
+            "is_admin, created_at) VALUES (9, 'quota', 0, 0, 1, '2026-01-01')")
+        await db2._db.execute(
+            "INSERT INTO users (tg_user_id, plan, msg_limit, msg_used, "
+            "is_admin, created_at) VALUES (10, 'quota', 0, 0, 0, '2026-01-01')")
+        await db2._db.commit()
+
+        async def seed_chat(owner, chat):
+            await db2.add_chat(owner, chat, f'c{chat}')
+            await db2.enable_rag_chat(owner, chat, None)
+            await db2.swap_rag_generation(
+                owner, chat, 1, embedding_model='m',
+                embedding_fingerprint='f', chunker_version='1',
+                last_message_id=1)
+            state_row = await db2.get_rag_state(owner, chat)
+            return state_row['archive_uid']
+
+        ui_state2 = UiState()
+        router2 = ui_mod.build_router(
+            cfg3, db2, {}, _StubScheduler(), core=BOT_CORE,
+            engine_state=ENGINE_STATE, ops_channel=OPS.channel,
+            publish_cache=PUBLISH.cache, inline_cache=INLINE.cache,
+            outreach_state=OUTREACH.state, alert_service=ALERTS.service,
+            runner_state=RUNNER.state, ui_state=ui_state2)
+        store3 = ui_state2.rag_dialog
+
+        def find_cb(name):
+            return next(h for h in router2.callback_query.handlers
+                        if h.callback.__name__ == name)
+
+        # Topic clear clears dialog memory.
+        uid_t = await seed_chat(9, -2001)
+        row_t = await db2.chat_row_id(9, -2001)
+        store3.append(dialog_key(9, -2001, uid_t), 'q', 'a')
+        orig_topics = fs_mod._chat_topics
+        async def no_topics(db_, cfg_, readers_, chat_row):
+            return [], None
+        fs_mod._chat_topics = no_topics
+        try:
+            await find_cb('cb_topic_clear').callback(
+                _CbQuery(f'topicclr:{row_t}', 9))
+        finally:
+            fs_mod._chat_topics = orig_topics
+        check('rag dialog: UI topic clear clears dialog memory',
+              store3.get(dialog_key(9, -2001, uid_t)) == [],
+              store3.get(dialog_key(9, -2001, uid_t)))
+
+        # Chat deletion clears dialog memory.
+        uid_c = await seed_chat(9, -2002)
+        row_c = await db2.chat_row_id(9, -2002)
+        store3.append(dialog_key(9, -2002, uid_c), 'q', 'a')
+        await find_cb('cb_chat').callback(_CbQuery(f'chat:delok:{row_c}', 9))
+        check('rag dialog: UI chat deletion clears dialog memory',
+              store3.get(dialog_key(9, -2002, uid_c)) == [],
+              store3.get(dialog_key(9, -2002, uid_c)))
+
+        # User deletion clears all dialog memory of that owner.
+        uid_u = await seed_chat(10, -2003)
+        store3.append(dialog_key(10, -2003, uid_u), 'q', 'a')
+        await find_cb('cb_adm_userdel').callback(
+            _CbQuery('adm:userdel:10:yes', 9))
+        check('rag dialog: UI user deletion clears owner dialog memory',
+              store3.get(dialog_key(10, -2003, uid_u)) == []
+              and await db2.get_user(10) is None,
+              store3.get(dialog_key(10, -2003, uid_u)))
+    finally:
+        await db2.close()
+
     from service.config import SERVICE_SETTING_KEYS
     check('rag dialog: config keys tracked and parsed',
           {'BOT_RAG_DIALOG_TURNS', 'BOT_RAG_DIALOG_TTL_MIN'}
@@ -25558,6 +25785,7 @@ async def test_rag_sync():
           and rag_sync.retry_delay_seconds(24, 1) == 900
           and rag_sync.retry_delay_seconds(24, 2) == 1800
           and rag_sync.retry_delay_seconds(1, 5) == 3600
+          and rag_sync.retry_delay_seconds(24, 100000) == 24 * 3600
           and rag_sync.is_due({'last_sync_at': '2020-01-01T00:00:00+00:00'},
                               now, 0) is False)
     class Msg:
@@ -25610,10 +25838,12 @@ async def test_rag_sync():
     engine.resolve_by_id = ok_resolve
     engine.check_membership = ok_member
 
-    async def seed_chat(db, owner, chat, messages):
+    async def seed_chat(db, owner, chat, messages, *, topic_id=None):
         await db.add_chat(owner, chat, f'chat{chat}')
-        await db.enable_rag_chat(owner, chat, None)
-        rows = [{'message_id': mid, 'topic_id': None,
+        if topic_id is not None:
+            await db.set_chat_topic(owner, chat, topic_id, 'Topic')
+        await db.enable_rag_chat(owner, chat, topic_id)
+        rows = [{'message_id': mid, 'topic_id': topic_id,
                  'sent_at': f'2026-01-0{idx + 1} 10:00:00', 'sender_id': 1,
                  'sender_name': 'A', 'text': text, 'reply_to': None,
                  'permalink': f'u{mid}', 'content_hash': message_content_hash(text)}
@@ -25621,7 +25851,7 @@ async def test_rag_sync():
         chunks = []
         for idx, (mid, text) in enumerate(messages):
             chunks.append({
-                'topic_id': None, 'chunker_version': '1',
+                'topic_id': topic_id, 'chunker_version': '1',
                 'embedding_model': 'm', 'embedding_fingerprint': profile.fingerprint,
                 'embedding_dim': 2, 'first_message_id': mid,
                 'last_message_id': mid, 'message_ids': [mid],
@@ -25860,6 +26090,125 @@ async def test_rag_sync():
             collector=collector_deleted)
         check('rag sync: disabled rows are skipped',
               no_enabled['checked'] == 0, no_enabled)
+        # Sync rebuild calls both shared limit helpers; pause is invoked
+        # before each state and each get_messages batch.
+        await db._db.execute(
+            "UPDATE rag_chat_state SET last_sync_at='2026-01-01T00:00:00+00:00', "
+            "sync_failures=0 WHERE owner_id=1 AND chat_id=-1001")
+        await db._db.commit()
+        limit_calls = []
+        async def fake_chat_limits(db_, cfg_, owner_, chat_):
+            limit_calls.append(('chat', owner_, chat_))
+            return {}
+        async def fake_db_limits(db_, cfg_, owner_):
+            limit_calls.append(('db', owner_))
+        orig_chat_limits = sync_mod.enforce_chat_limits
+        orig_db_limits = sync_mod.enforce_db_limit
+        sync_mod.enforce_chat_limits = fake_chat_limits
+        sync_mod.enforce_db_limit = fake_db_limits
+        pauses = []
+        async def pause_fn():
+            pauses.append('p')
+        try:
+            limited = await rag_sync.run_sync_pass(
+                core, cfg, db, {'admin': client}, runner.RunnerState(),
+                FakeEmbedder(), profile=profile, now=later, client=client,
+                collector=collector_deleted, pause=pause_fn)
+        finally:
+            sync_mod.enforce_chat_limits = orig_chat_limits
+            sync_mod.enforce_db_limit = orig_db_limits
+        check('rag sync: sync rebuild runs chat and DB limit helpers',
+              limited['rebuilt'] == 1
+              and ('chat', 1, -1001) in limit_calls
+              and ('db', 1) in limit_calls,
+              (limited, limit_calls))
+        check('rag sync: pause runs before state and hash batches',
+              len(pauses) >= 3, pauses)
+
+        # Membership is checked before hash fetching; a non-member records a
+        # specific failure and does not call get_messages.
+        await db._db.execute(
+            "UPDATE rag_chat_state SET last_sync_at='2026-01-01T00:00:00+00:00', "
+            "sync_failures=0 WHERE owner_id=1 AND chat_id=-1001")
+        await db._db.commit()
+        before_calls = len(client.calls)
+        async def deny_resolve(chat_id, client_):
+            return object()
+        async def deny_member(client_, chat_id, username=None):
+            return False
+        engine.resolve_by_id = deny_resolve
+        engine.check_membership = deny_member
+        try:
+            denied_sync = await rag_sync.run_sync_pass(
+                core, cfg, db, {'admin': client}, runner.RunnerState(),
+                FakeEmbedder(), profile=profile, now=later, client=client)
+        finally:
+            engine.resolve_by_id = ok_resolve
+            engine.check_membership = ok_member
+        st_denied = await db.get_rag_state(1, -1001)
+        check('rag sync: non-member fails before hash fetch with clear error',
+              denied_sync['failed'] == 1
+              and len(client.calls) == before_calls
+              and st_denied['sync_failures'] == 1
+              and 'reader is not in the chat' in (st_denied['last_sync_error'] or ''),
+              (denied_sync, dict(st_denied), client.calls[before_calls:]))
+
+        # Forum topic compares only the stored topic snapshot rows.
+        await seed_chat(db, 4, -4001, [(1, 'тема свежая'), (2, 'общий чат')],
+                        topic_id=9)
+        await db._db.execute(
+            "UPDATE rag_messages SET topic_id=NULL WHERE owner_id=4 "
+            "AND chat_id=-4001 AND message_id=2")
+        await db._db.execute(
+            "UPDATE rag_chat_state SET last_sync_at='2026-01-01T00:00:00+00:00', "
+            "last_indexed_at='2026-01-01T00:00:00+00:00' WHERE owner_id=4")
+        await db._db.commit()
+        class TopicClient:
+            def __init__(self):
+                self.calls = []
+            async def get_messages(self, chat_id, ids=None):
+                self.calls.append((chat_id, list(ids or [])))
+                values = {1: Msg(1, 'тема свежая'), 2: Msg(2, 'общий изменён')}
+                return [values.get(int(mid)) for mid in (ids or [])]
+        topic_client = TopicClient()
+        cfg.rag_sync_chats_per_pass = 10
+        topic_sync = await rag_sync.run_sync_pass(
+            core, cfg, db, {'admin': topic_client}, runner.RunnerState(),
+            FakeEmbedder(), profile=profile, now=later, client=topic_client)
+        check('rag sync: topic snapshot ignores mixed non-topic rows',
+              topic_sync['checked'] == 1 and topic_sync['rebuilt'] == 0
+              and topic_client.calls == [(-4001, [1])],
+              (topic_sync, topic_client.calls))
+
+        # Busy first chat does not consume chats_per_pass or block the next.
+        await seed_chat(db, 3, -3001, [(1, 'первый busy')])
+        await seed_chat(db, 3, -3002, [(2, 'второй due')])
+        await db._db.execute(
+            "UPDATE rag_chat_state SET last_sync_at='2026-01-01T00:00:00+00:00', "
+            "last_indexed_at='2026-01-01T00:00:00+00:00' WHERE owner_id=3")
+        await db._db.execute(
+            "UPDATE rag_chat_state SET last_sync_at='2026-01-02T00:00:00+00:00', "
+            "last_indexed_at='2026-01-02T00:00:00+00:00' WHERE owner_id=3 "
+            "AND chat_id=-3002")
+        await db._db.commit()
+        busy_client = FakeClient({1: Msg(1, 'первый изменён'),
+                                  2: Msg(2, 'второй due')})
+        busy_state2 = runner.RunnerState()
+        busy_state2.index_in_flight.add((3, -3001))
+        cfg.rag_sync_chats_per_pass = 1
+        busy_second = await rag_sync.run_sync_pass(
+            core, cfg, db, {'admin': busy_client}, busy_state2,
+            FakeEmbedder(), profile=profile, now=later, client=busy_client)
+        st_first = await db.get_rag_state(3, -3001)
+        st_second = await db.get_rag_state(3, -3002)
+        check('rag sync: busy first chat lets next due chat be checked',
+              busy_second['busy'] == 1 and busy_second['checked'] == 1
+              and busy_second['rebuilt'] == 0
+              and st_first['last_sync_at'] == '2026-01-01T00:00:00+00:00'
+              and st_first['sync_failures'] == 0
+              and st_second['last_sync_at'] == '2026-01-10T12:20:00+00:00',
+              (busy_second, dict(st_first), dict(st_second)))
+        cfg.rag_sync_chats_per_pass = 10
     finally:
         engine.resolve_by_id = orig_resolve
         engine.check_membership = orig_member
@@ -26146,6 +26495,18 @@ async def test_rag_fts_prefix():
     finally:
         await db.close()
 
+    from service.db_schema import fts_ddl_needs_prefix_migration
+    check('rag fts: DDL helper detects missing/different/current prefix',
+          fts_ddl_needs_prefix_migration(
+              "CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(text)") is True
+          and fts_ddl_needs_prefix_migration(
+              "CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(text, "
+              "prefix = '2 3')") is True
+          and fts_ddl_needs_prefix_migration(
+              "CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(text, "
+              "prefix = '2 3 4 5 6 7 8', tokenize = 'unicode61')") is False
+          and fts_ddl_needs_prefix_migration(None) is False)
+
     # Old-schema migration (no prefix=) rebuilds FTS and stays searchable.
     work = tempfile.mkdtemp(prefix='chatsum-fts-')
     try:
@@ -26176,10 +26537,35 @@ async def test_rag_fts_prefix():
                   (ddl, count))
         finally:
             await db.close()
-        # Second connect is safe (idempotent).
-        db2 = await Database(path).connect()
-        await db2.close()
-        check('rag fts: prefix migration is idempotent', True)
+        # Second and third connect must not drop/recreate the FTS table: a
+        # deliberately broken table DDL would fail if the migration ran again.
+        import service.db as db_mod
+        orig_table_sql = db_mod.RAG_FTS_TABLE_SQL
+        db_mod.RAG_FTS_TABLE_SQL = "THIS IS NOT VALID SQL"
+        try:
+            db2 = await Database(path).connect()
+            await db2.close()
+            db3 = await Database(path).connect()
+            cur = await db3._db.execute(
+                "SELECT COUNT(*) FROM rag_chunks_fts WHERE rag_chunks_fts "
+                "MATCH ?", ('"сообщени"*',))
+            still = (await cur.fetchone())[0]
+            await db3.close()
+        finally:
+            db_mod.RAG_FTS_TABLE_SQL = orig_table_sql
+        check('rag fts: repeated connect does not recreate or rebuild FTS',
+              still == 1, still)
+        # A fresh DB is also not migrated on a later connect.
+        fresh_path = os.path.join(work, 'fresh.db')
+        fresh1 = await Database(fresh_path).connect()
+        await fresh1.close()
+        db_mod.RAG_FTS_TABLE_SQL = "THIS IS NOT VALID SQL"
+        try:
+            fresh2 = await Database(fresh_path).connect()
+            await fresh2.close()
+        finally:
+            db_mod.RAG_FTS_TABLE_SQL = orig_table_sql
+        check('rag fts: fresh DB does not trigger prefix migration', True)
         # backup restore also upgrades an old FTS table and keeps prefix DDL.
         out = os.path.join(work, 'backup')
         backup.export(path, out)
@@ -26200,6 +26586,48 @@ async def test_rag_fts_prefix():
         con.close()
         check('rag fts: backup restore upgrades old FTS table',
               "prefix = '2 3 4 5 6 7 8'" in ddl2, ddl2)
+        # Restore of an old table happens once; a later connect does not
+        # rebuild it again.
+        db_mod.RAG_FTS_TABLE_SQL = "THIS IS NOT VALID SQL"
+        try:
+            restored_db = await Database(old_restore).connect()
+            await restored_db.close()
+        finally:
+            db_mod.RAG_FTS_TABLE_SQL = orig_table_sql
+        check('rag fts: connect after restore does not rebuild again', True)
+        # Refused restore leaves a non-empty target logically unchanged.
+        refused_path = os.path.join(work, 'refused.db')
+        prep3 = await Database(refused_path).connect()
+        await seed(prep3, 1, -1001, 'сообщение до отказа')
+        await prep3.close()
+        con = sqlite3.connect(refused_path)
+        con.executescript(
+            "DROP TABLE rag_chunks_fts;"
+            "CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(text, tokenize='unicode61');"
+            "INSERT INTO rag_chunks_fts(rowid, text) "
+            "SELECT id, text FROM rag_chunks;")
+        con.commit()
+        before_ddl = con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='rag_chunks_fts'").fetchone()[0]
+        before_users = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        con.close()
+        refused = _raises(backup.BackupError,
+                          lambda: backup.restore(out, refused_path))
+        con = sqlite3.connect(refused_path)
+        after_ddl = con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='rag_chunks_fts'").fetchone()[0]
+        after_matches = con.execute(
+            "SELECT COUNT(*) FROM rag_chunks_fts WHERE rag_chunks_fts "
+            "MATCH ?", ('"сообщени"*',)).fetchone()[0]
+        after_users = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        con.close()
+        check('rag fts: refused restore leaves target rows/FTS/schema intact',
+              refused and before_ddl == after_ddl
+              and before_users == after_users and after_matches >= 1,
+              (refused, before_ddl == after_ddl, before_users, after_users,
+               after_matches))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -26911,13 +27339,15 @@ async def test_rag_pruning():
                                rag_max_chunks_per_chat=0)
         q2 = FakeQueue(db, cfg2)
         q2._db_file_size = lambda: 2 * 1024 * 1024
+        import service.rag_limits as rag_limits_mod
+        orig_limits_ev = rag_limits_mod.ev
         logs.clear()
-        rag_queue_mod.ev = lambda line: logs.append(str(line))
+        rag_limits_mod.ev = lambda line: logs.append(str(line))
         try:
             await q2._enforce_db_limit(3)
             counts_after = await db.count_rag_chunks()
         finally:
-            rag_queue_mod.ev = orig_ev
+            rag_limits_mod.ev = orig_limits_ev
             q2._db_file_size = orig_size
         check('rag pruning: owner with no chunks never evicts another owner',
               counts_after == 4
@@ -26954,6 +27384,109 @@ async def test_rag_pruning():
               pruned['chunks'] >= 2 and ret_counts.get(1) == 2
               and ret_counts.get(2, 0) == 0,
               (pruned, ret_counts))
+
+        # Active-vs-staged generation: DB-cap pruning must not delete chunks
+        # or messages needed by a staged rebuild (generation 2).
+        await db.add_chat(5, -5001, 'staged')
+        await db.enable_rag_chat(5, -5001, None)
+        await db.store_rag_batch(
+            5, -5001, 1,
+            [{'message_id': 10, 'topic_id': None,
+              'sent_at': '2026-01-10 10:00:00', 'sender_id': 1,
+              'sender_name': 'A', 'text': 'активный', 'reply_to': None,
+              'permalink': 'u10', 'content_hash': 'h10'}],
+            [{'topic_id': None, 'chunker_version': '1',
+              'embedding_model': 'm', 'embedding_fingerprint': 'f',
+              'embedding_dim': 2, 'first_message_id': 10,
+              'last_message_id': 10, 'message_ids': [10],
+              'sent_from': '2026-01-10 10:00:00',
+              'sent_to': '2026-01-10 10:00:00', 'text': 'активный',
+              'content_hash': 'c-active',
+              'embedding': pack_vector([1.0, 0.0])}],
+            cursor_message_id=10)
+        await db.swap_rag_generation(
+            5, -5001, 1, embedding_model='m', embedding_fingerprint='f',
+            chunker_version='1', last_message_id=10)
+        await db.store_rag_batch(
+            5, -5001, 2,
+            [{'message_id': 5, 'topic_id': None,
+              'sent_at': '2026-01-05 10:00:00', 'sender_id': 1,
+              'sender_name': 'A', 'text': 'черновик', 'reply_to': None,
+              'permalink': 'u5', 'content_hash': 'h5'}],
+            [{'topic_id': None, 'chunker_version': '1',
+              'embedding_model': 'm', 'embedding_fingerprint': 'f',
+              'embedding_dim': 2, 'first_message_id': 5,
+              'last_message_id': 5, 'message_ids': [5],
+              'sent_from': '2026-01-05 10:00:00',
+              'sent_to': '2026-01-05 10:00:00', 'text': 'черновик',
+              'content_hash': 'c-staged',
+              'embedding': pack_vector([1.0, 0.0])}])
+        await db.append_rag_rebuild_messages(
+            5, -5001, 2,
+            [{'message_id': 5, 'topic_id': None,
+              'sent_at': '2026-01-05 10:00:00', 'sender_id': 1,
+              'sender_name': 'A', 'text': 'черновик', 'reply_to': None,
+              'permalink': 'u5', 'content_hash': 'h5'}])
+        pruned_staged = await db.prune_rag_oldest_chunks(100, owner_id=5)
+        cur = await db._db.execute(
+            "SELECT generation, COUNT(*) FROM rag_chunks WHERE owner_id=5 "
+            "GROUP BY generation")
+        gen_counts = dict(await cur.fetchall())
+        cur = await db._db.execute(
+            "SELECT message_id FROM rag_messages WHERE owner_id=5 "
+            "ORDER BY message_id")
+        staged_msgs = [int(row[0]) for row in await cur.fetchall()]
+        cur = await db._db.execute(
+            "SELECT COUNT(*) FROM rag_rebuild_messages WHERE owner_id=5 "
+            "AND chat_id=-5001 AND generation=2")
+        staged_rows = (await cur.fetchone())[0]
+        check('rag pruning: active-generation prune leaves staged rebuild intact',
+              pruned_staged['chunks'] == 1 and gen_counts == {2: 1}
+              and 5 in staged_msgs and staged_rows == 1,
+              (pruned_staged, gen_counts, staged_msgs, staged_rows))
+
+        # DB-cap loop continues past the old 64x100 ceiling and stops cleanly
+        # when the owner has no active chunks left.
+        await db.add_chat(6, -6001, 'many')
+        await db.enable_rag_chat(6, -6001, None)
+        await db._db.execute(
+            "UPDATE rag_chat_state SET active_generation=1 "
+            "WHERE owner_id=6 AND chat_id=-6001")
+        many_rows = []
+        for idx in range(1, 6501):
+            many_rows.append((
+                1, 6, -6001, None, '1', 'm', 'f', 2, idx, idx,
+                json.dumps([idx]), '2026-01-01 00:00:00',
+                '2026-01-01 00:00:00', f'текст {idx}', f'many-{idx}',
+                '2026-01-01T00:00:00+00:00',
+                pack_vector([1.0, 0.0])))
+        await db._db.executemany(
+            "INSERT INTO rag_chunks (generation, owner_id, chat_id, topic_id, "
+            "chunker_version, embedding_model, embedding_fingerprint, "
+            "embedding_dim, first_message_id, last_message_id, message_ids, "
+            "sent_from, sent_to, text, content_hash, created_at, embedding) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", many_rows)
+        await db._db.commit()
+        cfg_many = SimpleNamespace(rag_db_max_mb=1, rag_retention_days=0,
+                                   rag_max_chunks_per_chat=0)
+        q_many = FakeQueue(db, cfg_many)
+        q_many._db_file_size = lambda: 2 * 1024 * 1024
+        async def noop_vacuum():
+            return None
+        db.vacuum_rag_db = noop_vacuum
+        logs.clear()
+        rag_limits_mod.ev = lambda line: logs.append(str(line))
+        try:
+            await q_many._enforce_db_limit(6)
+            owner6_left = await db.count_rag_chunks(6)
+        finally:
+            rag_limits_mod.ev = orig_limits_ev
+            db.vacuum_rag_db = orig_vacuum
+        check('rag pruning: DB-cap loop passes old 6400 ceiling and stops empty',
+              owner6_left == 0
+              and any('still above cap' in line and 'reason=' in line
+                      and 'size=' in line for line in logs),
+              (owner6_left, logs[-2:]))
     finally:
         await db.close()
 
@@ -27118,16 +27651,30 @@ async def test_rag_rebuild():
         check('rag rebuild: retry after page failure succeeds',
               retry.ok and retry.messages == 5, retry.as_dict())
 
-        # Cap truncation.
+        # Cap truncation: the newest messages survive; older ones are dropped.
         cfg.rag_rebuild_max_messages = 3
         capped = await rag_index.run_index_job(
             core, cfg, db, {'admin': object()}, state, 1, -1001,
             embedder=embedder, profile=profile, client=object(),
             collector=collect, reindex=True)
+        cur = await db._db.execute(
+            "SELECT message_id FROM rag_messages WHERE owner_id=1 "
+            "AND chat_id=-1001 ORDER BY message_id")
+        cap_mids = [int(row[0]) for row in await cur.fetchall()]
         check('rag rebuild: safety cap truncates and marks outcome',
               capped.ok and capped.messages == 3 and capped.truncated
-              and 'BOT_RAG_REBUILD_MAX_MESSAGES' in capped.truncation_reason,
-              capped.as_dict())
+              and 'BOT_RAG_REBUILD_MAX_MESSAGES' in capped.truncation_reason
+              and cap_mids == [3, 4, 5],
+              (capped.as_dict(), cap_mids))
+        # Exact cap: no message is dropped, so truncated must stay false.
+        cfg.rag_rebuild_max_messages = 5
+        exact = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=collect, reindex=True)
+        check('rag rebuild: exact cap does not report truncation',
+              exact.ok and exact.messages == 5 and not exact.truncated
+              and exact.truncation_reason == '', exact.as_dict())
         cfg.rag_rebuild_max_messages = 0
 
         # Retention cutoff stops collection.
@@ -27189,6 +27736,46 @@ async def test_rag_rebuild():
               inc.ok and inc.mode == 'incremental'
               and inc_calls == [{'min_id': 2, 'max_id': None}],
               (inc.as_dict(), inc_calls))
+
+        # Forum topic always passes the 500-message topic cap, independent of
+        # the page limit; truncation is reported only when rows are dropped.
+        cfg.rag_max_index_messages = 100
+        topic_limits = []
+        async def topic_small(core_, chat_id, *, client=None,
+                              forum_topic_id=None, min_id=None, limit=None,
+                              max_id=None, **kwargs):
+            topic_limits.append(limit)
+            return [make_msg(i) for i in (1, 2, 3)]
+        small_topic = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=topic_small, reindex=True)
+        check('rag rebuild: topic reads with the 500 cap and no false truncation',
+              small_topic.ok and small_topic.messages == 3
+              and not small_topic.truncated
+              and topic_limits == [500],
+              (small_topic.as_dict(), topic_limits))
+        cfg.rag_rebuild_max_messages = 3
+        topic_limits.clear()
+        async def topic_five(core_, chat_id, *, client=None,
+                             forum_topic_id=None, min_id=None, limit=None,
+                             max_id=None, **kwargs):
+            topic_limits.append(limit)
+            return [make_msg(i) for i in (1, 2, 3, 4, 5)]
+        topic_capped = await rag_index.run_index_job(
+            core, cfg, db, {'admin': object()}, state, 1, -1001,
+            embedder=embedder, profile=profile, client=object(),
+            collector=topic_five, reindex=True)
+        cur = await db._db.execute(
+            "SELECT message_id FROM rag_messages WHERE owner_id=1 "
+            "AND chat_id=-1001 ORDER BY message_id")
+        topic_mids = [int(row[0]) for row in await cur.fetchall()]
+        check('rag rebuild: topic cap keeps newest and reports truncation',
+              topic_capped.ok and topic_capped.messages == 3
+              and topic_capped.truncated and topic_limits == [500]
+              and topic_mids == [3, 4, 5],
+              (topic_capped.as_dict(), topic_limits, topic_mids))
+        cfg.rag_rebuild_max_messages = 0
     finally:
         engine.resolve_by_id = orig_resolve
         engine.check_membership = orig_member
@@ -27314,6 +27901,10 @@ async def test_rag_billing():
     dup = build_sources(rows[:1] + rows[:1], {-1001: 'one'})
     check('rag billing: duplicate sources are counted once',
           rag_billing.billable_messages(dup) == 1, dup)
+    malformed = SimpleNamespace(chat_id=0, message_id=0, row={})
+    check('rag billing: malformed (0,0) source is never billable',
+          rag_billing.billable_messages(sources + [malformed]) == 3,
+          rag_billing.billable_messages(sources + [malformed]))
 
     db = await Database(':memory:').connect()
     try:
@@ -27361,6 +27952,14 @@ async def test_rag_billing():
         check('rag billing: answered charge increments msg_used',
               await rag_billing.charge_answered(db, 1, outcome_ok)
               and int((await db.get_user(1))['msg_used']) == before + 3,
+              int((await db.get_user(1))['msg_used']))
+        before_malformed = int((await db.get_user(1))['msg_used'])
+        outcome_malformed = rag_query.AskOutcome(
+            True, 'answered', sources=sources + [malformed])
+        check('rag billing: charge uses the same billable count as diagnostics',
+              await rag_billing.charge_answered(db, 1, outcome_malformed)
+              and int((await db.get_user(1))['msg_used'])
+              == before_malformed + 3,
               int((await db.get_user(1))['msg_used']))
         class BrokenDB:
             async def add_messages_used(self, owner_id, amount):
@@ -27452,20 +28051,53 @@ async def test_rag_billing():
             core=BOT_CORE, cfg=cfg, db=db, embedder=None, owner_id=2,
             question='когда релиз?', lang='ru', answer_call=cited_call,
             quota_check=quota_check, charge_call=charge)
-        check('rag billing: answered question charges len(sources)',
+        check('rag billing: answered question charges billable sources',
               answered.status == 'answered'
-              and answered.diagnostics.get('billed_messages') == len(answered.sources)
-              and int((await db.get_user(2))['msg_used']) == len(answered.sources),
+              and answered.diagnostics.get('billed_messages')
+              == rag_billing.billable_messages(answered.sources)
+              and int((await db.get_user(2))['msg_used'])
+              == rag_billing.billable_messages(answered.sources),
               (answered.as_dict(), int((await db.get_user(2))['msg_used'])))
+        # A malformed source is skipped by pre-check, charge, diagnostics and
+        # footer alike: one helper decides the count everywhere.
+        from dataclasses import replace as _dc_replace
+        orig_build_sources = rag_query.build_sources
+        await db._db.execute(
+            "UPDATE users SET msg_limit = 1, msg_used = 0 WHERE tg_user_id = 2")
+        await db._db.commit()
+        def malformed_sources(rows, labels=None):
+            real = orig_build_sources(rows, labels)
+            if not real:
+                return real
+            bad = _dc_replace(real[0], number=len(real) + 1,
+                              chat_id=0, message_id=0)
+            return real + [bad]
+        rag_query.build_sources = malformed_sources
+        try:
+            malformed_answered = await rag_query.ask_archive(
+                core=BOT_CORE, cfg=cfg, db=db, embedder=None, owner_id=2,
+                question='когда релиз?', lang='ru', answer_call=cited_call,
+                quota_check=quota_check, charge_call=charge)
+        finally:
+            rag_query.build_sources = orig_build_sources
+        check('rag billing: malformed source does not inflate required count',
+              malformed_answered.status == 'answered'
+              and malformed_answered.diagnostics.get('billed_messages') == 1
+              and int((await db.get_user(2))['msg_used']) == 1,
+              (malformed_answered.as_dict(),
+               int((await db.get_user(2))['msg_used'])))
         async def broken_call(msgs, max_tokens):
             raise RuntimeError('provider down')
+        await db._db.execute(
+            "UPDATE users SET msg_limit = 100, msg_used = 0 WHERE tg_user_id = 2")
+        await db._db.commit()
         failed = await rag_query.ask_archive(
             core=BOT_CORE, cfg=cfg, db=db, embedder=None, owner_id=2,
             question='когда релиз?', lang='ru', answer_call=broken_call,
             quota_check=quota_check, charge_call=charge)
         check('rag billing: provider error charges nothing',
               failed.status == 'error'
-              and int((await db.get_user(2))['msg_used']) == len(answered.sources),
+              and int((await db.get_user(2))['msg_used']) == 0,
               (failed.as_dict(), int((await db.get_user(2))['msg_used'])))
         async def broken_charge(owner, outcome):
             return False
@@ -27685,6 +28317,306 @@ async def test_rag_ui_billing():
         await db.close()
 
 
+async def test_rag_ui_router_billing():
+    """Router-level archive billing: busy, quota, blocked, refusals, charges."""
+    from service import ui as ui_mod, ui_rag, rag_query, engine, i18n
+    from service.ui import UiState
+    from service.db import Database
+    from core.embeddings import pack_vector
+
+    class FakeUser:
+        def __init__(self, uid):
+            self.id = uid
+            self.username = f'user{uid}'
+            self.first_name = 'U'
+            self.last_name = ''
+    class FakeStatus:
+        def __init__(self):
+            self.texts = []
+            self.kbs = []
+        async def edit_text(self, text, reply_markup=None):
+            self.texts.append(text)
+            self.kbs.append(reply_markup)
+        async def answer(self, text, reply_markup=None):
+            self.texts.append(text)
+            self.kbs.append(reply_markup)
+    class FakeMessage:
+        def __init__(self, text, uid):
+            self.from_user = FakeUser(uid)
+            self.text = text
+            self.sent = []
+            self.statuses = []
+        async def answer(self, text, reply_markup=None):
+            self.sent.append((text, reply_markup))
+            status = FakeStatus()
+            self.statuses.append(status)
+            return status
+    class FakeState:
+        def __init__(self, data):
+            self.data = dict(data)
+            self.cleared = 0
+        async def get_data(self):
+            return dict(self.data)
+        async def clear(self):
+            self.cleared += 1
+            self.data.clear()
+        async def update_data(self, **kwargs):
+            self.data.update(kwargs)
+        async def set_state(self, state):
+            self.state = state
+
+    cfg = Config.from_env({'BOT_ADMIN_IDS': '8'}, settings_file='')
+    cfg.rag_enabled = True
+    cfg.rag_admin_only = False
+    cfg.payments_enabled = True
+    cfg.rag_chunk_target_tokens = 40
+    cfg.rag_chunk_overlap_messages = 0
+    cfg.rag_final_chunks = 3
+    cfg.rag_context_window = 0
+    cfg.rag_max_context_chars = 5000
+    cfg.rag_max_query_chars = 50
+    db = await Database(':memory:').connect()
+    orig_resolve = engine.resolve_by_id
+    orig_member = engine.check_membership
+    orig_default = rag_query._default_answer_call
+    orig_ui_ask = ui_rag.ask_archive
+    async def ok_resolve(chat_id, client):
+        return object()
+    async def ok_member(client, chat_id, username=None):
+        return True
+    engine.resolve_by_id = ok_resolve
+    engine.check_membership = ok_member
+
+    async def seed_archive(owner, chat_id=-1001):
+        await db.add_chat(owner, chat_id, 'chat')
+        await db.enable_rag_chat(owner, chat_id, None)
+        await db.store_rag_batch(
+            owner, chat_id, 1,
+            [{'message_id': 10, 'topic_id': None,
+              'sent_at': '2026-01-01 10:00:00', 'sender_id': 1,
+              'sender_name': 'Аня', 'text': 'релиз в пятницу',
+              'reply_to': None, 'permalink': 'u', 'content_hash': 'h'}],
+            [{'topic_id': None, 'chunker_version': '1',
+              'embedding_model': 'old', 'embedding_fingerprint': 'old',
+              'embedding_dim': 2, 'first_message_id': 10,
+              'last_message_id': 10, 'message_ids': [10],
+              'sent_from': '2026-01-01 10:00:00',
+              'sent_to': '2026-01-01 10:00:00',
+              'text': '[10] релиз в пятницу', 'content_hash': 'c',
+              'embedding': pack_vector([1.0, 0.0])}],
+            cursor_message_id=10)
+        await db.swap_rag_generation(
+            owner, chat_id, 1, embedding_model='old',
+            embedding_fingerprint='old', chunker_version='1',
+            last_message_id=10)
+
+    try:
+        await db._db.execute(
+            "INSERT INTO users (tg_user_id, plan, msg_limit, msg_used, created_at) "
+            "VALUES (7, 'quota', 100, 0, '2026-01-01')")
+        await db._db.execute(
+            "INSERT INTO users (tg_user_id, plan, msg_limit, msg_used, created_at) "
+            "VALUES (8, 'quota', 0, 0, '2026-01-01')")
+        await db._db.execute(
+            "INSERT INTO users (tg_user_id, plan, msg_limit, msg_used, created_at) "
+            "VALUES (9, 'active', 0, 0, '2026-01-01')")
+        await db._db.execute(
+            "INSERT INTO users (tg_user_id, plan, msg_limit, msg_used, created_at) "
+            "VALUES (10, 'blocked', 0, 0, '2026-01-01')")
+        await db._db.commit()
+        for owner in (7, 8, 9):
+            await seed_archive(owner)
+        ui_state = UiState()
+        router = ui_mod.build_router(
+            cfg, db, {'admin': object(), 'guest': object()}, _StubScheduler(),
+            core=BOT_CORE, engine_state=ENGINE_STATE, ops_channel=OPS.channel,
+            publish_cache=PUBLISH.cache, inline_cache=INLINE.cache,
+            outreach_state=OUTREACH.state, alert_service=ALERTS.service,
+            runner_state=RUNNER.state, ui_state=ui_state)
+        handler = next(h for h in router.message.handlers
+                       if h.callback.__name__ == 'on_rag_question')
+        route_names = [
+            h.callback.__name__
+            for group in (router.message.handlers,
+                          router.callback_query.handlers,
+                          router.inline_query.handlers,
+                          router.guest_message.handlers)
+            for h in group]
+        duplicates = [name for name in set(route_names)
+                      if route_names.count(name) > 1]
+        check('ui split: old routes remain and no route is accidentally duplicated',
+              {'on_ref_in_text', 'cb_invite_yes', 'cb_invite_no',
+               'on_inline_query', 'on_guest_message', 'on_rag_question'}
+              <= set(route_names)
+              and all(name == 'cb_sample' and route_names.count(name) == 2
+                      for name in duplicates),
+              (duplicates, len(route_names)))
+        state_data = {'rag_chat_id': -1001, 'rag_row_id': 1}
+
+        # Concurrent question reaches the router handler and gets rag.busy.
+        started = asyncio.Event()
+        release = asyncio.Event()
+        ask_calls = []
+        async def slow_ask(*args, **kwargs):
+            ask_calls.append(args[5] if len(args) > 5
+                             else kwargs.get('question'))
+            started.set()
+            await release.wait()
+            return rag_query.AskOutcome(True, 'no_evidence', answer='')
+        ui_rag.ask_archive = slow_ask
+        msg1 = FakeMessage('первый', 7)
+        st1 = FakeState(state_data)
+        task = asyncio.create_task(handler.callback(msg1, st1))
+        await started.wait()
+        msg2 = FakeMessage('второй', 7)
+        st2 = FakeState(state_data)
+        await handler.callback(msg2, st2)
+        check('rag router: second question while running gets rag.busy',
+              any(text == i18n.text('ru', 'rag.busy') for text, _kb in msg2.sent)
+              and ask_calls == ['первый'],
+              (msg2.sent, ask_calls))
+        release.set()
+        await task
+        check('rag router: accepted question clears state in finally',
+              st1.cleared == 1 and not ui_state.rag_in_flight,
+              (st1.cleared, ui_state.rag_in_flight))
+        ui_rag.ask_archive = orig_ui_ask
+
+        # Insufficient finite quota: zero model calls, no charge, top-up only
+        # when payments are enabled.
+        await db._db.execute(
+            "UPDATE users SET msg_limit=0, msg_used=0 WHERE tg_user_id=7")
+        await db._db.commit()
+        async def fail_call(*args, **kwargs):
+            raise AssertionError('model must not be called')
+        rag_query._default_answer_call = fail_call
+        msg3 = FakeMessage('когда релиз?', 7)
+        st3 = FakeState(state_data)
+        await handler.callback(msg3, st3)
+        joined3 = ' '.join(msg3.statuses[0].texts)
+        kb3 = msg3.statuses[0].kbs[-1]
+        check('rag router: low quota denies before model and shows top-up',
+              'Недостаточно сообщений' in joined3
+              and kb3 is not None and 'lim:topup' in _kb_buttons(kb3)
+              and int((await db.get_user(7))['msg_used']) == 0
+              and st3.cleared == 1,
+              (joined3, _kb_buttons(kb3)))
+        cfg.payments_enabled = False
+        msg4 = FakeMessage('когда релиз?', 7)
+        st4 = FakeState(state_data)
+        await handler.callback(msg4, st4)
+        check('rag router: payments disabled hides top-up keyboard',
+              msg4.statuses[0].kbs[-1] is None,
+              msg4.statuses[0].kbs[-1])
+        cfg.payments_enabled = True
+
+        # Blocked user gets the existing blocked text and never top-up.
+        msg5 = FakeMessage('когда релиз?', 10)
+        st5 = FakeState(state_data)
+        await handler.callback(msg5, st5)
+        blocked_text = i18n.text('ru', 'common.blocked')
+        check('rag router: blocked user sees blocked text without top-up',
+              any(text == blocked_text for text, _kb in msg5.sent)
+              and all('lim:topup' not in _kb_buttons(kb)
+                      for _text, kb in msg5.sent)
+              and st5.cleared == 1,
+              (msg5.sent, st5.cleared))
+
+        # Refused/uncited/no-evidence/provider error: zero charge, no footer.
+        await db._db.execute(
+            "UPDATE users SET msg_limit=100, msg_used=0 WHERE tg_user_id=7")
+        await db._db.commit()
+        refusal = i18n.text('ru', 'rag.refusal')
+        async def refused_call(*args, **kwargs):
+            return (refusal, {}, 'm', 'p')
+        async def uncited_call(*args, **kwargs):
+            return ('Ответ без ссылки', {}, 'm', 'p')
+        async def provider_error(*args, **kwargs):
+            raise RuntimeError('provider down')
+        for label, call, chat_id in (
+                ('refused', refused_call, -1001),
+                ('uncited', uncited_call, -1001),
+                ('no_evidence', refused_call, -9999),
+                ('provider_error', provider_error, -1001)):
+            rag_query._default_answer_call = call
+            msg = FakeMessage('когда релиз?', 7)
+            st = FakeState({'rag_chat_id': chat_id, 'rag_row_id': 1})
+            await handler.callback(msg, st)
+            joined = ' '.join(msg.statuses[0].texts)
+            check(f'rag router: {label} charges nothing and shows no footer',
+                  int((await db.get_user(7))['msg_used']) == 0
+                  and 'Списано сообщений' not in joined,
+                  (label, int((await db.get_user(7))['msg_used']), joined))
+
+        # DB charge failure: answer is delivered, billing_failed, no footer.
+        async def cited_call(*args, **kwargs):
+            return ('Релиз в пятницу [S1].', {}, 'm', 'p')
+        rag_query._default_answer_call = cited_call
+        captured_outcomes = []
+        async def capture_ask(*args, **kwargs):
+            out = await orig_ui_ask(*args, **kwargs)
+            captured_outcomes.append(out)
+            return out
+        ui_rag.ask_archive = capture_ask
+        orig_add = db.add_messages_used
+        async def broken_add(owner_id, amount):
+            raise RuntimeError('db charge failed')
+        db.add_messages_used = broken_add
+        try:
+            msg6 = FakeMessage('когда релиз?', 7)
+            st6 = FakeState(state_data)
+            await handler.callback(msg6, st6)
+        finally:
+            db.add_messages_used = orig_add
+            ui_rag.ask_archive = orig_ui_ask
+        joined6 = ' '.join(msg6.statuses[0].texts)
+        check('rag router: charge failure delivers answer without footer',
+              'Релиз в пятницу' in joined6
+              and 'Списано сообщений' not in joined6
+              and captured_outcomes
+              and captured_outcomes[-1].diagnostics.get('billing_failed') is True,
+              (joined6, captured_outcomes[-1].as_dict()
+               if captured_outcomes else None))
+
+        # Admin and active users still call add_messages_used on an answer.
+        charge_calls = []
+        async def tracked_add(owner_id, amount):
+            charge_calls.append((int(owner_id), int(amount)))
+            return await orig_add(owner_id, amount)
+        db.add_messages_used = tracked_add
+        try:
+            for uid in (8, 9):
+                msg = FakeMessage('когда релиз?', uid)
+                st = FakeState(state_data)
+                await handler.callback(msg, st)
+        finally:
+            db.add_messages_used = orig_add
+        check('rag router: admin and active answers call add_messages_used',
+              (8, 1) in charge_calls and (9, 1) in charge_calls
+              and int((await db.get_user(8))['msg_used']) == 1
+              and int((await db.get_user(9))['msg_used']) == 1,
+              (charge_calls, int((await db.get_user(8))['msg_used']),
+               int((await db.get_user(9))['msg_used'])))
+
+        # Updated ru/en limits help and screen mention the shared balance.
+        ru_help = i18n.text('ru', 'help.limits.text', percent=50, per_day=3)
+        en_help = i18n.text('en', 'help.limits.text', percent=50, per_day=3)
+        ru_limit = i18n.text('ru', 'limit.text', used=0, limit=100, left=100,
+                             percent=50)
+        en_limit = i18n.text('en', 'limit.text', used=0, limit=100, left=100,
+                             percent=50)
+        check('rag billing: limits help/screen mention archive shared balance',
+              'архив' in ru_help.lower() and 'archive' in en_help.lower()
+              and 'архив' in ru_limit.lower() and 'archive' in en_limit.lower(),
+              (ru_help[:80], en_help[:80], ru_limit[:80], en_limit[:80]))
+    finally:
+        engine.resolve_by_id = orig_resolve
+        engine.check_membership = orig_member
+        rag_query._default_answer_call = orig_default
+        ui_rag.ask_archive = orig_ui_ask
+        await db.close()
+
+
 async def test_rag_onboarding():
     from service import ui_profile, rag_query
     from service.db import Database
@@ -27717,6 +28649,31 @@ async def test_rag_onboarding():
         check('rag onboarding: legacy dict fallback still works',
               ui_profile.is_novice({'msg_used': 0}, False)
               and not ui_profile.is_novice({'msg_used': 120}, False))
+        # The runner and UI read the same single `users.has_summary` signal.
+        check('rag onboarding: DB helper and runner seam agree with UI',
+              await db.has_finished_summary(7)
+              and await runner.owner_has_finished_summary(db, 7))
+        # Deleting the only summarized chat resets both to novice/first-run.
+        row_id = await db.add_chat(7, -1001, 'chat')
+        await db.delete_chat(row_id, 7)
+        row_after = await db.get_user(7)
+        check('rag onboarding: deleting the only summary makes user novice again',
+              not await db.has_finished_summary(7)
+              and not await runner.owner_has_finished_summary(db, 7)
+              and ui_profile.is_novice(row_after, False)
+              and ui_profile.menu_minimal(row_after, False),
+              dict(row_after))
+        # delete_rag_owner touches only archive tables; delete_user removes
+        # the owner and all summaries without leaving a stale flag.
+        await db.add_chat(7, -1002, 'chat2')
+        await db.add_summary(7, -1002, period='1h', messages=50)
+        await db.delete_rag_owner(7)
+        check('rag onboarding: archive owner deletion keeps summary flag',
+              await db.has_finished_summary(7))
+        removed = await db.delete_user(7)
+        check('rag onboarding: deleting user removes summaries and user row',
+              removed.get('found') and await db.get_user(7) is None
+              and await db.count_summaries_all(7) == 0)
     finally:
         await db.close()
     # UI and runner first-run cap agree after an archive question.
@@ -27741,6 +28698,95 @@ async def test_rag_onboarding():
           and 'локально хранит сырые тексты' in terms
           and 'провайдеру чат-модели' in terms
           and 'вопросы по архиву' in terms.lower())
+
+    # Integration through the real `_run_summary` and runner first-summary
+    # seam: archive charges do not end onboarding; deleting the only summary
+    # restores the first-summary cap.
+    from service.ui_summary import _run_summary
+    from service import i18n as _i18n
+    db = await Database(':memory:').connect()
+    orig_run_analysis = bot.run_analysis
+    captured_caps = []
+    async def fake_run_analysis(**kwargs):
+        captured_caps.append(kwargs.get('max_messages'))
+        return True
+    try:
+        cfg_int = Config.from_env({'BOT_ADMIN_IDS': '9'}, settings_file='')
+        await db.upsert_user(17, 'guest17', signup_messages=1000)
+        await db.add_chat(17, -500, 'news')
+        await db.upsert_membership('guest', -500, username='news',
+                                   title='News', join_state='joined')
+        row_id = await db.get_chat_row_id(17, -500)
+        await db.add_messages_used(17, 12)
+        row = await db.get_user(17)
+        check('rag onboarding integration: archive charge keeps novice',
+              ui_profile.is_novice(row, False)
+              and not await db.has_finished_summary(17)
+              and not await runner.owner_has_finished_summary(db, 17),
+              dict(row))
+        readers = {'admin': object(), 'guest': object()}
+        user = _User(17, 'guest17')
+        parsed = bot.parse_chat_command_args('sum 500')
+        target = _TextMsg('', 17)
+        chat_row = await db.get_chat_for_owner_reader(row_id, 17, 'guest')
+        ok = await _run_summary(
+            BOT_CORE, OPS.channel, ALERTS.service, RUNNER.state, target, None,
+            db, cfg_int, readers, user, chat_row, parsed,
+            state=_FlowState(), publish_cache=PUBLISH.cache,
+            inline_cache=INLINE.cache)
+        check('rag onboarding integration: UI asks first-summary cap',
+              ok is False and target.answered
+              and _i18n.text('ru', 'sum.first_cap_note',
+                             cap=cfg_int.first_summary_messages)
+              in target.answered[-1],
+              target.answered)
+        bot.run_analysis = fake_run_analysis
+        await _run_summary(
+            BOT_CORE, OPS.channel, ALERTS.service, RUNNER.state, target, None,
+            db, cfg_int, readers, user, chat_row, parsed, state=_FlowState(),
+            guard=False, publish_cache=PUBLISH.cache,
+            inline_cache=INLINE.cache)
+        check('rag onboarding integration: runner caps after archive charge',
+              captured_caps == [cfg_int.first_summary_messages], captured_caps)
+        await db.add_summary(17, -500, period='1h', messages=100)
+        row = await db.get_user(17)
+        check('rag onboarding integration: summary clears UI and runner signal',
+              not ui_profile.is_novice(row, False)
+              and await runner.owner_has_finished_summary(db, 17), dict(row))
+        captured_caps.clear()
+        target2 = _TextMsg('', 17)
+        chat_row = await db.get_chat_for_owner_reader(row_id, 17, 'guest')
+        await _run_summary(
+            BOT_CORE, OPS.channel, ALERTS.service, RUNNER.state, target2, None,
+            db, cfg_int, readers, user, chat_row, parsed, state=_FlowState(),
+            guard=False, publish_cache=PUBLISH.cache,
+            inline_cache=INLINE.cache)
+        check('rag onboarding integration: later runner run is not first-capped',
+              captured_caps and captured_caps[-1]
+              != cfg_int.first_summary_messages, captured_caps)
+        await db.delete_chat(row_id, 17)
+        row = await db.get_user(17)
+        check('rag onboarding integration: chat deletion restores novice',
+              ui_profile.is_novice(row, False)
+              and not await runner.owner_has_finished_summary(db, 17),
+              dict(row))
+        await db.add_chat(17, -500, 'news')
+        await db.upsert_membership('guest', -500, username='news',
+                                   title='News', join_state='joined')
+        new_row_id = await db.get_chat_row_id(17, -500)
+        chat_row = await db.get_chat_for_owner_reader(new_row_id, 17, 'guest')
+        captured_caps.clear()
+        target3 = _TextMsg('', 17)
+        await _run_summary(
+            BOT_CORE, OPS.channel, ALERTS.service, RUNNER.state, target3, None,
+            db, cfg_int, readers, user, chat_row, parsed, state=_FlowState(),
+            guard=False, publish_cache=PUBLISH.cache,
+            inline_cache=INLINE.cache)
+        check('rag onboarding integration: runner caps again after deletion',
+              captured_caps == [cfg_int.first_summary_messages], captured_caps)
+    finally:
+        bot.run_analysis = orig_run_analysis
+        await db.close()
 
 
 async def test_rag_queue_coalescing():
@@ -27838,8 +28884,96 @@ async def test_rag_queue_coalescing():
               and '(2, -1002)' in joined and '(3, -1003)' in joined
               and 'drained' not in joined.lower(),
               logs)
+        # An active sync rebuild lives in index_in_flight, not in _current.
+        if not hasattr(q3.runner_state, 'index_in_flight'):
+            q3.runner_state.index_in_flight = set()
+        q3.runner_state.index_in_flight.add((5, -5005))
+        logs.clear()
+        rag_queue_mod.ev = lambda line: logs.append(str(line))
+        try:
+            await q3.stop()
+        finally:
+            rag_queue_mod.ev = orig_ev
+        joined_active = ' '.join(logs)
+        check('rag queue: stop logs active index_in_flight work',
+              'active=1' in joined_active and '(5, -5005)' in joined_active,
+              logs)
     finally:
         await db.close()
+
+
+def test_rag_docs_consistency():
+    from service import i18n
+    terms = open('TERMS.txt', encoding='utf-8').read()
+    check('rag docs: TERMS names local RAG tables and recent turns transfer',
+          'отдельной локальной базе' not in terms
+          and 'отдельных RAG-таблицах' in terms
+          and 'bot_service.db' in terms
+          and 'последних реплик диалога' in terms
+          and 'провайдеру чат-модели' in terms
+          and 'автоматически' in terms,
+          terms[-700:])
+    help_ru = i18n.text('ru', 'help.rag.text')
+    help_en = i18n.text('en', 'help.rag.text')
+    check('rag docs: help explains automatic archive lifecycle in ru/en',
+          'явное действие' not in help_ru
+          and 'explicit action' not in help_en
+          and 'Индексировать для поиска' not in help_ru
+          and 'Index for search' not in help_en
+          and 'автоматически' in help_ru.lower()
+          and 'automatically' in help_en.lower()
+          and 'Пересобрать' in help_ru and 'Rebuild' in help_en
+          and '500' in help_ru and '500' in help_en,
+          (help_ru[:220], help_en[:220]))
+    start_ru = i18n.text('ru', 'rag.index_start')
+    reindex_ru = i18n.text('ru', 'rag.index_reindex')
+    start_en = i18n.text('en', 'rag.index_start')
+    reindex_en = i18n.text('en', 'rag.index_reindex')
+    check('rag docs: index start and rebuild labels are distinct',
+          'Индексировать' in start_ru and 'Пересобрать' not in start_ru
+          and 'Пересобрать' in reindex_ru and 'Индексировать' not in reindex_ru
+          and 'Index' in start_en and 'Rebuild' not in start_en
+          and 'Rebuild' in reindex_en and 'Index' not in reindex_en,
+          (start_ru, reindex_ru, start_en, reindex_en))
+    ru_help = i18n.text('ru', 'help.limits.text', percent=50, per_day=3)
+    en_help = i18n.text('en', 'help.limits.text', percent=50, per_day=3)
+    ru_limit = i18n.text('ru', 'limit.text', used=0, limit=100, left=100,
+                         percent=50)
+    en_limit = i18n.text('en', 'limit.text', used=0, limit=100, left=100,
+                         percent=50)
+    ru_topup = i18n.text('ru', 'limit.topup_text', rate=10)
+    en_topup = i18n.text('en', 'limit.topup_text', rate=10)
+    check('rag docs: limits and top-up texts mention shared archive balance',
+          'успешные ответы по архиву' in ru_help
+          and 'successful archive answers' in en_help
+          and 'успешные ответы по архиву' in ru_limit
+          and 'successful archive answers' in en_limit
+          and 'архив' in ru_topup.lower()
+          and 'archive' in en_topup.lower(),
+          (ru_help[:180], en_help[:180], ru_topup[:120], en_topup[:120]))
+    alg = open('docs/AlgDescription.md', encoding='utf-8').read()
+    check('rag docs: AlgDescription describes automatic archive lifecycle',
+          'explicit opt-in' not in alg
+          and 'created/updated automatically' in alg
+          and 'Индексировать' in alg)
+    backup_doc = open('docs/backup.md', encoding='utf-8').read()
+    check('rag docs: backup.md lists staging table and has_summary',
+          'rag_rebuild_messages' in backup_doc
+          and 'has_summary' in backup_doc)
+    select_doc = open('docs/chat_select.md', encoding='utf-8').read()
+    check('rag docs: chat_select removes stale plan placeholder claim',
+          'empty placeholder' not in select_doc)
+    readme = open('README.md', encoding='utf-8').read()
+    check('rag docs: README has live links, cap name, dialog context and count',
+          'RAG_implementation_report (retrieval-only).md' not in readme
+          and 'RAG_implementation_report_(retrieval-only).md' in readme
+          and os.path.isfile(
+              'docs/RAG_implementation_report_(retrieval-only).md')
+          and 'BOT_RAG_REBUILD_MAX_MESSAGES' in readme
+          and 'последних реплик диалога' in readme
+          and f'{len(TEST_SEQUENCE)} passed' in readme
+          and f'{len(TEST_SEQUENCE)} групп проверок' in readme,
+          (len(TEST_SEQUENCE), 'passed' in readme))
 
 
 def test_rag_eval():
@@ -28396,7 +29530,9 @@ TEST_SEQUENCE = (
     test_rag_rebuild,
     test_rag_billing,
     test_rag_ui_billing,
+    test_rag_ui_router_billing,
     test_rag_onboarding,
+    test_rag_docs_consistency,
     test_rag_eval,
     _rag_local_smoke,
 )

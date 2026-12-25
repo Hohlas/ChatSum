@@ -67,11 +67,15 @@ class RagQueries:
             "  s.owner_id, s.chat_id")
         return list(await cur.fetchall())
 
-    async def rag_message_hashes(self, owner_id: int, chat_id: int) -> dict:
-        cur = await self._db.execute(
-            "SELECT message_id, content_hash FROM rag_messages "
-            "WHERE owner_id = ? AND chat_id = ?",
-            (int(owner_id), int(chat_id)))
+    async def rag_message_hashes(self, owner_id: int, chat_id: int, *,
+                                 topic_id: Optional[int] = None) -> dict:
+        sql = ("SELECT message_id, content_hash FROM rag_messages "
+               "WHERE owner_id = ? AND chat_id = ?")
+        params = [int(owner_id), int(chat_id)]
+        if topic_id is not None:
+            sql += " AND topic_id = ?"
+            params.append(int(topic_id))
+        cur = await self._db.execute(sql, tuple(params))
         return {int(row["message_id"]): str(row["content_hash"] or "")
                 for row in await cur.fetchall()}
 
@@ -250,19 +254,43 @@ class RagQueries:
     async def _prune_rag_orphan_messages(self, owner_id: int, chat_id: int,
                                          *, commit: bool = False) -> int:
         owner, chat = int(owner_id), int(chat_id)
+        # Cutoff comes only from the ACTIVE generation; a staged rebuild's
+        # messages (staging table and inactive-generation chunks) are protected.
         cur = await self._db.execute(
-            "SELECT MIN(first_message_id) FROM rag_chunks "
+            "SELECT MIN(c.first_message_id) FROM rag_chunks c "
+            "JOIN rag_chat_state s ON s.owner_id = c.owner_id "
+            "  AND s.chat_id = c.chat_id "
+            "WHERE c.owner_id = ? AND c.chat_id = ? "
+            "  AND c.generation = s.active_generation", (owner, chat))
+        row = await cur.fetchone()
+        active_cutoff = row[0] if row else None
+        cur = await self._db.execute(
+            "SELECT MIN(c.first_message_id) FROM rag_chunks c "
+            "JOIN rag_chat_state s ON s.owner_id = c.owner_id "
+            "  AND s.chat_id = c.chat_id "
+            "WHERE c.owner_id = ? AND c.chat_id = ? "
+            "  AND c.generation != s.active_generation", (owner, chat))
+        row = await cur.fetchone()
+        staged_cutoff = row[0] if row else None
+        cur = await self._db.execute(
+            "SELECT MIN(message_id) FROM rag_rebuild_messages "
             "WHERE owner_id = ? AND chat_id = ?", (owner, chat))
         row = await cur.fetchone()
-        cutoff = row[0] if row else None
-        if cutoff is None:
+        staging_cutoff = row[0] if row else None
+        protected = [value for value in (staged_cutoff, staging_cutoff)
+                     if value is not None]
+        protected_min = min(protected) if protected else None
+        if active_cutoff is None and protected_min is None:
             cur = await self._db.execute(
                 "DELETE FROM rag_messages WHERE owner_id = ? AND chat_id = ?",
                 (owner, chat))
         else:
+            cutoffs = [int(value) for value in (active_cutoff, protected_min)
+                       if value is not None]
+            cutoff = min(cutoffs)
             cur = await self._db.execute(
                 "DELETE FROM rag_messages WHERE owner_id = ? AND chat_id = ? "
-                "AND message_id < ?", (owner, chat, int(cutoff)))
+                "AND message_id < ?", (owner, chat, cutoff))
         if commit:
             await self._db.commit()
         return max(int(cur.rowcount or 0), 0)
@@ -277,21 +305,34 @@ class RagQueries:
         row = await cur.fetchone()
         return int(row[0] or 0) if row else 0
 
+    async def count_active_rag_chunks(self, owner_id: int) -> int:
+        """Count chunks belonging to active generations of one owner."""
+        cur = await self._db.execute(
+            "SELECT COUNT(*) FROM rag_chunks c "
+            "JOIN rag_chat_state s ON s.owner_id = c.owner_id "
+            "  AND s.chat_id = c.chat_id "
+            "WHERE c.owner_id = ? AND c.generation = s.active_generation",
+            (int(owner_id),))
+        row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
+
     async def prune_rag_oldest_chunks(self, limit: int, *,
                                       owner_id: int) -> dict:
-        """Delete the oldest chunks of ONE owner (and orphan messages).
+        """Delete the oldest ACTIVE chunks of ONE owner (and orphan messages).
 
         The DB-size cap is a global safety limit, not a license to delete
-        another owner's archive: this helper never selects rows outside
-        `owner_id`. Retention (`prune_all_rag_archives`) stays date-based and
-        global by policy.
+        another owner's archive or a staged rebuild: only chunks whose
+        generation equals the chat's `active_generation` are selected.
+        Retention (`prune_all_rag_archives`) stays date-based and global.
         """
         count = max(1, int(limit))
         owner = int(owner_id)
         cur = await self._db.execute(
-            "SELECT id, owner_id, chat_id FROM rag_chunks "
-            "WHERE owner_id = ? "
-            "ORDER BY COALESCE(sent_to, '') ASC, id ASC LIMIT ?",
+            "SELECT c.id, c.owner_id, c.chat_id FROM rag_chunks c "
+            "JOIN rag_chat_state s ON s.owner_id = c.owner_id "
+            "  AND s.chat_id = c.chat_id "
+            "WHERE c.owner_id = ? AND c.generation = s.active_generation "
+            "ORDER BY COALESCE(c.sent_to, '') ASC, c.id ASC LIMIT ?",
             (owner, count))
         rows = await cur.fetchall()
         if not rows:

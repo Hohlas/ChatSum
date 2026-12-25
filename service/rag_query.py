@@ -21,7 +21,7 @@ from core.rag.answer import (CITATION_RE, build_request_messages, build_sources,
 from core.rag.retrieval import (build_fts_query, cap_context_messages,
                                 dedupe_overlapping, diversify_by_chat,
                                 rank_vector_ids, reciprocal_rank_fusion)
-from service import engine, i18n, quota
+from service import engine, i18n, quota, rag_billing
 from service.htmlsafe import escape_html
 from service.log import ev
 from service.rag_index import rag_state_needs_reindex
@@ -298,9 +298,11 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
                           diagnostics=_timings(retrieval_done=True),
                           coverage=coverage)
 
+    # One billing count for the pre-check, the charge, diagnostics and footer.
+    billed_messages = rag_billing.billable_messages(sources)
     # ── pre-answer quota check ─────────────────────────────────────────────
     if quota_check is not None:
-        decision = await quota_check(owner, len(sources))
+        decision = await quota_check(owner, billed_messages)
         if not getattr(decision, "allowed", False):
             reason = getattr(decision, "reason", "") or "no_quota"
             diagnostics.update({
@@ -363,7 +365,7 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
                f"{type(exc).__name__}")
             charged = False
         if charged:
-            diagnostics["billed_messages"] = len(sources)
+            diagnostics["billed_messages"] = billed_messages
         else:
             diagnostics["billing_failed"] = True
     ev(f"rag ask owner={owner} status={status} chunks={len(selected_ids)} "

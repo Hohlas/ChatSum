@@ -31,8 +31,18 @@ _REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Tracked file with the non-secret service settings. Overridable for tests and
 # unusual deployments (CHATSUM_BOT_CONFIG); missing file -> built-in defaults.
-CONFIG_FILE = os.environ.get(
-    "CHATSUM_BOT_CONFIG", os.path.join(_REPO_DIR, "BOT_CONFIG.txt"))
+# Resolved lazily at call time: the env file may be loaded after import.
+_DEFAULT_CONFIG_FILE = os.path.join(_REPO_DIR, "BOT_CONFIG.txt")
+
+
+def config_file_path() -> str:
+    return os.environ.get("CHATSUM_BOT_CONFIG") or _DEFAULT_CONFIG_FILE
+
+
+def __getattr__(name):
+    if name == "CONFIG_FILE":
+        return config_file_path()
+    raise AttributeError(name)
 
 # Keys read from CONFIG_FILE. Never secrets: a secret accidentally pasted into
 # a tracked file must not be used.
@@ -168,7 +178,7 @@ def load_settings(path: Optional[str] = None,
     {} so the built-in defaults apply.
     """
     values = {}
-    path = CONFIG_FILE if path is None else path
+    path = config_file_path() if path is None else path
     if not path or not os.path.isfile(path):
         return values
     known = set(keys)
@@ -733,7 +743,8 @@ class Config:
         """
         if env is None:
             env = os.environ
-            settings_file = CONFIG_FILE if settings_file is None else settings_file
+            settings_file = (config_file_path() if settings_file is None
+                             else settings_file)
         values = dict(env)
         if settings_file:
             for name, value in load_settings(settings_file).items():

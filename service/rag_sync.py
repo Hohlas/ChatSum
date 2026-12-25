@@ -15,8 +15,9 @@ from core.embeddings import profile_from_core
 from core.rag.chunking import message_content_hash
 from service import engine
 from service.log import ev
-from service.rag_index import (RagIndexBusy, rag_state_needs_reindex,
-                               run_index_job)
+from service.rag_limits import enforce_chat_limits, enforce_db_limit
+from service.rag_index import (RagIndexBusy, check_reader_access,
+                               rag_state_needs_reindex, run_index_job)
 
 BACKOFF_BASE_SEC = 15 * 60
 
@@ -61,7 +62,8 @@ def retry_delay_seconds(interval_hours: int, failures: int) -> float:
     if interval <= 0:
         return 0.0
     failures = max(1, int(failures or 1))
-    delay = BACKOFF_BASE_SEC * (2 ** (failures - 1))
+    exponent = min(failures - 1, 20)
+    delay = BACKOFF_BASE_SEC * (2 ** exponent)
     return min(interval, float(delay))
 
 
@@ -132,13 +134,16 @@ async def _fetch_batch(client, chat_id, ids):
     return [result]
 
 
-async def _chat_hashes_fresh(db, cfg, client, owner: int, chat: int) -> bool:
-    stored = await db.rag_message_hashes(owner, chat)
+async def _chat_hashes_fresh(db, cfg, client, owner: int, chat: int, *,
+                             topic_id=None, pause=None) -> bool:
+    stored = await db.rag_message_hashes(owner, chat, topic_id=topic_id)
     if not stored:
         return True
     batch_size = max(1, int(getattr(cfg, "rag_sync_batch_messages", 100) or 100))
     ids = sorted(stored)
     for offset in range(0, len(ids), batch_size):
+        if pause is not None:
+            await pause()
         batch = ids[offset:offset + batch_size]
         fetched = await _fetch_batch(client, chat, batch)
         batch_hashes = {mid: stored[mid] for mid in batch}
@@ -168,13 +173,14 @@ async def run_sync_pass(core, cfg, db, readers, runner_state, embedder, *,
     for state in states:
         if summary["checked"] >= limit:
             break
+        if pause is not None:
+            await pause()
         owner, chat = int(state["owner_id"]), int(state["chat_id"])
         if rag_state_needs_reindex(state, profile):
             summary["skipped"] += 1
             continue
         if not is_due(state, now_dt, interval):
             continue
-        summary["checked"] += 1
         try:
             chat_client = client
             if chat_client is None and client_for is not None:
@@ -185,10 +191,22 @@ async def run_sync_pass(core, cfg, db, readers, runner_state, embedder, *,
                 chat_client = (readers or {}).get(reader_key)
             if chat_client is None:
                 raise RuntimeError("reader_unavailable")
+            allowed, access_error = await check_reader_access(
+                db, owner, chat, chat_client)
+            if not allowed:
+                await db.rag_sync_failure(owner, chat, access_error, stamp)
+                summary["failed"] += 1
+                summary["checked"] += 1
+                ev(f"rag sync: access failed owner={owner} chat={chat} "
+                   f"error={access_error}")
+                continue
+            topic_id, _ = await db.get_chat_topic(owner, chat)
             fresh = await _chat_hashes_fresh(
-                db, cfg, chat_client, owner, chat)
+                db, cfg, chat_client, owner, chat,
+                topic_id=topic_id, pause=pause)
             if fresh:
                 await db.rag_sync_success(owner, chat, stamp)
+                summary["checked"] += 1
                 continue
             outcome = await run_index_job(
                 core, cfg, db, readers, runner_state, owner, chat,
@@ -196,13 +214,17 @@ async def run_sync_pass(core, cfg, db, readers, runner_state, embedder, *,
                 client=chat_client, collector=collector, pause=pause)
             if outcome.ok:
                 await db.rag_sync_success(owner, chat, stamp)
+                await enforce_chat_limits(db, cfg, owner, chat)
+                await enforce_db_limit(db, cfg, owner)
                 summary["rebuilt"] += 1
+                summary["checked"] += 1
                 ev(f"rag sync: rebuilt owner={owner} chat={chat} "
                    f"messages={outcome.messages} chunks={outcome.chunks}")
             else:
                 await db.rag_sync_failure(
                     owner, chat, outcome.error or "index_failed", stamp)
                 summary["failed"] += 1
+                summary["checked"] += 1
                 ev(f"rag sync: rebuild failed owner={owner} chat={chat} "
                    f"error={str(outcome.error or '')[:120]}")
         except RagIndexBusy:
@@ -215,6 +237,7 @@ async def run_sync_pass(core, cfg, db, readers, runner_state, embedder, *,
             except Exception:
                 pass
             summary["failed"] += 1
+            summary["checked"] += 1
             ev(f"rag sync: failed owner={owner} chat={chat} "
                f"error={type(exc).__name__}")
     return summary

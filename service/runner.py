@@ -651,6 +651,20 @@ async def _wait_for_slot(runner_state, bot, db, target, owner_id: int, chat_name
         waiting.discard(key)
 
 
+async def owner_has_finished_summary(db, owner_id: int) -> bool:
+    """The runner's onboarding seam: same `users.has_summary` as the UI.
+
+    A lookup failure keeps the previous conservative behavior (not a first
+    summary) so a transient DB error does not offer the first-run cap twice.
+    """
+    try:
+        return bool(await db.has_finished_summary(owner_id))
+    except Exception as exc:
+        ev(f"summary first-run lookup failed user_id={owner_id}: "
+           f"{type(exc).__name__}")
+        return True
+
+
 async def _run_for_owner(core, ops_channel, alert_service, runner_state, cfg, db, bot, readers, owner_id: int,
                          chat_id: int, parsed: dict, *, origin: str, target=None,
                          publish: bool = None,
@@ -806,12 +820,7 @@ async def _run_for_owner(core, ops_channel, alert_service, runner_state, cfg, db
         _set_outcome(outcome, "chat_unavailable")
         return False
 
-    try:
-        first_summary = await db.count_summaries_all(owner_id) == 0
-    except Exception as exc:
-        ev(f"summary first-run lookup failed user_id={owner_id}: "
-           f"{type(exc).__name__}")
-        first_summary = False
+    first_summary = not await owner_has_finished_summary(db, owner_id)
     first_cap = first_run_cap(cfg, is_admin, first_summary)
     # ONE number bounds the run (see `message_cap`). The user never sees the
     # internal floor `min_summary_messages`: he is told only how much is missing

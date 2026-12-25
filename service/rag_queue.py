@@ -16,89 +16,10 @@ from datetime import datetime, timedelta, timezone
 
 from service.log import ev
 from service import rag_sync
+from service.rag_limits import (cutoff_for, _db_file_size,  # noqa: F401
+                                enforce_chat_limits, enforce_db_limit)
 from service.rag_index import (RagIndexBusy, rag_state_needs_reindex,
                                run_index_job)
-
-
-def cutoff_for(cfg):
-    days = int(getattr(cfg, "rag_retention_days", 180) or 0)
-    if days <= 0:
-        return None
-    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
-        "%Y-%m-%d %H:%M:%S")
-
-
-def _db_file_size(db) -> int:
-    path = getattr(db, "path", "") or ""
-    if not path or path == ":memory:":
-        return 0
-    total = 0
-    for name in (path, path + "-wal"):
-        try:
-            total += os.path.getsize(name)
-        except OSError:
-            pass
-    return total
-
-
-async def enforce_chat_limits(db, cfg, owner: int, chat: int) -> dict:
-    """Apply retention and per-chat chunk cap after an index run.
-
-    Shared by the queue worker and the admin UI rebuild path so both paths
-    enforce the same limits.
-    """
-    result = {"chunks": 0, "messages": 0, "chat_cap_trimmed": 0}
-    cutoff = cutoff_for(cfg)
-    if cutoff is not None:
-        pruned = await db.prune_rag_chat(owner, chat, cutoff)
-        result["chunks"] += int(pruned.get("chunks") or 0)
-        result["messages"] += int(pruned.get("messages") or 0)
-        if pruned.get("chunks") or pruned.get("messages"):
-            ev(f"rag retention: chat owner={owner} chat={chat} "
-               f"messages={pruned['messages']} chunks={pruned['chunks']}")
-    cap = int(getattr(cfg, "rag_max_chunks_per_chat", 1500) or 0)
-    if cap > 0:
-        dropped = await db.prune_rag_chat_max_chunks(owner, chat, cap)
-        result["chat_cap_trimmed"] = int(dropped or 0)
-        if dropped:
-            ev(f"rag limit: chat owner={owner} chat={chat} "
-               f"dropped_chunks={dropped} cap={cap}")
-    return result
-
-
-async def enforce_db_limit(db, cfg, owner_id: int, *,
-                           db_size_fn=None) -> None:
-    """Owner-scoped DB-size cap: prune only `owner_id`'s oldest chunks."""
-    max_mb = int(getattr(cfg, "rag_db_max_mb", 500) or 0)
-    size_fn = db_size_fn or (lambda: _db_file_size(db))
-    if max_mb <= 0 or not size_fn():
-        return
-    owner = int(owner_id)
-    max_bytes = max_mb * 1024 * 1024
-    for _round in range(64):
-        size = size_fn()
-        if size <= max_bytes:
-            return
-        owner_total = await db.count_rag_chunks(owner)
-        if owner_total <= 0:
-            break
-        excess = size - max_bytes
-        drop = max(1, min(
-            100, owner_total,
-            int(math.ceil(owner_total * (excess / max(1, size))))))
-        removed = await db.prune_rag_oldest_chunks(drop, owner_id=owner)
-        if not removed["chunks"]:
-            break
-        # SQLite only returns pages to the OS after VACUUM; this is the
-        # heavy low-frequency step and only runs when the cap is crossed.
-        await db.vacuum_rag_db()
-        ev(f"rag limit: owner={owner} db_size={size} max={max_bytes} "
-           f"dropped_chunks={removed['chunks']} "
-           f"dropped_messages={removed['messages']}")
-    size = size_fn()
-    if size > max_bytes:
-        ev(f"rag limit: db still above cap owner={owner} size={size} "
-           f"max={max_bytes} (owner has no chunks left or non-RAG data)")
 
 
 class RagIndexQueue:
@@ -135,10 +56,12 @@ class RagIndexQueue:
         pending = list(self._pending)
         current = [self._current] if self._current is not None else []
         rerun = sorted(self._rerun)
+        active = sorted(getattr(self.runner_state, "index_in_flight", ()) or ())
         ev(f"rag queue: stopping pending={len(pending)} "
            f"current={len(current)} rerun={len(rerun)} "
-           f"pending_keys={pending} current_keys={current} "
-           f"rerun_keys={rerun}")
+           f"active={len(active)} pending_keys={pending} "
+           f"current_keys={current} rerun_keys={rerun} "
+           f"active_keys={active}")
         if self._task is not None:
             self._task.cancel()
             try:

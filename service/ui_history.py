@@ -166,6 +166,11 @@ def register_history_handlers(router, *, cfg, db, scheduler, alert_service,
                      else f"row={parts[2]}")
             result = await db.delete_chat(parts[2], cb.from_user.id)
             if result['found']:
+                if chat_row is not None:
+                    dialog_store = getattr(ui_state, "rag_dialog", None)
+                    if dialog_store is not None:
+                        dialog_store.clear_chat(cb.from_user.id,
+                                                int(chat_row["chat_id"]))
                 ev(f"chat removed user_id={cb.from_user.id} row={parts[2]} "
                    f"schedules={result['schedules']} filters={result['filters']} "
                    f"summaries={result['summaries']} files={len(result['files'])}")

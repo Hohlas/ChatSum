@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from service import engine
 from service.log import ev
+from core.collect import TOPIC_READ_LIMIT
 from core.embeddings import EmbeddingError, pack_vector, profile_from_core
 from core.rag.chunking import (SourceMessage, chunk_messages,
                                message_content_hash)
@@ -93,6 +94,29 @@ async def load_excluded_users(core, db, owner_id: int, chat_id: int) -> list:
     if values:
         return list(values)
     return list(getattr(core, "excluded_users", None) or ())
+
+
+async def check_reader_access(db, owner_id: int, chat_id: int, client):
+    """Resolve the chat and verify reader membership with indexer rules.
+
+    Returns `(allowed, error)`; the same check gates indexing and freshness
+    sync so a chat the reader cannot access is not treated as a hash mismatch.
+    """
+    owner, chat = int(owner_id), int(chat_id)
+    row_id = await db.chat_row_id(owner, chat)
+    chat_row = (await db.get_chat_for_owner(row_id, owner)
+                if row_id is not None else None)
+    if chat_row is None:
+        return False, "chat is not in the owner's list"
+    username = chat_row["username"] if chat_row["username"] else None
+    try:
+        await engine.resolve_by_id(chat, client)
+        member = await engine.check_membership(client, chat, username)
+    except Exception:
+        member = False
+    if not member:
+        return False, "reader is not in the chat"
+    return True, ""
 
 
 def rag_state_needs_reindex(state, profile) -> bool:
@@ -244,13 +268,10 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
             client = (readers or {}).get(reader_key)
         if client is None:
             return _fail_status(db, owner, chat, "reader account is unavailable")
-        try:
-            await engine.resolve_by_id(chat, client)
-            member = await engine.check_membership(client, chat, username)
-        except Exception:
-            member = False
-        if not member:
-            return _fail_status(db, owner, chat, "reader is not in the chat")
+        allowed, access_error = await check_reader_access(
+            db, owner, chat, client)
+        if not allowed:
+            return _fail_status(db, owner, chat, access_error)
 
         state = await db.get_rag_state(owner, chat)
         stale = rag_state_needs_reindex(state, profile)
@@ -271,6 +292,7 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
             pages = 0
             truncated = False
             truncation_reason = ""
+            dropped_by_cap = False
             try:
                 excluded = await load_excluded_users(core, db, owner, chat)
                 collect_fn = collector or _default_collector()
@@ -296,10 +318,12 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                     if retention_days > 0:
                         page_args.setdefault("days", retention_days)
                     if topic_id is not None:
+                        # A forum topic is one bounded newest-500 read,
+                        # independent of the page limit configured for chats.
                         raw = await collect_fn(
                             core, chat, client=client,
-                            forum_topic_id=topic_id, limit=page_limit,
-                            **page_args)
+                            forum_topic_id=topic_id,
+                            limit=TOPIC_READ_LIMIT, **page_args)
                     else:
                         raw = await collect_fn(
                             core, chat, client=client,
@@ -325,10 +349,11 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                     if rebuild_cap > 0:
                         remaining = max(0, rebuild_cap - total_messages)
                         if len(normalized) > remaining:
-                            normalized = normalized[:remaining]
-                            truncated = True
-                            truncation_reason = (
-                                f"BOT_RAG_REBUILD_MAX_MESSAGES={rebuild_cap}")
+                            # Pages are oldest-to-newest: keep the newest
+                            # messages of the boundary page, never the oldest.
+                            normalized = (normalized[-remaining:]
+                                          if remaining > 0 else [])
+                            dropped_by_cap = True
                     if normalized:
                         await db.append_rag_rebuild_messages(
                             owner, chat, generation, normalized)
@@ -339,8 +364,30 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                     _notify_progress(progress, pages, None, total_messages, 0,
                                      phase="collect", pages=pages)
                     if rebuild_cap > 0 and total_messages >= rebuild_cap:
-                        truncated = True
-                        if not truncation_reason:
+                        has_older = False
+                        # Exact-cap history must not be labelled truncated:
+                        # only a dropped row or an older page counts.
+                        if (not dropped_by_cap and topic_id is None
+                                and not hit_cutoff and raw_ids
+                                and len(raw) >= page_limit):
+                            probe_args = dict(period_args)
+                            if retention_days > 0:
+                                probe_args.setdefault("days", retention_days)
+                            older = await collect_fn(
+                                core, chat, client=client,
+                                forum_topic_id=None, limit=1,
+                                max_id=min(raw_ids), **probe_args)
+                            if cutoff is not None and older:
+                                older = [
+                                    item for item in older
+                                    if not (str(item.get("sent_at")
+                                                or item.get("date") or "")
+                                            and str(item.get("sent_at")
+                                                     or item.get("date") or "")
+                                            < cutoff)]
+                            has_older = bool(older)
+                        if dropped_by_cap or has_older:
+                            truncated = True
                             truncation_reason = (
                                 f"BOT_RAG_REBUILD_MAX_MESSAGES={rebuild_cap}")
                         break

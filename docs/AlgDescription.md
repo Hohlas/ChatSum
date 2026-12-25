@@ -574,12 +574,16 @@ deducted from `usage`; an LLM answer does record provider tokens in
   or vectors. `bot_service.py` warms it up at startup when RAG is enabled; if
   the model is missing or invalid it logs an error and keeps lexical-only mode
   instead of crashing.
-- **Archive data.** Tables in `service/db_schema.py`: `rag_chat_state` (one
-  row per owner/chat, explicit opt-in, topic, active generation, embedding
-  profile, cursor, status/error), `rag_messages` (normalized source messages
-  with sender/date/reply/permalink), `rag_chunks` (tokenizer-aware chunks,
-  message ids, hashes, packed float32 vectors, generation), and FTS5
-  `rag_chunks_fts`. FTS DDL, cleanup triggers and all RAG queries live in
+- **Archive data and lifecycle.** Tables in `service/db_schema.py`:
+  `rag_chat_state` (one row per owner/chat; created/updated automatically
+  after a successful summary when RAG is enabled, with topic, active
+  generation, embedding profile, cursor, status/error), `rag_messages`
+  (normalized source messages with sender/date/reply/permalink),
+  `rag_rebuild_messages` (staging for paged full rebuilds), `rag_chunks`
+  (tokenizer-aware chunks, message ids, hashes, packed float32 vectors,
+  generation), and FTS5 `rag_chunks_fts`. Explicit admin actions remain the
+  archive screen's index/rebuild/delete controls; there is no separate opt-in
+  step before the first automatic archive. FTS DDL, cleanup triggers and all RAG queries live in
   `service/db_rag.py::RagQueries`. FTS5 is probed on `Database.connect` and
   backup restore; a build without FTS5 still starts and lexical retrieval
   degrades to empty. Every SQL read/write carries the authenticated owner id.
@@ -590,10 +594,13 @@ deducted from `usage`; an LLM answer does record provider tokens in
   `BOT_RAG_SYNC_CHATS_PER_PASS`; stale embedding profiles and `indexing` rows
   skipped), fetches the stored message ids in `BOT_RAG_SYNC_BATCH_MESSAGES`
   batches via `get_messages(ids=...)`, and compares hashes using the same
-  `archive_message_text` + `message_content_hash` path as indexing. A missing
-  or changed message triggers one full paged rebuild; failure applies bounded
-  backoff (`sync_failures`, `last_sync_error`, `last_sync_at`) and `RagIndexBusy`
-  retries next pass without counting a permanent failure. Message text is
+  `archive_message_text` + `message_content_hash` path as indexing. Membership
+  is checked with the indexer rules before hash fetching; a forum topic compares
+  only its stored topic snapshot. A missing or changed message triggers one full
+  paged rebuild followed by the same chat/DB limit helpers as the queue/UI;
+  failure applies bounded backoff (`sync_failures`, `last_sync_error`,
+  `last_sync_at`) and `RagIndexBusy` is not counted against `checked` or
+  `chats_per_pass`, so a busy chat cannot block other due chats. Message text is
   never logged or stored in sync state; before the next check the snapshot can
   be stale and the admin rebuild button gives an immediate fresh snapshot.
 - **Collection and filtering.** `core.collect.collect_archive_messages` is a
@@ -684,9 +691,13 @@ deducted from `usage`; an LLM answer does record provider tokens in
   global menu button and no separate chat/period filter screen), the
   question → searching → answer flow with source links and coverage (plus
   bounded per-chat dialog memory from `UiState.rag_dialog`), and the
-  chat-settings action «Индексировать для поиска» with
-  status/messages/chunks/date coverage/last error, «Переиндексировать» and
-  «Удалить индекс» with confirmation. The screen shows «нужна переиндексация»
+  chat-settings action «♻️ Индексировать» (and «♻️ Пересобрать» when an
+  archive already exists) with status/messages/chunks/date coverage/last
+  error, and «Удалить индекс» with confirmation. UI composition boundary:
+  `service/ui.py` keeps router composition, onboarding/menu/help and the
+  chat-add entry points thin; Guest Mode lives in `service/ui_guest.py`,
+  inline queries in `service/ui_inline.py`, and plain-link/invite handling in
+  `service/ui_links.py`, each registered through `register_*_handlers`. The screen shows «нужна переиндексация»
   whenever the model/fingerprint/chunker differs from the configured profile,
   and discloses before indexing that embeddings are local while raw texts are
   stored locally and questions/fragments go to the chat model provider. One

@@ -103,7 +103,7 @@ def register_admin_panel_handlers(router, *, cfg, db, readers, core,
                                   ops_channel, publish_cache, engine_state,
                                   outreach_state, alert_service, scheduler,
                                   states, cancel_words, cancel_texts,
-                                  iso, now_utc) -> None:
+                                  iso, now_utc, ui_state=None) -> None:
     """Registers the admin panel, admin letters and `adm:*` callbacks."""
     UI = states
     CANCEL_WORDS = cancel_words
@@ -1139,6 +1139,9 @@ def register_admin_panel_handlers(router, *, cfg, db, readers, core,
             await _show_screen(cb, text, kb)
             return
         result = await db.delete_user(uid)
+        dialog_store = getattr(ui_state, "rag_dialog", None)
+        if dialog_store is not None:
+            dialog_store.clear_owner(uid)
         for path in result.get("files") or []:
             try:
                 os.remove(path)

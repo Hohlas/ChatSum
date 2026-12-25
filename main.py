@@ -51,7 +51,18 @@ from core.commands import *  # noqa: F401,F403
 # читает, конфиг не проверяет и процесс не завершает.
 # Путь переопределяется переменной CHATSUM_ENV_FILE.
 # Внутри репозитория файла с секретами нет и быть не должно.
-ENV_FILE = os.environ.get('CHATSUM_ENV_FILE', '/etc/chatsum/chatsum.env')
+# Resolved lazily so loading the env file after import still works.
+_DEFAULT_ENV_FILE = '/etc/chatsum/chatsum.env'
+
+
+def env_file_path() -> str:
+    return os.environ.get('CHATSUM_ENV_FILE') or _DEFAULT_ENV_FILE
+
+
+def __getattr__(name):
+    if name == 'ENV_FILE':
+        return env_file_path()
+    raise AttributeError(name)
 
 
 def _env_api_keys(source, base_name):
@@ -75,7 +86,7 @@ def _env_api_keys(source, base_name):
     return keys
 
 
-def validate_config(env=None, model_config_file=None):
+def validate_config(env=None, model_config_file=None, *, core=None):
     """
     Проверяет, что конфигурация заполнена реальными значениями, а не заглушками.
 
@@ -83,6 +94,8 @@ def validate_config(env=None, model_config_file=None):
     настройка, а вход одноразового генератора строковых сессий
     (tools/gen_reserve_session.py). Reads the core registry
     `CORE_ENV_KEYS`/`CORE_MODEL_ENV_KEYS`/`CORE_LLM_KEY_BASES`.
+    `core` may carry an already-loaded `current_model`, so bootstrap does not
+    open MODEL_CONFIG.txt a second time.
     """
     source = os.environ if env is None else env
 
@@ -92,11 +105,14 @@ def validate_config(env=None, model_config_file=None):
     api_id = get('TELEGRAM_API_ID')
     api_hash = get('TELEGRAM_API_HASH')
     llm_model = ''
-    for name in CORE_MODEL_ENV_KEYS:
-        value = get(name)
-        if value:
-            llm_model = value
-            break
+    if core is not None:
+        llm_model = str(getattr(core, 'current_model', '') or '').strip()
+    if not llm_model:
+        for name in CORE_MODEL_ENV_KEYS:
+            value = get(name)
+            if value:
+                llm_model = value
+                break
     if not llm_model:
         # Model lives in MODEL_CONFIG.txt (env is fallback only). Accept a
         # file value here too, so *_MODEL moving out of the secrets file does
@@ -153,13 +169,14 @@ def _config_errors_or_exit():
     config_errors = validate_config()
     if not config_errors:
         return
-    print(f"\n❌ Ошибки конфигурации в файле секретов ({ENV_FILE}):")
+    env_file = env_file_path()
+    print(f"\n❌ Ошибки конфигурации в файле секретов ({env_file}):")
 
     for error in config_errors:
         print(f"   • {error}")
 
     print("\n📝 Инструкция:")
-    print(f"   1. Откройте файл секретов {ENV_FILE}")
+    print(f"   1. Откройте файл секретов {env_file}")
     print("   2. Замените все значения-заглушки на ваши реальные API ключи")
     print("   3. Перезапустите бота")
     print("\n💡 Где получить ключи:")

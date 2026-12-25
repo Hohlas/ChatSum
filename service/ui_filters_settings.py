@@ -34,7 +34,8 @@ from service.uiformat import _chat_title, _chat_title_html, _row_field
 def register_filters_settings_handlers(router, *, cfg, db, readers,
                                         engine_state, alert_service,
                                         user_reader, language_view, states,
-                                        cancel_words, delivery_labels) -> None:
+                                        cancel_words, delivery_labels,
+                                        ui_state=None) -> None:
     """Registers chat settings, filters and delivery/settings handlers."""
     UI = states
     _user_reader = user_reader
@@ -107,6 +108,9 @@ def register_filters_settings_handlers(router, *, cfg, db, readers,
             return
         await db.set_chat_topic(cb.from_user.id, chat_row["chat_id"],
                                 topic_id, chosen["title"])
+        dialog_store = getattr(ui_state, "rag_dialog", None)
+        if dialog_store is not None:
+            dialog_store.clear_chat(cb.from_user.id, int(chat_row["chat_id"]))
         ev(f"chat topic set user_id={cb.from_user.id} "
            f"chat={_chat_title(chat_row)} topic={topic_id}")
         await _rec(db, cb.from_user.id, "prefs_changed",
@@ -127,6 +131,9 @@ def register_filters_settings_handlers(router, *, cfg, db, readers,
             await _ack(cb, t("common.chat_not_found"))
             return
         await db.set_chat_topic(cb.from_user.id, chat_row["chat_id"], None)
+        dialog_store = getattr(ui_state, "rag_dialog", None)
+        if dialog_store is not None:
+            dialog_store.clear_chat(cb.from_user.id, int(chat_row["chat_id"]))
         ev(f"chat topic cleared user_id={cb.from_user.id} "
            f"chat={_chat_title(chat_row)}")
         await _rec(db, cb.from_user.id, "prefs_changed",
