@@ -9,6 +9,7 @@ a date range; ranking/fusion live in `core.rag.retrieval`.
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Optional
 
 from service.db_common import _utcnow_iso
@@ -53,31 +54,111 @@ class RagQueries:
             "AND status != 'indexing' ORDER BY owner_id, chat_id")
         return await cur.fetchall()
 
+    async def list_rag_sync_states(self) -> list:
+        """Eligible rows for freshness reconciliation (non-campaign chats)."""
+        cur = await self._db.execute(
+            "SELECT s.* FROM rag_chat_state s "
+            "JOIN chats c ON c.owner_id = s.owner_id "
+            "  AND c.chat_id = s.chat_id "
+            "WHERE s.enabled = 1 AND s.active_generation IS NOT NULL "
+            "  AND s.status IN ('idle', 'failed') "
+            "  AND COALESCE(c.campaign, '') = '' "
+            "ORDER BY COALESCE(s.last_sync_at, s.last_indexed_at, '') ASC, "
+            "  s.owner_id, s.chat_id")
+        return list(await cur.fetchall())
+
+    async def rag_message_hashes(self, owner_id: int, chat_id: int) -> dict:
+        cur = await self._db.execute(
+            "SELECT message_id, content_hash FROM rag_messages "
+            "WHERE owner_id = ? AND chat_id = ?",
+            (int(owner_id), int(chat_id)))
+        return {int(row["message_id"]): str(row["content_hash"] or "")
+                for row in await cur.fetchall()}
+
+    async def rag_sync_success(self, owner_id: int, chat_id: int,
+                               now: str) -> None:
+        await self._db.execute(
+            "UPDATE rag_chat_state SET last_sync_at = ?, sync_failures = 0, "
+            "last_sync_error = NULL WHERE owner_id = ? AND chat_id = ?",
+            (str(now), int(owner_id), int(chat_id)))
+        await self._db.commit()
+
+    async def rag_sync_failure(self, owner_id: int, chat_id: int,
+                               error: str, now: str) -> int:
+        await self._db.execute(
+            "UPDATE rag_chat_state SET "
+            "  sync_failures = COALESCE(sync_failures, 0) + 1, "
+            "  last_sync_error = ?, last_sync_at = ? "
+            "WHERE owner_id = ? AND chat_id = ?",
+            (str(error or "sync_failed")[:200], str(now),
+             int(owner_id), int(chat_id)))
+        await self._db.commit()
+        state = await self.get_rag_state(owner_id, chat_id)
+        return int(state["sync_failures"] or 0) if state is not None else 0
+
+    async def recover_interrupted_rag_indexing(self) -> int:
+        """Reset `indexing` rows left by a restart; discard staged generations.
+
+        Keeps the active generation's chunks and `rag_messages` readable. Rows
+        already idle/failed are untouched; calling twice is a no-op.
+        """
+        cur = await self._db.execute(
+            "SELECT owner_id, chat_id, active_generation "
+            "FROM rag_chat_state WHERE status = 'indexing'")
+        rows = list(await cur.fetchall())
+        if not rows:
+            return 0
+        staging_exists = await self._table_columns("rag_rebuild_messages") is not None
+        for row in rows:
+            owner, chat = int(row["owner_id"]), int(row["chat_id"])
+            active = row["active_generation"]
+            if active is None:
+                where = "owner_id = ? AND chat_id = ?"
+                params = (owner, chat)
+            else:
+                where = "owner_id = ? AND chat_id = ? AND generation != ?"
+                params = (owner, chat, int(active))
+            await self._rag_delete_fts(where, params)
+            await self._db.execute(
+                f"DELETE FROM rag_chunks WHERE {where}", params)
+            if staging_exists:
+                await self._db.execute(
+                    f"DELETE FROM rag_rebuild_messages WHERE {where}", params)
+            await self._db.execute(
+                "UPDATE rag_chat_state SET status = 'failed', "
+                "last_error = 'interrupted by service restart' "
+                "WHERE owner_id = ? AND chat_id = ?", (owner, chat))
+        await self._db.commit()
+        return len(rows)
+
     async def enable_rag_chat(self, owner_id: int, chat_id: int,
                               topic_id: Optional[int] = None) -> None:
         """Explicit opt-in: creates/updates the state row (does not build)."""
         await self._db.execute(
             "INSERT INTO rag_chat_state "
-            "(owner_id, chat_id, topic_id, enabled, status) "
-            "VALUES (?, ?, ?, 1, 'idle') "
+            "(owner_id, chat_id, topic_id, enabled, status, archive_uid) "
+            "VALUES (?, ?, ?, 1, 'idle', ?) "
             "ON CONFLICT(owner_id, chat_id) DO UPDATE SET "
             "  topic_id = excluded.topic_id, enabled = 1, "
             "  last_error = NULL, "
+            "  archive_uid = COALESCE(rag_chat_state.archive_uid, "
+            "                          excluded.archive_uid), "
             "  status = CASE WHEN rag_chat_state.status = 'indexing' "
             "                THEN 'indexing' ELSE 'idle' END",
             (int(owner_id), int(chat_id),
-             None if topic_id is None else int(topic_id)))
+             None if topic_id is None else int(topic_id),
+             uuid.uuid4().hex))
         await self._db.commit()
 
     async def set_rag_status(self, owner_id: int, chat_id: int,
                              status: str, error: Optional[str] = None) -> None:
         await self._db.execute(
             "INSERT INTO rag_chat_state "
-            "(owner_id, chat_id, enabled, status, last_error) "
-            "VALUES (?, ?, 1, ?, ?) "
+            "(owner_id, chat_id, enabled, status, last_error, archive_uid) "
+            "VALUES (?, ?, 1, ?, ?, ?) "
             "ON CONFLICT(owner_id, chat_id) DO UPDATE SET "
             "  status = excluded.status, last_error = excluded.last_error",
-            (int(owner_id), int(chat_id), status, error))
+            (int(owner_id), int(chat_id), status, error, uuid.uuid4().hex))
         await self._db.commit()
 
     async def delete_rag_archive(self, owner_id: int, chat_id: int) -> dict:
@@ -86,7 +167,8 @@ class RagQueries:
         await self._rag_delete_fts("owner_id = ? AND chat_id = ?",
                                    (owner, chat))
         counts = {}
-        for table in ("rag_chunks", "rag_messages", "rag_chat_state"):
+        for table in ("rag_chunks", "rag_messages", "rag_rebuild_messages",
+                      "rag_chat_state"):
             cur = await self._db.execute(
                 f"DELETE FROM {table} WHERE owner_id = ? AND chat_id = ?",
                 (owner, chat))
@@ -98,7 +180,8 @@ class RagQueries:
         """Clear every archive of one owner (used by user deletion)."""
         owner = int(owner_id)
         await self._rag_delete_fts("owner_id = ?", (owner,))
-        for table in ("rag_chunks", "rag_messages", "rag_chat_state"):
+        for table in ("rag_chunks", "rag_messages", "rag_rebuild_messages",
+                      "rag_chat_state"):
             await self._db.execute(
                 f"DELETE FROM {table} WHERE owner_id = ?", (owner,))
         await self._db.commit()
@@ -184,17 +267,32 @@ class RagQueries:
             await self._db.commit()
         return max(int(cur.rowcount or 0), 0)
 
-    async def count_rag_chunks(self) -> int:
-        cur = await self._db.execute("SELECT COUNT(*) FROM rag_chunks")
+    async def count_rag_chunks(self, owner_id: Optional[int] = None) -> int:
+        if owner_id is None:
+            cur = await self._db.execute("SELECT COUNT(*) FROM rag_chunks")
+        else:
+            cur = await self._db.execute(
+                "SELECT COUNT(*) FROM rag_chunks WHERE owner_id = ?",
+                (int(owner_id),))
         row = await cur.fetchone()
         return int(row[0] or 0) if row else 0
 
-    async def prune_rag_oldest_chunks(self, limit: int) -> dict:
-        """Delete globally oldest chunks (and orphan messages) for the DB cap."""
+    async def prune_rag_oldest_chunks(self, limit: int, *,
+                                      owner_id: int) -> dict:
+        """Delete the oldest chunks of ONE owner (and orphan messages).
+
+        The DB-size cap is a global safety limit, not a license to delete
+        another owner's archive: this helper never selects rows outside
+        `owner_id`. Retention (`prune_all_rag_archives`) stays date-based and
+        global by policy.
+        """
         count = max(1, int(limit))
+        owner = int(owner_id)
         cur = await self._db.execute(
             "SELECT id, owner_id, chat_id FROM rag_chunks "
-            "ORDER BY COALESCE(sent_to, '') ASC, id ASC LIMIT ?", (count,))
+            "WHERE owner_id = ? "
+            "ORDER BY COALESCE(sent_to, '') ASC, id ASC LIMIT ?",
+            (owner, count))
         rows = await cur.fetchall()
         if not rows:
             return {"chunks": 0, "messages": 0}
@@ -205,8 +303,8 @@ class RagQueries:
             f"DELETE FROM rag_chunks WHERE id IN ({marks})", ids)
         affected = {(int(row["owner_id"]), int(row["chat_id"])) for row in rows}
         messages = 0
-        for owner, chat in affected:
-            messages += await self._prune_rag_orphan_messages(owner, chat)
+        for owner_id_row, chat in affected:
+            messages += await self._prune_rag_orphan_messages(owner_id_row, chat)
         await self._db.commit()
         return {"chunks": len(ids), "messages": messages}
 
@@ -279,6 +377,60 @@ class RagQueries:
             await self._db.commit()
         return len(rows)
 
+    async def append_rag_rebuild_messages(self, owner_id: int, chat_id: int,
+                                          generation: int, messages: list, *,
+                                          commit: bool = True) -> int:
+        """Append one normalized page to the generation's rebuild staging."""
+        if not messages:
+            return 0
+        owner, chat, gen = int(owner_id), int(chat_id), int(generation)
+        rows = []
+        for msg in messages:
+            rows.append((
+                owner, chat, gen, int(msg["message_id"]), msg.get("topic_id"),
+                msg.get("sent_at"), msg.get("sender_id"),
+                msg.get("sender_name"), msg["text"], msg.get("reply_to"),
+                msg.get("permalink"), msg["content_hash"],
+                msg.get("indexed_at") or _utcnow_iso()))
+        await self._db.executemany(
+            "INSERT INTO rag_rebuild_messages "
+            "(owner_id, chat_id, generation, message_id, topic_id, sent_at, "
+            " sender_id, sender_name, text, reply_to, permalink, content_hash, "
+            " indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(owner_id, chat_id, generation, message_id) DO UPDATE SET "
+            "  topic_id = excluded.topic_id, sent_at = excluded.sent_at, "
+            "  sender_id = excluded.sender_id, sender_name = excluded.sender_name, "
+            "  text = excluded.text, reply_to = excluded.reply_to, "
+            "  permalink = excluded.permalink, content_hash = excluded.content_hash, "
+            "  indexed_at = excluded.indexed_at",
+            rows)
+        if commit:
+            await self._db.commit()
+        return len(rows)
+
+    async def rag_rebuild_messages_page(self, owner_id: int, chat_id: int,
+                                        generation: int, *, after_message_id=0,
+                                        limit: int = 16) -> list:
+        """Read one staging batch in message-id order (dicts for chunking)."""
+        cur = await self._db.execute(
+            "SELECT message_id, topic_id, sent_at, sender_id, sender_name, "
+            "text, reply_to, permalink, content_hash "
+            "FROM rag_rebuild_messages WHERE owner_id = ? AND chat_id = ? "
+            "AND generation = ? AND message_id > ? "
+            "ORDER BY message_id LIMIT ?",
+            (int(owner_id), int(chat_id), int(generation),
+             int(after_message_id or 0), max(1, int(limit))))
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def count_rag_rebuild_messages(self, owner_id: int, chat_id: int,
+                                         generation: int) -> int:
+        cur = await self._db.execute(
+            "SELECT COUNT(*) FROM rag_rebuild_messages "
+            "WHERE owner_id = ? AND chat_id = ? AND generation = ?",
+            (int(owner_id), int(chat_id), int(generation)))
+        row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
+
     async def store_rag_batch(self, owner_id: int, chat_id: int, generation: int,
                               messages: list, chunks: list, *,
                               cursor_message_id: Optional[int] = None,
@@ -334,12 +486,13 @@ class RagQueries:
                         (chunk_id, chunk["text"]))
                 inserted += 1
             if cursor_message_id is not None:
+                stamp = _utcnow_iso()
                 await self._db.execute(
                     "UPDATE rag_chat_state SET "
                     "  last_message_id = MAX(COALESCE(last_message_id, 0), ?), "
-                    "  last_indexed_at = ? "
+                    "  last_indexed_at = ?, last_sync_at = ? "
                     "WHERE owner_id = ? AND chat_id = ?",
-                    (int(cursor_message_id), _utcnow_iso(), owner, chat))
+                    (int(cursor_message_id), stamp, stamp, owner, chat))
             if status is not None:
                 await self._db.execute(
                     "UPDATE rag_chat_state SET status = ?, last_error = ? "
@@ -359,7 +512,8 @@ class RagQueries:
                                   chunker_version: str,
                                   last_message_id: Optional[int],
                                   indexed_at: Optional[str] = None,
-                                  messages: Optional[list] = None) -> None:
+                                  messages: Optional[list] = None,
+                                  from_staging: bool = False) -> None:
         """Make a completed rebuild active and replace its message snapshot.
 
         All deletes/inserts/state changes are one transaction: a failure rolls
@@ -382,12 +536,38 @@ class RagQueries:
                     (owner, chat))
                 await self.upsert_rag_messages(
                     owner, chat, messages, commit=False)
+                if from_staging:
+                    await self._db.execute(
+                        "DELETE FROM rag_rebuild_messages "
+                        "WHERE owner_id = ? AND chat_id = ? AND generation = ?",
+                        (owner, chat, gen))
+            elif from_staging:
+                await self._db.execute(
+                    "DELETE FROM rag_messages WHERE owner_id = ? AND chat_id = ?",
+                    (owner, chat))
+                await self._db.execute(
+                    "INSERT INTO rag_messages "
+                    "(owner_id, chat_id, message_id, topic_id, sent_at, "
+                    " sender_id, sender_name, text, reply_to, permalink, "
+                    " content_hash, indexed_at) "
+                    "SELECT owner_id, chat_id, message_id, topic_id, sent_at, "
+                    " sender_id, sender_name, text, reply_to, permalink, "
+                    " content_hash, indexed_at FROM rag_rebuild_messages "
+                    "WHERE owner_id = ? AND chat_id = ? AND generation = ? "
+                    "ORDER BY message_id",
+                    (owner, chat, gen))
+                await self._db.execute(
+                    "DELETE FROM rag_rebuild_messages "
+                    "WHERE owner_id = ? AND chat_id = ? AND generation = ?",
+                    (owner, chat, gen))
+            stamp = indexed_at or _utcnow_iso()
             await self._db.execute(
                 "INSERT INTO rag_chat_state "
                 "(owner_id, chat_id, enabled, status, embedding_model, "
                 " embedding_fingerprint, chunker_version, active_generation, "
-                " last_message_id, last_indexed_at, last_error) "
-                "VALUES (?, ?, 1, 'idle', ?, ?, ?, ?, ?, ?, NULL) "
+                " last_message_id, last_indexed_at, last_sync_at, last_error, "
+                " archive_uid) "
+                "VALUES (?, ?, 1, 'idle', ?, ?, ?, ?, ?, ?, ?, NULL, ?) "
                 "ON CONFLICT(owner_id, chat_id) DO UPDATE SET "
                 "  enabled = 1, status = 'idle', "
                 "  embedding_model = excluded.embedding_model, "
@@ -396,11 +576,13 @@ class RagQueries:
                 "  active_generation = excluded.active_generation, "
                 "  last_message_id = excluded.last_message_id, "
                 "  last_indexed_at = excluded.last_indexed_at, "
-                "  last_error = NULL",
+                "  last_sync_at = excluded.last_sync_at, "
+                "  last_error = NULL, "
+                "  archive_uid = excluded.archive_uid",
                 (owner, chat, embedding_model, embedding_fingerprint,
                  str(chunker_version), gen,
                  None if last_message_id is None else int(last_message_id),
-                 indexed_at or _utcnow_iso()))
+                 stamp, stamp, uuid.uuid4().hex))
             await self._db.commit()
         except Exception:
             await self._db.rollback()
@@ -417,6 +599,10 @@ class RagQueries:
             cur = await self._db.execute(
                 "DELETE FROM rag_chunks WHERE owner_id = ? AND chat_id = ? "
                 "AND generation = ?", (owner, chat, gen))
+            await self._db.execute(
+                "DELETE FROM rag_rebuild_messages "
+                "WHERE owner_id = ? AND chat_id = ? AND generation = ?",
+                (owner, chat, gen))
             return max(int(cur.rowcount or 0), 0)
         # Drop every generation except the one being activated.
         await self._rag_delete_fts(
@@ -425,6 +611,10 @@ class RagQueries:
         await self._db.execute(
             "DELETE FROM rag_chunks WHERE owner_id = ? AND chat_id = ? "
             "AND generation != ?", (owner, chat, gen))
+        await self._db.execute(
+            "DELETE FROM rag_rebuild_messages "
+            "WHERE owner_id = ? AND chat_id = ? AND generation != ?",
+            (owner, chat, gen))
         return 0
 
     async def discard_rag_generation(self, owner_id: int, chat_id: int,
@@ -477,23 +667,13 @@ class RagQueries:
                                                           int(limit)))
         return list(await cur.fetchall())
 
-    async def rag_vector_candidates(self, owner_id: int, *,
-                                    chat_ids=None, date_from=None,
-                                    date_to=None, embedding_model=None,
-                                    embedding_fingerprint=None,
-                                    chunker_version=None,
-                                    limit: Optional[int] = None) -> list:
-        """Active-generation chunks whose model/chunker matches the config.
-
-        Cosine ranking is done in `core.rag.retrieval` (pure function); this
-        query only enforces owner/chat/date/generation/model isolation. Without
-        `limit` every matching row is returned so the exact scan takes the true
-        top N by similarity (not the first N by row id).
-        """
+    def _rag_vector_where(self, owner_id: int, *, chat_ids=None,
+                          date_from=None, date_to=None, embedding_model=None,
+                          embedding_fingerprint=None, chunker_version=None):
         scope, params = self._rag_scope_sql(owner_id, chat_ids, date_from,
                                             date_to)
         if scope is None:
-            return []
+            return None, []
         where = [
             scope,
             "s.active_generation = c.generation",
@@ -510,16 +690,75 @@ class RagQueries:
         if chunker_version is not None:
             where.append("c.chunker_version = ?")
             params.append(str(chunker_version))
+        return " AND ".join(where), params
+
+    async def rag_vector_candidates(self, owner_id: int, *,
+                                    chat_ids=None, date_from=None,
+                                    date_to=None, embedding_model=None,
+                                    embedding_fingerprint=None,
+                                    chunker_version=None,
+                                    limit: Optional[int] = None) -> list:
+        """Active-generation chunks whose model/chunker matches the config.
+
+        Cosine ranking is done in `core.rag.retrieval` (pure function); this
+        query only enforces owner/chat/date/generation/model isolation. Without
+        `limit` every matching row is returned so the exact scan takes the true
+        top N by similarity (not the first N by row id).
+        """
+        where, params = self._rag_vector_where(
+            owner_id, chat_ids=chat_ids, date_from=date_from,
+            date_to=date_to, embedding_model=embedding_model,
+            embedding_fingerprint=embedding_fingerprint,
+            chunker_version=chunker_version)
+        if where is None:
+            return []
         sql = (
             "SELECT c.* FROM rag_chunks c "
             "JOIN rag_chat_state s ON s.owner_id = c.owner_id "
             "  AND s.chat_id = c.chat_id "
-            f"WHERE {' AND '.join(where)} ORDER BY c.id")
+            f"WHERE {where} ORDER BY c.id")
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))
         cur = await self._db.execute(sql, tuple(params))
         return list(await cur.fetchall())
+
+    async def rag_vector_scoring_rows(self, owner_id: int, *,
+                                      chat_ids=None, date_from=None,
+                                      date_to=None, embedding_model=None,
+                                      embedding_fingerprint=None,
+                                      chunker_version=None) -> list:
+        """Light rows for vector scoring: id, chat_id, embedding only."""
+        where, params = self._rag_vector_where(
+            owner_id, chat_ids=chat_ids, date_from=date_from,
+            date_to=date_to, embedding_model=embedding_model,
+            embedding_fingerprint=embedding_fingerprint,
+            chunker_version=chunker_version)
+        if where is None:
+            return []
+        sql = (
+            "SELECT c.id, c.chat_id, c.embedding FROM rag_chunks c "
+            "JOIN rag_chat_state s ON s.owner_id = c.owner_id "
+            "  AND s.chat_id = c.chat_id "
+            f"WHERE {where} ORDER BY c.id")
+        cur = await self._db.execute(sql, tuple(params))
+        return list(await cur.fetchall())
+
+    async def rag_chunks_by_ids(self, owner_id: int, chunk_ids: list) -> dict:
+        """Owner-scoped batched full chunk rows keyed by chunk id."""
+        ids = [int(item) for item in (chunk_ids or ())]
+        if not ids:
+            return {}
+        result = {}
+        for offset in range(0, len(ids), 400):
+            batch = ids[offset:offset + 400]
+            cur = await self._db.execute(
+                "SELECT * FROM rag_chunks WHERE owner_id = ? "
+                f"AND id IN ({', '.join('?' * len(batch))})",
+                (int(owner_id), *batch))
+            for row in await cur.fetchall():
+                result[int(row["id"])] = row
+        return result
 
     async def rag_state_rows(self, owner_id: int) -> list:
         """Enabled/known states of one owner, joined with active coverage."""

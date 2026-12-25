@@ -20,7 +20,7 @@ from core.rag.answer import (CITATION_RE, build_request_messages, build_sources,
                              source_url, validate_answer)
 from core.rag.retrieval import (build_fts_query, cap_context_messages,
                                 dedupe_overlapping, diversify_by_chat,
-                                rank_vectors, reciprocal_rank_fusion)
+                                rank_vector_ids, reciprocal_rank_fusion)
 from service import engine, i18n, quota
 from service.htmlsafe import escape_html
 from service.log import ev
@@ -36,7 +36,7 @@ CHARS_PER_TOKEN_ESTIMATE = 3.0
 class AskOutcome:
     ok: bool
     status: str                     # answered | refused | refused_uncited |
-                                    # no_evidence | error
+                                    # no_evidence | no_quota | blocked | error
     answer: str = ""
     sources: list = field(default_factory=list)
     diagnostics: dict = field(default_factory=dict)
@@ -140,8 +140,14 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
                       *, chat_ids=None, date_from=None, date_to=None,
                       lang: str = "en", role: str = None,
                       answer_call=None, retrieval_mode: str = "hybrid",
-                      answer: bool = True, profile=None) -> AskOutcome:
-    """Retrieve evidence and answer one independent question."""
+                      answer: bool = True, profile=None,
+                      quota_check=None, charge_call=None,
+                      conversation=None, search_query=None) -> AskOutcome:
+    """Retrieve evidence and answer one question.
+
+    Billing callbacks are optional: retrieval-only/tool callers leave them
+    ``None`` and keep the old behavior. ``conversation``/``search_query`` are
+    optional bounded dialog-memory inputs (see Task 6B)."""
     start = time.monotonic()
     owner = int(owner_id)
     text_question = str(question or "").strip()
@@ -183,8 +189,11 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
     scope_chat_ids = [int(state["chat_id"]) for state in scope_states]
 
     # ── lexical branch ─────────────────────────────────────────────────────
+    retrieval_question = str(search_query or text_question).strip()
+    if not retrieval_question:
+        retrieval_question = text_question
     lexical_rows = []
-    fts_expr = build_fts_query(text_question)
+    fts_expr = build_fts_query(retrieval_question)
     if retrieval_mode == "vector":
         fts_expr = ""
     if fts_expr:
@@ -199,7 +208,7 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
         diagnostics["empty_query_terms"] = True
 
     # ── vector branch (only where model/fingerprint/chunker match) ─────────
-    vector_ranked = []
+    vector_ids_ranked = []
     vector_ids = [int(state["chat_id"]) for state in scope_states
                   if not rag_state_needs_reindex(state, profile)]
     stale_ids = [int(state["chat_id"]) for state in scope_states
@@ -212,15 +221,16 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
         diagnostics["embeddings_unavailable"] = True
     elif vector_ids:
         try:
-            batch = await embedder.embed_query(text_question)
+            batch = await embedder.embed_query(retrieval_question)
             query_vector = batch.vectors[0]
-            candidates = await db.rag_vector_candidates(
+            candidates = await db.rag_vector_scoring_rows(
                 owner, chat_ids=vector_ids, date_from=date_from,
                 date_to=date_to, embedding_model=profile.model_id,
                 embedding_fingerprint=profile.fingerprint,
-                chunker_version=profile.chunker_version, limit=None)
-            vector_ranked = rank_vectors(
+                chunker_version=profile.chunker_version)
+            vector_ranked = rank_vector_ids(
                 candidates, query_vector, cfg.rag_vector_top)
+            vector_ids_ranked = [chunk_id for chunk_id, _score in vector_ranked]
             diagnostics["vector_candidates"] = len(candidates)
         except Exception as exc:              # noqa: BLE001
             diagnostics["embeddings_error"] = type(exc).__name__
@@ -228,12 +238,16 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
         diagnostics["vector_no_matching_generation"] = True
 
     lexical_ids = [int(row["id"]) for row in lexical_rows]
-    vector_ids_ranked = [int(row["id"]) for row, _score in vector_ranked]
     rows_by_id = {}
     for row in lexical_rows:
         rows_by_id[int(row["id"])] = row
-    for row, _score in vector_ranked:
-        rows_by_id[int(row["id"])] = row
+    # Full rows for every top vector candidate are needed before dedupe
+    # (message_ids) and context expansion (first/last_message_id/chat_id).
+    if vector_ids_ranked:
+        missing = [chunk_id for chunk_id in vector_ids_ranked
+                   if chunk_id not in rows_by_id]
+        if missing:
+            rows_by_id.update(await db.rag_chunks_by_ids(owner, missing))
     diagnostics["lexical_candidates"] = len(lexical_ids)
     diagnostics["vector_candidates_kept"] = len(vector_ids_ranked)
 
@@ -284,9 +298,24 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
                           diagnostics=_timings(retrieval_done=True),
                           coverage=coverage)
 
+    # ── pre-answer quota check ─────────────────────────────────────────────
+    if quota_check is not None:
+        decision = await quota_check(owner, len(sources))
+        if not getattr(decision, "allowed", False):
+            reason = getattr(decision, "reason", "") or "no_quota"
+            diagnostics.update({
+                "reason": reason,
+                "required_messages": int(getattr(decision, "required", 0) or 0),
+                "remaining_messages": getattr(decision, "remaining", None),
+            })
+            return AskOutcome(True, reason, answer="", sources=[],
+                              diagnostics=_timings(retrieval_done=True),
+                              coverage=coverage)
+
     # ── grounded answer ────────────────────────────────────────────────────
     request_messages = build_request_messages(
-        text_question, sources, lang=lang, refusal_text=refusal)
+        text_question, sources, lang=lang, refusal_text=refusal,
+        conversation=conversation)
     diagnostics["retrieval_elapsed_sec"] = round(time.monotonic() - start, 3)
     call = answer_call
     if call is None:
@@ -323,12 +352,24 @@ async def ask_archive(core, cfg, db, embedder, owner_id: int, question: str,
     diagnostics["valid_citations"] = check.valid_citations
     diagnostics["removed_markers"] = check.removed_markers
     diagnostics = _timings()
+    outcome = AskOutcome(True, status, answer=answer, sources=sources,
+                         diagnostics=diagnostics, usage=usage, model=model,
+                         provider=provider, coverage=coverage)
+    if status == "answered" and charge_call is not None:
+        try:
+            charged = bool(await charge_call(owner, outcome))
+        except Exception as exc:              # noqa: BLE001
+            ev(f"rag billing callback failed owner={owner}: "
+               f"{type(exc).__name__}")
+            charged = False
+        if charged:
+            diagnostics["billed_messages"] = len(sources)
+        else:
+            diagnostics["billing_failed"] = True
     ev(f"rag ask owner={owner} status={status} chunks={len(selected_ids)} "
        f"sources={len(sources)} model={model} provider={provider} "
        f"elapsed_s={diagnostics['elapsed_sec']:.2f}")
-    return AskOutcome(True, status, answer=answer, sources=sources,
-                      diagnostics=diagnostics, usage=usage, model=model,
-                      provider=provider, coverage=coverage)
+    return outcome
 
 
 def _coverage_for_states(states: list) -> dict:
@@ -375,7 +416,7 @@ def render_answer_html(outcome: AskOutcome, lang: str) -> str:
     body = CITATION_RE.sub(_link, escaped)
     # The answer is collapsed under a spoiler; every quote below it is tied to
     # the source message by a code-built link (never model-supplied HTML).
-    lines = [f"<tg-spoiler>{body}</tg-spoiler>"]
+    lines = [f"<tg-spoiler>{body}</tg-spoiler>"] if body else []
     cited_numbers = (
         {int(match.group(1)) for match in CITATION_RE.finditer(
             str(outcome.answer or ""))}

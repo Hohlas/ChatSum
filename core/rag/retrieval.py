@@ -18,6 +18,43 @@ import numpy as np
 RRF_K = 60
 
 
+_CYRILLIC_WORD_RE = re.compile(r"^[А-Яа-яЁё]+$")
+
+# Ordered inflectional suffixes for a deterministic, bounded prefix heuristic.
+# -ия/-ие/-иями are deliberately not stripped as whole suffixes: they include
+# the stem vowel (сообщение/сообщения -> сообщени), matching the documented
+# examples and the actual noun stems.
+_RU_INFLECTION_SUFFIXES = (
+    "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими", "ая", "яя",
+    "ое", "ее", "ые", "ую", "юю", "ой", "ей", "ый", "ий", "ах", "ях",
+    "ов", "ев", "ам", "ям", "ом", "ем", "ью", "а", "я", "о", "е", "ы", "и",
+    "у", "ю", "ь",
+)
+_RU_SUFFIXES_BY_LENGTH = tuple(sorted(_RU_INFLECTION_SUFFIXES,
+                                      key=len, reverse=True))
+
+
+def normalize_query_term(term: str) -> str:
+    """Bounded Russian prefix normalization for one FTS query term.
+
+    This is a documented heuristic, not a full Russian stemmer: Cyrillic words
+    of length >= 5 lose the longest matching inflectional suffix while the
+    remaining prefix stays >= 4 characters. Shorter/non-Cyrillic tokens are
+    returned unchanged.
+    """
+    raw = str(term or "")
+    if len(raw) < 5 or not _CYRILLIC_WORD_RE.match(raw):
+        return raw
+    lower = raw.lower()
+    for suffix in _RU_SUFFIXES_BY_LENGTH:
+        if lower.endswith(suffix):
+            prefix = lower[:-len(suffix)]
+            if len(prefix) >= 4:
+                return prefix
+            break
+    return raw
+
+
 def query_terms(question: str, max_terms: int = 24) -> list:
     """User terms as plain words/numbers; FTS syntax characters are dropped."""
     terms = []
@@ -40,17 +77,23 @@ def build_fts_query(question: str, max_terms: int = 24) -> str:
     """FTS5 MATCH expression built only from quoted terms (never raw input)."""
     quoted = []
     for term in query_terms(question, max_terms=max_terms):
-        quoted.append('"' + term.replace('"', '""') + '"')
+        normalized = normalize_query_term(term)
+        safe = normalized.replace('"', '""')
+        if (_CYRILLIC_WORD_RE.match(normalized)
+                and len(term) >= 5 and len(normalized) >= 3):
+            quoted.append('"' + safe + '"*')
+        else:
+            quoted.append('"' + safe + '"')
     return " OR ".join(quoted)
 
 
-def rank_vectors(rows: list, query_vector, top_k: int = 50) -> list:
-    """Exact cosine similarity over candidate rows, highest first.
+def rank_vector_ids(rows: list, query_vector, top_k: int = 50) -> list:
+    """Vectorized exact cosine ranking; returns [(id, score)] highest first.
 
-    `rows` are DB rows (mappings or attribute objects) with `id`, `embedding`
-    and optionally `chat_id`; `embedding` is packed float32. The query vector is
-    expected normalized (the encoder normalizes), but is normalized again so a
-    custom test vector cannot skew ranking.
+    Preserves the old per-row skip semantics (wrong dimension, non-finite
+    values, zero norm, non-finite similarity) with one validation pass, then
+    computes one float32 matrix product instead of a Python cosine loop.
+    Deterministic ties: descending score, then id ascending.
     """
     if not rows:
         return []
@@ -59,26 +102,64 @@ def rank_vectors(rows: list, query_vector, top_k: int = 50) -> list:
     if not np.isfinite(qnorm) or qnorm <= 0:
         return []
     query = query / qnorm
-    scored = []
+    expected = query.shape[0]
+    valid_ids = []
+    vectors = []
     for row in rows:
         try:
-            blob = row["embedding"] if _has_key(row, "embedding") else row.embedding
+            blob = (row["embedding"] if _has_key(row, "embedding")
+                    else row.embedding)
             vector = np.frombuffer(bytes(blob), dtype=np.float32)
         except Exception:
             continue
-        if vector.shape[0] != query.shape[0] or not np.all(np.isfinite(vector)):
+        if vector.shape[0] != expected or not np.all(np.isfinite(vector)):
             continue
         norm = float(np.linalg.norm(vector))
         if norm <= 0:
             continue
-        similarity = float(np.dot(vector, query) / norm)
-        if not math.isfinite(similarity):
+        try:
+            row_id = int(row["id"] if _has_key(row, "id") else row.id)
+        except Exception:
             continue
-        row_id = int(row["id"] if _has_key(row, "id") else row.id)
-        scored.append((row, similarity, row_id))
-    scored.sort(key=lambda item: (-item[1], item[2]))
+        valid_ids.append(row_id)
+        vectors.append(vector)
+    if not vectors:
+        return []
+    matrix = np.ascontiguousarray(np.stack(vectors), dtype=np.float32)
+    norms = np.linalg.norm(matrix, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        scores = (matrix @ query) / norms
+    finite = np.isfinite(scores) & (norms > 0)
+    if not np.any(finite):
+        return []
+    ids_arr = np.asarray(valid_ids, dtype=np.int64)
+    valid_idx = np.nonzero(finite)[0]
+    scores_arr = scores[valid_idx]
+    ids_valid = ids_arr[valid_idx]
+    order = np.lexsort((ids_valid, -scores_arr))
     limit = max(1, int(top_k))
-    return [(row, score) for row, score, _ in scored[:limit]]
+    picked = order[:limit]
+    return [(int(ids_valid[index]), float(scores_arr[index]))
+            for index in picked]
+
+
+def rank_vectors(rows: list, query_vector, top_k: int = 50) -> list:
+    """Exact cosine similarity over candidate rows, highest first.
+
+    Compatibility wrapper around `rank_vector_ids`; returns `(row, score)`.
+    """
+    if not rows:
+        return []
+    row_by_id = {}
+    for row in rows:
+        try:
+            row_id = int(row["id"] if _has_key(row, "id") else row.id)
+        except Exception:
+            continue
+        row_by_id.setdefault(row_id, row)
+    ranked = rank_vector_ids(rows, query_vector, top_k=top_k)
+    return [(row_by_id[row_id], score) for row_id, score in ranked
+            if row_id in row_by_id]
 
 
 def reciprocal_rank_fusion(ranked_id_lists: list, k: int = RRF_K) -> list:

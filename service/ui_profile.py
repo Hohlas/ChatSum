@@ -36,15 +36,31 @@ MENU_COMMANDS = [
 ]
 
 
+def _has_finished_summary(row) -> bool:
+    """Explicit «has seen a finished summary» signal.
+
+    Real DB rows carry `users.has_summary`, set when a summary is recorded.
+    `msg_used` is not used because archive questions now spend the same
+    message balance. Old plain-dict callers without the field keep the legacy
+    `msg_used > 0` fallback for compatibility.
+    """
+    if row is None:
+        return False
+    keys = row.keys() if hasattr(row, "keys") else ()
+    if "has_summary" in keys or (isinstance(row, dict)
+                                 and "has_summary" in row):
+        return bool(int(_row_field(row, "has_summary") or 0))
+    return int(_row_field(row, "msg_used") or 0) > 0
+
+
 def is_novice(row, is_admin: bool) -> bool:
     """True while the person has not had a finished summary of his own.
 
-    `users.msg_used` grows only on a clean run (`runner` charges a summary the
-    user can read), so it answers the question the onboarding screens ask:
-    «has he seen the result yet?». A granted budget never moves it. Admins are
-    never novices: they have the panel and no limits.
+    Uses the explicit `users.has_summary` signal (set when a summary is
+    recorded), not `msg_used`: archive questions also spend messages now.
+    Admins are never novices: they have the panel and no limits.
     """
-    return not is_admin and int(_row_field(row or {}, "msg_used") or 0) == 0
+    return not is_admin and not _has_finished_summary(row)
 
 
 def menu_minimal(row, is_admin: bool) -> bool:
@@ -62,7 +78,7 @@ def menu_minimal(row, is_admin: bool) -> bool:
         return False
     if int(_row_field(row or {}, "sample_seen") or 0):
         return False
-    return int(_row_field(row or {}, "msg_used") or 0) == 0
+    return not _has_finished_summary(row)
 
 
 async def setup_menu(bot) -> None:

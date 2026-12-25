@@ -52,14 +52,8 @@ async def _run() -> None:
     import os
     import time
     from aiogram.exceptions import TelegramRetryAfter
-    from dotenv import load_dotenv
 
     started_monotonic = time.monotonic()
-
-    # Единственный источник секретов — файл сервиса (см. main.ENV_FILE).
-    # systemd подаёт его через EnvironmentFile=; это фолбэк для ручного запуска.
-    load_dotenv(os.environ.get("CHATSUM_ENV_FILE",
-                               "/etc/chatsum/chatsum.env"), override=False)
 
     # One INFO line per handled update (aiogram.event) + our `ev()` lines;
     # verbose libraries stay quiet (httpx would log every LLM API request).
@@ -75,9 +69,9 @@ async def _run() -> None:
                          publish, rag_queue, runner, stars, topup)
     from service import ui as ui_module
     from service import plan as plan_mod
-    from service.config import Config
     from service.db import Database
     from service.errors import install_error_handler
+    from service.bootstrap import build_runtime
     # `SafeBot` = `Bot` that re-sends a message without markup instead of
     # losing it when Telegram refuses to parse the HTML.
     from service.htmlsafe import SafeBot
@@ -86,19 +80,13 @@ async def _run() -> None:
     from service.ui import (MENU_COMMANDS, build_router, profile_signature,
                             recheck_shares, setup_menu, setup_profile)
 
-    cfg = Config.from_env()
-    missing = cfg.validate()
-    if missing:
-        raise SystemExit("Missing required env vars: " + ", ".join(missing))
+    # One bootstrap: loads the secrets file once, builds Config and the core,
+    # and reports both validations through one path.
+    cfg, core = build_runtime()
     print(f"🤖 ChatSum Bot Service starting; {cfg}")
     if cfg.payments_enabled and not cfg.support_contact:
         print("⚠️  BOT_SUPPORT_CONTACT пуст: заполните контакт поддержки перед "
               "запуском продаж за звёзды (требование Telegram к цифровым товарам).")
-    # The process configuration object: one instance, built here and passed
-    # down explicitly (the core keeps no module-level state).
-    core = main.new_core()
-    # Store the core's preflight (ASCII / provider keys) before any network work.
-    main.load_env_config(core)
 
     from aiogram import Dispatcher
     from aiogram.client.default import DefaultBotProperties
@@ -108,6 +96,9 @@ async def _run() -> None:
     from telethon.sessions import StringSession
 
     db = await Database(cfg.db_path).connect()
+    recovered_rag = await db.recover_interrupted_rag_indexing()
+    if recovered_rag:
+        ev(f"rag recovery: reset {recovered_rag} interrupted indexing row(s)")
     # Journal retention at startup (BOT_EVENTS_RETENTION_DAYS).
     cutoff = (datetime.now(timezone.utc) - timedelta(days=cfg.events_retention_days)
               ).replace(microsecond=0).isoformat()
@@ -1152,6 +1143,11 @@ async def _run() -> None:
     finally:
         # Shutdown order: new work off -> running summaries out -> bot session
         # -> both readers -> core http client -> DB.
+        if rag_index_queue is not None:
+            try:
+                await rag_index_queue.stop()
+            except Exception as exc:              # noqa: BLE001
+                ev(f"rag queue stop failed: {type(exc).__name__}")
         for task in (letters_task, letters_replies_task, outbox_task,
                      schedule_count_task, rag_queue_task, key_probe_task,
                      profile_task, startup_task):

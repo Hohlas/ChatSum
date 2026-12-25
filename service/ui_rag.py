@@ -18,7 +18,7 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton,
 
 import main
 from core.embeddings import profile_from_core
-from service import engine, i18n
+from service import engine, i18n, rag_billing, rag_dialog
 from service.htmlsafe import escape_html
 from service.i18n import t
 from service.log import ev
@@ -121,6 +121,13 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
                           ops_channel, publish_cache, outreach_state,
                           alert_service, runner_state, ui_state,
                           embedder=None) -> None:
+    dialog_store = getattr(ui_state, "rag_dialog", None)
+    if dialog_store is None:
+        dialog_store = rag_dialog.RagDialogStore(
+            max_turns=int(getattr(cfg, "rag_dialog_turns", 5) or 0),
+            ttl_min=int(getattr(cfg, "rag_dialog_ttl_min", 30) or 0))
+        ui_state.rag_dialog = dialog_store
+
     def _reader_key(user_id: int) -> str:
         return engine.reader_key(cfg, user_id)
 
@@ -156,17 +163,77 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
             await message.answer(t("rag.question_too_long",
                                    limit=cfg.rag_max_query_chars))
             return
-        await state.clear()
-        status = await message.answer(t("rag.searching"))
-        lang = await i18n.lang_for_user(db, user.id)
-        outcome = await ask_archive(
-            core, cfg, db, embedder, user.id, question,
-            chat_ids=[int(chat_id)], date_from=None, date_to=None, lang=lang)
-        html = render_answer_html(outcome, lang)
-        if outcome.status == "error":
-            html += "\n\n" + escape_html(
-                t("rag.error", reason=outcome.error or "error"))
-        await _edit_chunks(status, html)
+        in_flight = getattr(ui_state, "rag_in_flight", None)
+        if in_flight is None:
+            in_flight = set()
+            try:
+                ui_state.rag_in_flight = in_flight
+            except Exception:
+                pass
+        if user.id in in_flight:
+            await message.answer(t("rag.busy"))
+            return
+        in_flight.add(user.id)
+        try:
+            status = await message.answer(t("rag.searching"))
+            lang = await i18n.lang_for_user(db, user.id)
+            conversation = await rag_dialog.history_for_chat(
+                db, dialog_store, user.id, int(chat_id))
+            search_query = (rag_dialog.build_search_query(
+                question, conversation,
+                max_chars=int(cfg.rag_max_query_chars))
+                if conversation else question)
+            rag_state = await db.get_rag_state(user.id, int(chat_id))
+            archive_uid = (rag_state["archive_uid"]
+                           if rag_state is not None else None)
+
+            async def _quota_check(owner_id, required):
+                return await rag_billing.check_quota(
+                    db, cfg, owner_id, required)
+
+            async def _charge(owner_id, outcome):
+                return await rag_billing.charge_answered(db, owner_id, outcome)
+
+            outcome = await ask_archive(
+                core, cfg, db, embedder, user.id, question,
+                chat_ids=[int(chat_id)], date_from=None, date_to=None,
+                lang=lang, quota_check=_quota_check, charge_call=_charge,
+                conversation=conversation, search_query=search_query)
+            if outcome.status == "answered" and archive_uid:
+                dialog_store.append(
+                    rag_dialog.dialog_key(user.id, int(chat_id), archive_uid),
+                    question, outcome.answer)
+            if outcome.status == "no_quota":
+                required = int(outcome.diagnostics.get("required_messages") or 0)
+                left = outcome.diagnostics.get("remaining_messages")
+                left = 0 if left is None else int(left)
+                rows = []
+                if cfg.payments_enabled:
+                    missing = max(0, required - left)
+                    label = (t("limit.topup_missing", missing=missing)
+                             if missing > 0 else t("limit.topup"))
+                    rows.append([InlineKeyboardButton(
+                        text=label, callback_data="lim:topup")])
+                kb = (InlineKeyboardMarkup(inline_keyboard=rows)
+                      if rows else None)
+                await _edit_chunks(
+                    status, escape_html(t("rag.quota_needed",
+                                          required=required, left=left)), kb)
+                return
+            if outcome.status == "blocked":
+                await _edit_chunks(status, escape_html(t("common.blocked")))
+                return
+            html = render_answer_html(outcome, lang)
+            if outcome.status == "error":
+                html += "\n\n" + escape_html(
+                    t("rag.error", reason=outcome.error or "error"))
+            billed = int(outcome.diagnostics.get("billed_messages") or 0)
+            if billed > 0:
+                html += "\n\n" + escape_html(t("rag.billed", count=billed))
+            await _edit_chunks(status, html)
+        finally:
+            in_flight.discard(user.id)
+            await state.clear()
 
     @router.callback_query(F.data.startswith("rag:"))
     async def cb_rag(cb: CallbackQuery, state):
@@ -238,6 +305,7 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
                 return
             if action == "delok":
                 await db.delete_rag_archive(uid, int(chat_row["chat_id"]))
+                dialog_store.clear_chat(uid, int(chat_row["chat_id"]))
                 ev(f"rag archive deleted owner={uid} chat={chat_row['chat_id']}")
                 await _rec(db, uid, "rag_index", f"deleted chat={chat_row['chat_id']}")
                 text, kb = await _index_view(
@@ -259,10 +327,17 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
 
             async def _progress(payload):
                 try:
-                    await cb.message.edit_text(t(
-                        "rag.index_progress",
-                        done=payload["done"], total=payload["total"],
-                        messages=payload["messages"], chunks=payload["chunks"]))
+                    if payload.get("phase") == "collect":
+                        text = t("rag.index_progress_collect",
+                                 messages=payload["messages"],
+                                 pages=payload.get("pages", 0))
+                    else:
+                        text = t("rag.index_progress",
+                                 done=payload["done"],
+                                 total=payload["total"],
+                                 messages=payload["messages"],
+                                 chunks=payload["chunks"])
+                    await cb.message.edit_text(text)
                 except Exception:
                     pass
 
@@ -281,12 +356,27 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
                     note = t("rag.index_failed",
                              error=escape_html(outcome.error))
                 else:
+                    from service.rag_queue import (enforce_chat_limits,
+                                                   enforce_db_limit)
+                    dialog_store.clear_chat(uid, int(chat_row["chat_id"]))
+                    limits = await enforce_chat_limits(
+                        db, cfg, uid, int(chat_row["chat_id"]))
+                    await enforce_db_limit(db, cfg, uid)
                     note = t("rag.index_done", messages=outcome.messages,
                              chunks=outcome.chunks)
+                    if outcome.truncated:
+                        note += "\n\n" + t(
+                            "rag.index_truncated",
+                            reason=escape_html(outcome.truncation_reason
+                                               or "cap"))
+                    if limits.get("chat_cap_trimmed"):
+                        note += "\n\n" + t("rag.index_cap_note")
                 await _rec(db, uid, "rag_index",
                            f"{outcome.mode} ok={int(outcome.ok)} "
                            f"chat={chat_row['chat_id']} "
-                           f"messages={outcome.messages} chunks={outcome.chunks}")
+                           f"messages={outcome.messages} chunks={outcome.chunks} "
+                           f"pages={outcome.pages} "
+                           f"truncated={int(outcome.truncated)}")
             if outcome is None:
                 note = t("rag.index_busy")
             text, kb = await _index_view(db, cfg, core, uid, chat_row,

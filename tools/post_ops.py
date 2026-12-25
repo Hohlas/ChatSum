@@ -20,8 +20,8 @@ Usage:
 To let a non-root agent post without a password, grant exactly this command in
 /etc/sudoers.d/chatsum-ops (the owner does this, not the tool):
 
-    chatsum ALL=(root) NOPASSWD: /home/chatsum/git/ChatPrivate/venv/bin/python \
-        /home/chatsum/git/ChatPrivate/tools/post_ops.py *
+    chatsum ALL=(root) NOPASSWD: /home/chatsum/git/ChatSum/venv/bin/python \
+        /home/chatsum/git/ChatSum/tools/post_ops.py *
 """
 
 import argparse
@@ -37,6 +37,8 @@ from dotenv import load_dotenv
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from service import ops  # noqa: E402
+from service.db_common import (SQLITE_BUSY_TIMEOUT_MS,  # noqa: E402
+                               SQLITE_BUSY_TIMEOUT_SEC)
 
 DEFAULT_ENV = "/etc/chatsum/chatsum.env"
 # Absolute on purpose: the tool is run through sudo from any directory,
@@ -58,8 +60,8 @@ class _SettingsDB:
         self.path = path
 
     def _connect(self):
-        con = sqlite3.connect(self.path, timeout=5.0)
-        con.execute("PRAGMA busy_timeout=5000")
+        con = sqlite3.connect(self.path, timeout=SQLITE_BUSY_TIMEOUT_SEC)
+        con.execute(f"PRAGMA busy_timeout={int(SQLITE_BUSY_TIMEOUT_MS)}")
         return con
 
     async def get_setting(self, key, default=None):

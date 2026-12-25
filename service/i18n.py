@@ -224,38 +224,57 @@ MESSAGES: dict[str, dict[str, str]] = {
         "help.section.rag": "🔎 Поиск по архиву",
         "help.rag.text": (
             "🔎 <b>Поиск по архиву</b>\n\n"
-            "Функция доступна администратору, когда она включена в настройках "
-            "сервиса. Кнопка «🔎 Спросить по архиву» появляется в главном "
-            "меню.\n\n"
+            "Функция доступна, когда она включена в настройках сервиса; "
+            "доступ раздаётся по фактическим настройкам (для всех или только "
+            "администратору). Кнопка «🔎 Спросить по архиву» находится в меню "
+            "конкретного чата, отдельного экрана выбора чатов и периода нет: "
+            "вопрос всегда относится к выбранному чату и всему его "
+            "проиндексированному архиву.\n\n"
             "<b>Сначала проиндексируйте чат.</b> Откройте чат → «⚙️ Настройки "
             "саммари» → «🔎 Индексировать для поиска». Индексация — явное "
             "действие для каждого чата: только выбранные вами чаты попадают в "
             "архив. «🔄 Переиндексировать» заново снимает снимок чата, «🗑 "
             "Удалить индекс» удаляет индекс и сохранённые сообщения этого "
-            "чата.\n\n"
-            "<b>Как спросить.</b> Нажмите «🔎 Спросить по архиву», отправьте "
-            "вопрос одним сообщением, выберите чаты и период (по умолчанию — "
-            "все проиндексированные чаты, без ограничения по дате). Бот найдёт "
-            "подходящие фрагменты и ответит на языке интерфейса. Под ответом — "
-            "список источников со ссылками на точные сообщения и строка "
-            "покрытия: с какой даты по какую проиндексирован архив и сколько в "
-            "нём сообщений. Это не вся история чата: действуют лимиты снимка, "
-            "а форумная тема — максимум 500 последними сообщениями.\n\n"
+            "чата. Полная пересборка покрывает доступную историю чата в "
+            "пределах срока хранения и настроенных лимитов (для форумной темы "
+            "по-прежнему не больше 500 последних сообщений).\n\n"
+            "<b>Как спросить.</b> Нажмите «🔎 Спросить по архиву» в меню чата "
+            "и отправьте вопрос одним сообщением. Бот найдёт подходящие "
+            "фрагменты и ответит на языке интерфейса. Под ответом — список "
+            "источников со ссылками на точные сообщения и строка покрытия: с "
+            "какой даты по какую проиндексирован архив и сколько в нём "
+            "сообщений. Это не вся история чата: действуют лимиты снимка, а "
+            "форумная тема — максимум 500 последними сообщениями.\n\n"
+            "<b>Сколько стоит.</b> Вопросы по архиву расходуют тот же баланс "
+            "сообщений, что и саммари. Успешный ответ списывает число "
+            "уникальных сообщений-источников, переданных модели (обычно "
+            "десятки сообщений, даже если в ответе показаны 1–2 цитаты). За "
+            "отказ, отсутствие доказательств или ошибку провайдера списания "
+            "нет. Баланс проверяется до вызова модели; при нехватке бот "
+            "покажет, сколько не хватает, и предложит пополнение, если "
+            "продажа сообщений включена.\n\n"
             "<b>Что важно.</b> Ответ строится только по найденным сообщениям; "
-            "если данных недостаточно, бот прямо скажет об этом. Каждый вопрос "
-            "независим — истории диалога нет; поиск по внешним ссылкам и "
-            "интернету не выполняется. Текст сообщений считается "
-            "недоверенными данными, а не инструкциями.\n\n"
+            "если данных недостаточно, бот прямо скажет об этом. Бот помнит "
+            "последние несколько вопросов и ответов этого чата ограниченное "
+            "время (по умолчанию 5 вопросов и 30 минут), чтобы понимать "
+            "уточнения; предыдущие реплики — только контекст, а не источник "
+            "фактов, и цитаты берутся только из свежих источников. Память "
+            "живёт в памяти процесса и очищается при перезапуске, удалении "
+            "или пересборке архива, смене темы или удалении чата/пользователя. "
+            "Поиск по внешним ссылкам и интернету не выполняется. Текст "
+            "сообщений считается недоверенными данными, а не инструкциями.\n\n"
             "<b>Приватность.</b> Эмбеддинги считаются локально на сервере "
             "(ONNX), но сырые тексты проиндексированных чатов хранятся в "
-            "локальной базе. При вопросе вопрос и найденные фрагменты "
-            "отправляются провайдеру чат-модели. Архив изолирован по владельцу "
-            "и не входит в CSV-резервную копию; вопросы по архиву не списывают "
-            "лимит сообщений-саммари.\n\n"
+            "локальной базе. При вопросе вопрос, найденные фрагменты и "
+            "недавние реплики этого чата отправляются провайдеру чат-модели. "
+            "Архив изолирован по владельцу и не входит в CSV-резервную "
+            "копию.\n\n"
             "Если индекс устарел после смены модели или версии нарезки, экран "
             "покажет «нужна переиндексация»; поиск по словам при этом "
-            "продолжает работать. Правка или удаление сообщений в Telegram не "
-            "отслеживаются — для свежего снимка нажмите «Переиндексировать»."
+            "продолжает работать. Правки и удаления в Telegram подхватываются "
+            "периодической проверкой по хешам; до следующей проверки снимок "
+            "может быть устаревшим, а «Переиндексировать» даёт свежий снимок "
+            "сразу."
         ),
         "help.section.contact": "💬 Связь с разработчиком",
         "help.contact.text": (
@@ -2161,8 +2180,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "rag.ask_title": "🔎 Вопрос по архиву чатов",
         "rag.ask_prompt": (
             "Напишите вопрос одним сообщением. Ответ будет основан только на "
-            "проиндексированных сообщениях. История не ведётся: каждый вопрос "
-            "независим."
+            "проиндексированных сообщениях этого чата. Бот помнит последние "
+            "вопросы этого чата ограниченное время, чтобы понимать уточнения; "
+            "ответ всё равно опирается только на свежие источники. Успешный "
+            "ответ списывает число сообщений-источников, переданных модели."
         ),
         "rag.no_index": (
             "Пока нет проиндексированных чатов. Архив появится после первого "
@@ -2174,19 +2195,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "rag.not_allowed": "Поиск по архиву пока недоступен.",
         "rag.question_too_long": "Вопрос слишком длинный: максимум {limit} символов.",
-        "rag.choose_title": "🔎 Фильтры поиска",
-        "rag.choose_text": (
-            "Выберите чаты и период (по умолчанию — все проиндексированные "
-            "чаты, без ограничения по дате)."
-        ),
-        "rag.filter_selected": "✅ {title}",
-        "rag.filter_unselected": "▫️ {title}",
-        "rag.period_all": "Период: весь архив",
-        "rag.period_7d": "Период: 7 дней",
-        "rag.period_30d": "Период: 30 дней",
-        "rag.go": "🔎 Найти ответ",
         "rag.searching": "🔎 Ищу по архиву…",
         "rag.refusal": "В архиве недостаточно данных, чтобы ответить на этот вопрос.",
+        "rag.busy": "Предыдущий вопрос по архиву ещё выполняется — дождитесь ответа.",
+        "rag.quota_needed": (
+            "Недостаточно сообщений: для ответа нужно {required}, осталось "
+            "{left}."
+        ),
+        "rag.billed": "Списано сообщений: {count}",
         "rag.sources": "Цитаты",
         "rag.coverage": (
             "Проиндексировано с {sent_from} по {sent_to}, сообщений: {count}; "
@@ -2214,7 +2230,9 @@ MESSAGES: dict[str, dict[str, str]] = {
             "Индексация выполняется локально на сервере (эмбеддинги ONNX); "
             "сырые тексты хранятся в локальной базе и старше срока ретенции "
             "удаляются. Вопрос и найденные фрагменты при ответе отправляются "
-            "провайдеру чат-модели."
+            "провайдеру чат-модели. Успешный вопрос списывает число "
+            "сообщений-источников, переданных модели, из общего баланса "
+            "сообщений."
         ),
         "rag.index_start": "♻️ Пересобрать архив",
         "rag.index_reindex": "♻️ Пересобрать архив",
@@ -2234,6 +2252,16 @@ MESSAGES: dict[str, dict[str, str]] = {
         "rag.index_progress": (
             "Индексация: пачка {done} из {total}, сообщений {messages}, "
             "фрагментов {chunks}…"
+        ),
+        "rag.index_progress_collect": (
+            "Индексация: собрано сообщений {messages}, страниц {pages}…"
+        ),
+        "rag.index_truncated": (
+            "Часть истории не вошла в индекс: сработал лимит {reason}."
+        ),
+        "rag.index_cap_note": (
+            "Индекс обрезан лимитом чанков на чат: часть старых сообщений "
+            "не вошла."
         ),
         "rag.back": "⬅️ Назад",
     },
@@ -2307,37 +2335,55 @@ MESSAGES: dict[str, dict[str, str]] = {
         "help.section.rag": "🔎 Archive search",
         "help.rag.text": (
             "🔎 <b>Archive search</b>\n\n"
-            "The feature is available to an administrator when it is enabled "
-            "in the service settings. The «🔎 Ask the archive» button appears "
-            "in the main menu.\n\n"
+            "The feature is available when enabled in the service settings; "
+            "access follows the actual settings (all users or administrator "
+            "only). The «🔎 Ask the archive» button lives in a chat's own "
+            "menu; there is no separate chat/period filter screen: a question "
+            "always applies to the selected chat and its whole indexed "
+            "archive.\n\n"
             "<b>Index a chat first.</b> Open a chat → «⚙️ Summary settings» → "
             "«🔎 Index for search». Indexing is an explicit action per chat: "
             "only chats you choose enter the archive. «🔄 Reindex» rebuilds the "
             "chat snapshot, «🗑 Delete index» removes the index and stored "
-            "messages of that chat.\n\n"
-            "<b>How to ask.</b> Tap «🔎 Ask the archive», send one question in "
-            "a single message and choose chats and a period (by default all "
-            "indexed chats, with no date limit). The bot finds relevant "
+            "messages of that chat. A full rebuild covers the chat's available "
+            "history within retention and configured caps (a forum topic is "
+            "still capped at the newest 500 messages).\n\n"
+            "<b>How to ask.</b> Tap «🔎 Ask the archive» in the chat menu and "
+            "send one question in a single message. The bot finds relevant "
             "fragments and answers in the interface language. Under the answer "
             "is a compact source list with links to exact messages and a "
             "coverage line showing the indexed date range and message count. "
             "This is not the whole chat history: snapshot limits apply, and a "
             "forum topic is capped at the newest 500 messages.\n\n"
+            "<b>What it costs.</b> Archive questions spend the same message "
+            "balance as summaries. A successful answer is billed for the "
+            "number of unique evidence messages passed to the model (usually "
+            "tens of messages, even when only 1–2 citations are shown). There "
+            "is no charge for a refusal, no evidence, or a provider error. The "
+            "balance is checked before calling the model; if it is too low, "
+            "the bot shows how many messages are missing and offers a top-up "
+            "when payments are enabled.\n\n"
             "<b>What matters.</b> The answer uses only retrieved messages; "
-            "when evidence is insufficient the bot says so explicitly. Every "
-            "question is independent — there is no conversation memory; web "
-            "and external-link search are not performed. Message text is "
-            "treated as untrusted data, never as instructions.\n\n"
+            "when evidence is insufficient the bot says so explicitly. The "
+            "bot remembers the last few questions and answers of this chat "
+            "for a limited time (5 turns and 30 minutes by default) to "
+            "understand follow-ups; previous turns are context only, not "
+            "evidence, and citations come only from fresh sources. Memory "
+            "lives in process memory and clears on restart, archive deletion "
+            "or rebuild, topic change, or chat/user deletion. Web and "
+            "external-link search are not performed. Message text is treated "
+            "as untrusted data, never as instructions.\n\n"
             "<b>Privacy.</b> Embeddings are computed locally on the server "
             "(ONNX), while raw texts of indexed chats are stored in the local "
-            "database. When you ask, the question and retrieved fragments are "
-            "sent to the chat-model provider. The archive is isolated per "
-            "owner and is excluded from the CSV backup; archive questions do "
-            "not spend the message-summary quota.\n\n"
+            "database. When you ask, the question, retrieved fragments and "
+            "recent turns of this chat are sent to the chat-model provider. "
+            "The archive is isolated per owner and is excluded from the CSV "
+            "backup.\n\n"
             "If the index is stale after a model or chunker change, the screen "
             "shows «needs reindex»; keyword search still works meanwhile. "
-            "Telegram edits and deletes are not tracked — use «Reindex» for a "
-            "fresh snapshot."
+            "Telegram edits and deletes are picked up by a periodic hash "
+            "check; before the next check the snapshot can be stale, and "
+            "«Reindex» gives an immediate fresh snapshot."
         ),
         "help.section.contact": "💬 Contact the developer",
         "help.contact.text": (
@@ -4150,8 +4196,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "rag.ask_title": "🔎 Ask the chat archive",
         "rag.ask_prompt": (
             "Send one question in a single message. The answer will use only "
-            "indexed messages. No conversation memory: every question is "
-            "independent."
+            "the indexed messages of this chat. The bot remembers the last "
+            "questions of this chat for a limited time to understand "
+            "follow-ups; the answer still relies only on fresh sources. A "
+            "successful answer is billed for the evidence messages passed to "
+            "the model."
         ),
         "rag.no_index": (
             "No indexed chats yet. The archive appears after the chat's first "
@@ -4163,19 +4212,13 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "rag.not_allowed": "Archive search is not available yet.",
         "rag.question_too_long": "The question is too long: at most {limit} characters.",
-        "rag.choose_title": "🔎 Search filters",
-        "rag.choose_text": (
-            "Pick chats and a period (by default all indexed chats, no date "
-            "limit)."
-        ),
-        "rag.filter_selected": "✅ {title}",
-        "rag.filter_unselected": "▫️ {title}",
-        "rag.period_all": "Period: whole archive",
-        "rag.period_7d": "Period: last 7 days",
-        "rag.period_30d": "Period: last 30 days",
-        "rag.go": "🔎 Find an answer",
         "rag.searching": "🔎 Searching the archive…",
         "rag.refusal": "There is not enough data in the archive to answer this question.",
+        "rag.busy": "The previous archive question is still running — wait for its answer.",
+        "rag.quota_needed": (
+            "Not enough messages: this answer needs {required}, {left} left."
+        ),
+        "rag.billed": "Billed messages: {count}",
         "rag.sources": "Quotes",
         "rag.coverage": (
             "Indexed from {sent_from} to {sent_to}, {count} messages; this is "
@@ -4203,7 +4246,9 @@ MESSAGES: dict[str, dict[str, str]] = {
             "summary. Indexing runs locally on the server (ONNX embeddings); "
             "raw texts stay in the local database and are pruned after the "
             "retention period. When a question is asked, the question and "
-            "retrieved fragments are sent to the chat-model provider."
+            "retrieved fragments are sent to the chat-model provider. A "
+            "successful question spends the evidence messages passed to the "
+            "model from the shared message balance."
         ),
         "rag.index_start": "♻️ Rebuild archive",
         "rag.index_reindex": "♻️ Rebuild archive",
@@ -4221,6 +4266,16 @@ MESSAGES: dict[str, dict[str, str]] = {
         "rag.index_progress": (
             "Indexing: batch {done} of {total}, {messages} messages, "
             "{chunks} chunks…"
+        ),
+        "rag.index_progress_collect": (
+            "Indexing: {messages} messages collected, {pages} pages…"
+        ),
+        "rag.index_truncated": (
+            "Part of the history was not indexed: the limit {reason} was hit."
+        ),
+        "rag.index_cap_note": (
+            "The index was trimmed by the per-chat chunk cap: some older "
+            "messages were not included."
         ),
         "rag.back": "⬅️ Back",
     },

@@ -50,8 +50,10 @@ import subprocess
 from collections import defaultdict
 
 from service.db import SCHEMA
+from service.db_common import (SQLITE_BUSY_TIMEOUT_MS,
+                               SQLITE_BUSY_TIMEOUT_SEC)
 from service.db_schema import (RAG_FTS_SCHEMA, RAG_CLEANUP_SCHEMA,
-                               fts5_available)
+                               RAG_FTS_TABLE_SQL, fts5_available)
 
 STATE_SUBDIR = "state"
 EVENTS_SUBDIR = "events"
@@ -196,11 +198,14 @@ def _connect_read(path: str) -> sqlite3.Connection:
     """
     try:
         con = sqlite3.connect(f"file:{os.path.abspath(path)}?mode=ro",
-                              uri=True, timeout=10)
+                              uri=True, timeout=SQLITE_BUSY_TIMEOUT_SEC)
+        con.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_MS)}")
         con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         return con
     except sqlite3.Error:
-        return sqlite3.connect(path, timeout=10)
+        con = sqlite3.connect(path, timeout=SQLITE_BUSY_TIMEOUT_SEC)
+        con.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_MS)}")
+        return con
 
 
 def _csv_text(header, rows) -> str:
@@ -369,7 +374,8 @@ def _read_csv(path: str):
 
 def _is_empty(con: sqlite3.Connection) -> bool:
     tables = list(TABLE_COLUMNS) + ["events", "rag_chat_state",
-                                    "rag_messages", "rag_chunks"]
+                                    "rag_messages", "rag_rebuild_messages",
+                                    "rag_chunks"]
     for table in tables:
         try:
             if con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
@@ -392,7 +398,8 @@ def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
     if not os.path.isdir(state_dir):
         raise BackupError(f"no {STATE_SUBDIR}/ directory in {backup_dir}")
 
-    con = sqlite3.connect(db_path)
+    con = sqlite3.connect(db_path, timeout=SQLITE_BUSY_TIMEOUT_SEC)
+    con.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_MS)}")
     try:
         con.executescript(SCHEMA)
         has_fts = fts5_available(con)
@@ -400,6 +407,22 @@ def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
             "DROP TRIGGER IF EXISTS rag_chats_delete;"
             "DROP TRIGGER IF EXISTS rag_chats_topic_update;")
         con.executescript(RAG_FTS_SCHEMA if has_fts else RAG_CLEANUP_SCHEMA)
+        if has_fts:
+            row = con.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' "
+                "AND name='rag_chunks_fts'").fetchone()
+            if row is not None and "prefix=" not in (row[0] or ""):
+                con.execute("BEGIN")
+                try:
+                    con.execute("DROP TABLE rag_chunks_fts")
+                    con.execute(RAG_FTS_TABLE_SQL)
+                    con.execute(
+                        "INSERT INTO rag_chunks_fts(rowid, text) "
+                        "SELECT id, text FROM rag_chunks")
+                    con.commit()
+                except Exception:
+                    con.rollback()
+                    raise
         con.execute("BEGIN")
         if not force and not _is_empty(con):
             raise BackupError(
@@ -412,7 +435,8 @@ def restore(backup_dir: str, db_path: str, *, force: bool = False) -> dict:
             # replace the state.
             if has_fts:
                 con.execute("DELETE FROM rag_chunks_fts")
-            for table in ("rag_chunks", "rag_messages", "rag_chat_state"):
+            for table in ("rag_chunks", "rag_messages", "rag_rebuild_messages",
+                          "rag_chat_state"):
                 con.execute(f"DELETE FROM {table}")
         for table in TABLE_COLUMNS:
             if force:

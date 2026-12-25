@@ -12,8 +12,10 @@ active. An incremental run advances `last_message_id` only on committed batches.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from service import engine
 from service.log import ev
@@ -35,6 +37,9 @@ class IndexOutcome:
     chunks: int = 0
     error: str = ""
     last_message_id: int = 0
+    pages: int = 0
+    truncated: bool = False
+    truncation_reason: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -42,6 +47,8 @@ class IndexOutcome:
             "generation": self.generation, "messages": self.messages,
             "chunks": self.chunks, "error": self.error,
             "last_message_id": self.last_message_id,
+            "pages": self.pages, "truncated": self.truncated,
+            "truncation_reason": self.truncation_reason,
         }
 
 
@@ -261,39 +268,122 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
             last_committed = 0
             total_messages = 0
             total_chunks = 0
-            normalized = []
+            pages = 0
+            truncated = False
+            truncation_reason = ""
             try:
                 excluded = await load_excluded_users(core, db, owner, chat)
                 collect_fn = collector or _default_collector()
                 period_args = dict(period or {})
-                raw = await collect_fn(
-                    core, chat, client=client, forum_topic_id=topic_id,
-                    limit=cfg.rag_max_index_messages, **period_args)
-                max_raw_id = max((int(item["message_id"]) for item in raw),
-                                 default=0)
-                normalized = normalize_archive_messages(raw, excluded)
-                total_messages = len(normalized)
-                batches = _split_batches(normalized, cfg.rag_index_batch_size)
-                for index, batch in enumerate(batches):
+                page_limit = max(1, int(cfg.rag_max_index_messages))
+                rebuild_cap = max(0, int(
+                    getattr(cfg, "rag_rebuild_max_messages", 0) or 0))
+                retention_days = max(0, int(
+                    getattr(cfg, "rag_retention_days", 0) or 0))
+                cutoff = None
+                if retention_days > 0:
+                    base_now = now or datetime.now(timezone.utc)
+                    if base_now.tzinfo is None:
+                        base_now = base_now.replace(tzinfo=timezone.utc)
+                    cutoff = (base_now - timedelta(days=retention_days)).strftime(
+                        "%Y-%m-%d %H:%M:%S")
+                max_raw_id = 0
+                max_id = None
+                while True:
                     if pause is not None:
                         await pause()
+                    page_args = dict(period_args)
+                    if retention_days > 0:
+                        page_args.setdefault("days", retention_days)
+                    if topic_id is not None:
+                        raw = await collect_fn(
+                            core, chat, client=client,
+                            forum_topic_id=topic_id, limit=page_limit,
+                            **page_args)
+                    else:
+                        raw = await collect_fn(
+                            core, chat, client=client,
+                            forum_topic_id=topic_id, limit=page_limit,
+                            max_id=max_id, **page_args)
+                    pages += 1
+                    raw_ids = [int(item["message_id"]) for item in raw
+                               if item.get("message_id") is not None]
+                    if raw_ids:
+                        max_raw_id = max(max_raw_id, max(raw_ids))
+                    hit_cutoff = False
+                    if cutoff is not None and raw:
+                        kept_raw = []
+                        for item in raw:
+                            sent = str(item.get("sent_at")
+                                       or item.get("date") or "")
+                            if sent and sent < cutoff:
+                                hit_cutoff = True
+                                continue
+                            kept_raw.append(item)
+                        raw = kept_raw
+                    normalized = normalize_archive_messages(raw, excluded)
+                    if rebuild_cap > 0:
+                        remaining = max(0, rebuild_cap - total_messages)
+                        if len(normalized) > remaining:
+                            normalized = normalized[:remaining]
+                            truncated = True
+                            truncation_reason = (
+                                f"BOT_RAG_REBUILD_MAX_MESSAGES={rebuild_cap}")
+                    if normalized:
+                        await db.append_rag_rebuild_messages(
+                            owner, chat, generation, normalized)
+                        total_messages += len(normalized)
+                        last_committed = max(
+                            last_committed,
+                            max(int(row["message_id"]) for row in normalized))
+                    _notify_progress(progress, pages, None, total_messages, 0,
+                                     phase="collect", pages=pages)
+                    if rebuild_cap > 0 and total_messages >= rebuild_cap:
+                        truncated = True
+                        if not truncation_reason:
+                            truncation_reason = (
+                                f"BOT_RAG_REBUILD_MAX_MESSAGES={rebuild_cap}")
+                        break
+                    if topic_id is not None:
+                        break
+                    if hit_cutoff:
+                        break
+                    if not raw or len(raw) < page_limit:
+                        break
+                    if not raw_ids:
+                        break
+                    next_max = min(raw_ids)
+                    if max_id is not None and next_max >= int(max_id):
+                        break
+                    max_id = next_max
+                batch_size = max(1, int(cfg.rag_index_batch_size))
+                total_batches = (math.ceil(total_messages / batch_size)
+                                 if total_messages else 0)
+                after = 0
+                batch_index = 0
+                while True:
+                    rows = await db.rag_rebuild_messages_page(
+                        owner, chat, generation, after_message_id=after,
+                        limit=batch_size)
+                    if not rows:
+                        break
+                    if pause is not None:
+                        await pause()
+                    after = int(rows[-1]["message_id"])
                     chunks = await _chunks_for_rows_async(
-                        batch, cfg=cfg, profile=profile, embedder=embedder)
+                        rows, cfg=cfg, profile=profile, embedder=embedder)
                     vectors = await _embed_chunks(
                         chunks, cfg=cfg, profile=profile, embedder=embedder)
-                    # Messages are staged in memory and written atomically at
-                    # swap time; a failed rebuild must not touch rag_messages.
                     await _store_batch(
                         db, owner, chat, generation, [], chunks, vectors,
                         profile=profile, topic_id=topic_id,
                         cursor_message_id=None, commit_cursor=False)
                     total_chunks += len(chunks)
-                    last_committed = max(
-                        last_committed,
-                        max(int(row["message_id"]) for row in batch))
-                    _notify_progress(progress, index + 1, len(batches),
-                                     total_messages, total_chunks)
-                if not normalized and raw:
+                    batch_index += 1
+                    _notify_progress(progress, batch_index, total_batches,
+                                     total_messages, total_chunks,
+                                     phase="index", pages=pages)
+                if not total_messages and max_raw_id:
                     last_committed = max_raw_id
                 await db.swap_rag_generation(
                     owner, chat, generation,
@@ -302,13 +392,15 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                     chunker_version=profile.chunker_version,
                     last_message_id=max_raw_id or last_committed,
                     indexed_at=None,
-                    messages=normalized)
+                    messages=None, from_staging=True)
                 ev(f"rag index done mode=rebuild owner={owner} chat={chat} "
                    f"gen={generation} messages={total_messages} "
-                   f"chunks={total_chunks}")
-                return IndexOutcome(True, mode, generation, total_messages,
-                                    total_chunks, "",
-                                    max_raw_id or last_committed)
+                   f"chunks={total_chunks} pages={pages} "
+                   f"truncated={int(truncated)}")
+                return IndexOutcome(
+                    True, mode, generation, total_messages, total_chunks, "",
+                    max_raw_id or last_committed, pages=pages,
+                    truncated=truncated, truncation_reason=truncation_reason)
             except Exception as exc:
                 await db.discard_rag_generation(owner, chat, generation)
                 return await _fail_status(
@@ -361,7 +453,8 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
                 total_chunks += len(chunks)
                 cursor = max(cursor, cursor_batch)
                 _notify_progress(progress, index + 1, len(batches),
-                                 total_messages, total_chunks)
+                                 total_messages, total_chunks,
+                                 phase="index", pages=0)
             if max_raw_id > cursor:
                 await db.store_rag_batch(
                     owner, chat, generation, [], [],
@@ -437,10 +530,12 @@ class ProgressThrottle:
         await self.callback(payload)
 
 
-def _notify_progress(progress, done, total, messages, chunks):
+def _notify_progress(progress, done, total, messages, chunks, *,
+                     phase: str = "index", pages: int = 0):
     if progress is None:
         return
-    payload = {"done": done, "total": total,
+    payload = {"phase": phase, "pages": int(pages),
+               "done": done, "total": total,
                "messages": messages, "chunks": chunks}
     try:
         result = progress.maybe(payload) if hasattr(progress, "maybe") else progress(payload)

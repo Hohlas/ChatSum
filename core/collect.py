@@ -656,12 +656,17 @@ def _archive_text(message) -> str:
     return text.strip()
 
 
+def archive_message_text(message) -> str:
+    """Public single-source text extraction for archive hashing/sync."""
+    return _archive_text(message)
+
+
 async def collect_archive_messages(core, chat_id, *, min_id=None, hours=None,
                                    days=None, limit=None, range_start=None,
                                    range_end=None, time_range_start=None,
                                    time_range_end=None, client=None,
                                    forum_topic_id=None, topic_id=None,
-                                   oldest_first=False):
+                                   oldest_first=False, max_id=None):
     """Collect normalized archive messages (oldest -> newest).
 
     Reads through the same reader/`_iter_source` seam as the summary collector
@@ -708,6 +713,8 @@ async def collect_archive_messages(core, chat_id, *, min_id=None, hours=None,
             if oldest_first and not forum_topic_id and min_id:
                 source = reader.iter_messages(
                     chat_id, reverse=True, min_id=cursor_min)
+            elif max_id is not None and not forum_topic_id:
+                source = reader.iter_messages(chat_id, max_id=int(max_id))
             else:
                 source = _iter_source(reader, chat_id, forum_topic_id,
                                       scan=scan)

@@ -21,6 +21,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Optional
 
+from core.config_parse import (parse_bool as _bool_env,
+                               parse_float as _float_env,
+                               parse_int as _int_env)
 from service.payments import (DEFAULT_MESSAGES_PER_STAR, DEFAULT_PACKAGES,
                               parse_packages)
 
@@ -119,6 +122,7 @@ SERVICE_SETTING_KEYS = (
     "BOT_RAG_BATCH_SIZE",
     "BOT_RAG_INDEX_BATCH_SIZE",
     "BOT_RAG_MAX_INDEX_MESSAGES",
+    "BOT_RAG_REBUILD_MAX_MESSAGES",
     "BOT_RAG_CHUNK_TARGET_TOKENS",
     "BOT_RAG_CHUNK_MAX_MESSAGES",
     "BOT_RAG_CHUNK_OVERLAP_MESSAGES",
@@ -132,7 +136,21 @@ SERVICE_SETTING_KEYS = (
     "BOT_RAG_RETENTION_DAYS",
     "BOT_RAG_MAX_CHUNKS_PER_CHAT",
     "BOT_RAG_DB_MAX_MB",
+    "BOT_RAG_SYNC_INTERVAL_HOURS",
+    "BOT_RAG_SYNC_BATCH_MESSAGES",
+    "BOT_RAG_SYNC_CHATS_PER_PASS",
+    "BOT_RAG_DIALOG_TURNS",
+    "BOT_RAG_DIALOG_TTL_MIN",
 )
+
+# Environment/secrets keys read by Config.from_env: secrets (never in the
+# tracked file) plus the env fallback names for every tracked service setting.
+SERVICE_SECRET_ENV_KEYS = frozenset({
+    "BOT_API_TOKEN", "ADMIN_TELEGRAM_SESSION", "GUEST_TELEGRAM_SESSION",
+    "BOT_ADMIN_IDS", "USER_READERS", "BOT_BACKUP_GIT_TOKEN",
+    "BOT_ALERT_BOT_TOKEN",
+} | {f"GUEST_TELEGRAM_SESSION{i}" for i in range(2, 11)})
+SERVICE_ENV_KEYS = frozenset(SERVICE_SETTING_KEYS) | SERVICE_SECRET_ENV_KEYS
 
 # Alert classes the admin can switch on/off (`BOT_ALERT_KINDS`). The same names
 # group the concrete kinds in service/alerts.py (`KIND_GROUPS`).
@@ -167,38 +185,6 @@ def load_settings(path: Optional[str] = None,
     except OSError:
         return {}
     return values
-
-
-def _int_env(env: Mapping[str, str], name: str, default: int) -> int:
-    raw = (env.get(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
-
-
-def _float_env(env: Mapping[str, str], name: str, default: float) -> float:
-    raw = (env.get(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
-
-
-def _bool_env(env: Mapping[str, str], name: str, default: bool) -> bool:
-    """1/true/yes/on -> True, 0/false/no/off -> False, empty -> default."""
-    raw = (env.get(name) or "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("1", "true", "yes", "on", "да"):
-        return True
-    if raw in ("0", "false", "no", "off", "нет"):
-        return False
-    raise ValueError(f"{name} must be a boolean (1/0), got {raw!r}")
 
 
 def parse_admin_ids(raw: Optional[str]) -> frozenset:
@@ -712,6 +698,7 @@ class Config:
     rag_batch_size: int = 16
     rag_index_batch_size: int = 16
     rag_max_index_messages: int = 2000
+    rag_rebuild_max_messages: int = 0
     rag_chunk_target_tokens: int = 375
     rag_chunk_max_messages: int = 20
     rag_chunk_overlap_messages: int = 2
@@ -727,6 +714,11 @@ class Config:
     rag_retention_days: int = 100
     rag_max_chunks_per_chat: int = 1500
     rag_db_max_mb: int = 500
+    rag_sync_interval_hours: int = 24
+    rag_sync_batch_messages: int = 100
+    rag_sync_chats_per_pass: int = 1
+    rag_dialog_turns: int = 5
+    rag_dialog_ttl_min: int = 30
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None,
@@ -900,6 +892,8 @@ class Config:
                 values, "BOT_RAG_INDEX_BATCH_SIZE", 16)),
             rag_max_index_messages=max(1, _int_env(
                 values, "BOT_RAG_MAX_INDEX_MESSAGES", 2000)),
+            rag_rebuild_max_messages=max(0, _int_env(
+                values, "BOT_RAG_REBUILD_MAX_MESSAGES", 0)),
             rag_chunk_target_tokens=max(32, _int_env(
                 values, "BOT_RAG_CHUNK_TARGET_TOKENS", 375)),
             rag_chunk_max_messages=max(1, _int_env(
@@ -926,6 +920,16 @@ class Config:
                 values, "BOT_RAG_MAX_CHUNKS_PER_CHAT", 1500)),
             rag_db_max_mb=max(0, _int_env(
                 values, "BOT_RAG_DB_MAX_MB", 500)),
+            rag_sync_interval_hours=max(0, _int_env(
+                values, "BOT_RAG_SYNC_INTERVAL_HOURS", 24)),
+            rag_sync_batch_messages=max(1, _int_env(
+                values, "BOT_RAG_SYNC_BATCH_MESSAGES", 100)),
+            rag_sync_chats_per_pass=max(1, _int_env(
+                values, "BOT_RAG_SYNC_CHATS_PER_PASS", 1)),
+            rag_dialog_turns=max(0, _int_env(
+                values, "BOT_RAG_DIALOG_TURNS", 5)),
+            rag_dialog_ttl_min=max(0, _int_env(
+                values, "BOT_RAG_DIALOG_TTL_MIN", 30)),
         )
 
     def validate(self) -> list:

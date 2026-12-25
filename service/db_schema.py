@@ -7,6 +7,9 @@ schema is re-exported by `service.db` so existing importers do not change.
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
+-- Explicit busy-timeout policy for every connection sharing this file
+-- (background RAG queue + UI writers): SQLITE_BUSY_TIMEOUT_MS = 10000 in
+-- `service/db_common.py`; applied right after connect, before this schema.
 -- This VPS runs on an HDD, where a WAL commit with the default
 -- `synchronous=FULL` pays an fsync each (measured on the production disk:
 -- 4.4 ms -> 0.1 ms with NORMAL). Durability trade-off accepted by the owner:
@@ -30,6 +33,9 @@ CREATE TABLE IF NOT EXISTS users (
   pub_used    INTEGER NOT NULL DEFAULT 0,     -- legacy: no longer written
   is_admin    INTEGER NOT NULL DEFAULT 0,
   sample_seen INTEGER NOT NULL DEFAULT 0,     -- the sample summary was opened
+  -- Explicit «has a finished summary» signal for onboarding: msg_used also
+  -- grows on archive questions, so it no longer means «has seen a summary».
+  has_summary INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL
 );
 
@@ -659,6 +665,10 @@ CREATE TABLE IF NOT EXISTS rag_chat_state (
   last_message_id       INTEGER,
   last_indexed_at       TEXT,
   last_error            TEXT,
+  last_sync_at          TEXT,
+  sync_failures         INTEGER NOT NULL DEFAULT 0,
+  last_sync_error       TEXT,
+  archive_uid           TEXT,
   PRIMARY KEY (owner_id, chat_id)
 );
 
@@ -679,6 +689,28 @@ CREATE TABLE IF NOT EXISTS rag_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_rag_messages_chat
   ON rag_messages(owner_id, chat_id, message_id);
+
+-- Generation-scoped staging for a full rebuild: pages are appended as they
+-- arrive so the whole snapshot is never held in memory; swap moves these rows
+-- into rag_messages atomically. Never in the CSV backup.
+CREATE TABLE IF NOT EXISTS rag_rebuild_messages (
+  owner_id    INTEGER NOT NULL,
+  chat_id     INTEGER NOT NULL,
+  generation  INTEGER NOT NULL,
+  message_id  INTEGER NOT NULL,
+  topic_id    INTEGER,
+  sent_at     TEXT,
+  sender_id   INTEGER,
+  sender_name TEXT,
+  text        TEXT NOT NULL,
+  reply_to    INTEGER,
+  permalink   TEXT,
+  content_hash TEXT NOT NULL,
+  indexed_at  TEXT,
+  PRIMARY KEY (owner_id, chat_id, generation, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rag_rebuild_messages_gen
+  ON rag_rebuild_messages(owner_id, chat_id, generation, message_id);
 
 CREATE TABLE IF NOT EXISTS rag_chunks (
   id                    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -713,9 +745,16 @@ CREATE INDEX IF NOT EXISTS idx_rag_chunks_generation
 # table, so a build without FTS5 still starts; `Database.connect` (and backup
 # restore) executes this block only after probing support. The RAG archive
 # works without FTS in lexical-disabled diagnostics mode.
+RAG_FTS_TABLE_SQL = """CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(
+  text,
+  prefix = '2 3 4 5 6 7 8',
+  tokenize = 'unicode61'
+)"""
+
 RAG_FTS_SCHEMA = """
 CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
   text,
+  prefix = '2 3 4 5 6 7 8',
   tokenize = 'unicode61'
 );
 
@@ -727,6 +766,8 @@ BEGIN
   DELETE FROM rag_chunks
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
   DELETE FROM rag_messages
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_rebuild_messages
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
   DELETE FROM rag_chat_state
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
@@ -742,6 +783,8 @@ BEGIN
   DELETE FROM rag_chunks
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
   DELETE FROM rag_messages
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_rebuild_messages
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
   DELETE FROM rag_chat_state
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
@@ -756,6 +799,8 @@ BEGIN
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
   DELETE FROM rag_messages
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_rebuild_messages
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
   DELETE FROM rag_chat_state
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
 END;
@@ -767,6 +812,8 @@ BEGIN
   DELETE FROM rag_chunks
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
   DELETE FROM rag_messages
+   WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
+  DELETE FROM rag_rebuild_messages
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
   DELETE FROM rag_chat_state
    WHERE owner_id = OLD.owner_id AND chat_id = OLD.chat_id;
@@ -791,4 +838,5 @@ def fts5_available(con) -> bool:
         return False
 
 
-RAG_TABLES = ("rag_chat_state", "rag_messages", "rag_chunks", "rag_chunks_fts")
+RAG_TABLES = ("rag_chat_state", "rag_messages", "rag_rebuild_messages",
+              "rag_chunks", "rag_chunks_fts")

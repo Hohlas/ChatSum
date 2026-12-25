@@ -39,6 +39,9 @@ class SummaryQueries:
             "file_path, pub_payload, messages) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (int(owner_id), int(chat_id), now or _utcnow_iso(), period, links,
              file_path, pub_payload, messages))
+        await self._db.execute(
+            "UPDATE users SET has_summary = 1 WHERE tg_user_id = ?",
+            (int(owner_id),))
         await self._db.commit()
         return int(cur.lastrowid)
 

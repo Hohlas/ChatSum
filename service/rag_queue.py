@@ -15,8 +15,90 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from service.log import ev
+from service import rag_sync
 from service.rag_index import (RagIndexBusy, rag_state_needs_reindex,
                                run_index_job)
+
+
+def cutoff_for(cfg):
+    days = int(getattr(cfg, "rag_retention_days", 180) or 0)
+    if days <= 0:
+        return None
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+
+
+def _db_file_size(db) -> int:
+    path = getattr(db, "path", "") or ""
+    if not path or path == ":memory:":
+        return 0
+    total = 0
+    for name in (path, path + "-wal"):
+        try:
+            total += os.path.getsize(name)
+        except OSError:
+            pass
+    return total
+
+
+async def enforce_chat_limits(db, cfg, owner: int, chat: int) -> dict:
+    """Apply retention and per-chat chunk cap after an index run.
+
+    Shared by the queue worker and the admin UI rebuild path so both paths
+    enforce the same limits.
+    """
+    result = {"chunks": 0, "messages": 0, "chat_cap_trimmed": 0}
+    cutoff = cutoff_for(cfg)
+    if cutoff is not None:
+        pruned = await db.prune_rag_chat(owner, chat, cutoff)
+        result["chunks"] += int(pruned.get("chunks") or 0)
+        result["messages"] += int(pruned.get("messages") or 0)
+        if pruned.get("chunks") or pruned.get("messages"):
+            ev(f"rag retention: chat owner={owner} chat={chat} "
+               f"messages={pruned['messages']} chunks={pruned['chunks']}")
+    cap = int(getattr(cfg, "rag_max_chunks_per_chat", 1500) or 0)
+    if cap > 0:
+        dropped = await db.prune_rag_chat_max_chunks(owner, chat, cap)
+        result["chat_cap_trimmed"] = int(dropped or 0)
+        if dropped:
+            ev(f"rag limit: chat owner={owner} chat={chat} "
+               f"dropped_chunks={dropped} cap={cap}")
+    return result
+
+
+async def enforce_db_limit(db, cfg, owner_id: int, *,
+                           db_size_fn=None) -> None:
+    """Owner-scoped DB-size cap: prune only `owner_id`'s oldest chunks."""
+    max_mb = int(getattr(cfg, "rag_db_max_mb", 500) or 0)
+    size_fn = db_size_fn or (lambda: _db_file_size(db))
+    if max_mb <= 0 or not size_fn():
+        return
+    owner = int(owner_id)
+    max_bytes = max_mb * 1024 * 1024
+    for _round in range(64):
+        size = size_fn()
+        if size <= max_bytes:
+            return
+        owner_total = await db.count_rag_chunks(owner)
+        if owner_total <= 0:
+            break
+        excess = size - max_bytes
+        drop = max(1, min(
+            100, owner_total,
+            int(math.ceil(owner_total * (excess / max(1, size))))))
+        removed = await db.prune_rag_oldest_chunks(drop, owner_id=owner)
+        if not removed["chunks"]:
+            break
+        # SQLite only returns pages to the OS after VACUUM; this is the
+        # heavy low-frequency step and only runs when the cap is crossed.
+        await db.vacuum_rag_db()
+        ev(f"rag limit: owner={owner} db_size={size} max={max_bytes} "
+           f"dropped_chunks={removed['chunks']} "
+           f"dropped_messages={removed['messages']}")
+    size = size_fn()
+    if size > max_bytes:
+        ev(f"rag limit: db still above cap owner={owner} size={size} "
+           f"max={max_bytes} (owner has no chunks left or non-RAG data)")
 
 
 class RagIndexQueue:
@@ -30,6 +112,7 @@ class RagIndexQueue:
         self._pending = deque()
         self._pending_set = set()
         self._current = None
+        self._rerun = set()
         self._wake = asyncio.Event()
         self._task = None
         self._stopping = False
@@ -40,8 +123,22 @@ class RagIndexQueue:
         return self._task
 
     async def stop(self):
+        """Stop the worker honestly: pending/current/rerun work is in memory only.
+
+        Logs the keys that are dropped (ids/counts only, never message text).
+        Task 2 recovery resets only interrupted `rag_chat_state.status='indexing'`
+        rows, not queued keys; dropped chats refresh on the next summary or
+        admin rebuild.
+        """
         self._stopping = True
         self._wake.set()
+        pending = list(self._pending)
+        current = [self._current] if self._current is not None else []
+        rerun = sorted(self._rerun)
+        ev(f"rag queue: stopping pending={len(pending)} "
+           f"current={len(current)} rerun={len(rerun)} "
+           f"pending_keys={pending} current_keys={current} "
+           f"rerun_keys={rerun}")
         if self._task is not None:
             self._task.cancel()
             try:
@@ -51,8 +148,16 @@ class RagIndexQueue:
             self._task = None
 
     def enqueue(self, owner_id: int, chat_id: int) -> bool:
-        """Queue one chat; a duplicate while waiting is coalesced."""
+        """Queue one chat; duplicates while waiting or running are coalesced.
+
+        A key whose job is currently running is remembered in `_rerun` so one
+        follow-up run happens after the active job finishes; repeated enqueues
+        during that job still produce exactly one follow-up.
+        """
         key = (int(owner_id), int(chat_id))
+        if key == self._current:
+            self._rerun.add(key)
+            return False
         if key in self._pending_set:
             return False
         self._pending_set.add(key)
@@ -87,61 +192,36 @@ class RagIndexQueue:
         return True
 
     def _cutoff(self):
-        days = int(getattr(self.cfg, "rag_retention_days", 180) or 0)
-        if days <= 0:
-            return None
-        return (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
-            "%Y-%m-%d %H:%M:%S")
-
-    async def _enforce_chat_chunks(self, owner: int, chat: int) -> None:
-        cap = int(getattr(self.cfg, "rag_max_chunks_per_chat", 1500) or 0)
-        if cap <= 0:
-            return
-        dropped = await self.db.prune_rag_chat_max_chunks(owner, chat, cap)
-        if dropped:
-            ev(f"rag limit: chat owner={owner} chat={chat} "
-               f"dropped_chunks={dropped} cap={cap}")
+        return cutoff_for(self.cfg)
 
     def _db_file_size(self) -> int:
-        path = getattr(self.db, "path", "") or ""
-        if not path or path == ":memory:":
-            return 0
-        total = 0
-        for name in (path, path + "-wal"):
-            try:
-                total += os.path.getsize(name)
-            except OSError:
-                pass
-        return total
+        return _db_file_size(self.db)
 
-    async def _enforce_db_limit(self) -> None:
+    async def _check_db_limit_at_startup(self) -> None:
+        """Log an over-cap DB at startup without deleting anything.
+
+        At worker startup there is no owner context; the DB-size cap must never
+        become a cross-owner deletion license. Owner-scoped pruning runs after
+        that owner's indexing work.
+        """
         max_mb = int(getattr(self.cfg, "rag_db_max_mb", 500) or 0)
         if max_mb <= 0 or not self._db_file_size():
             return
         max_bytes = max_mb * 1024 * 1024
-        for _round in range(4):
-            size = self._db_file_size()
-            if size <= max_bytes:
-                return
-            total = await self.db.count_rag_chunks()
-            if total <= 0:
-                break
-            excess = size - max_bytes
-            drop = max(100, min(total, int(math.ceil(
-                total * (excess / max(1, size)) * 1.2))))
-            removed = await self.db.prune_rag_oldest_chunks(drop)
-            if not removed["chunks"]:
-                break
-            # SQLite only returns pages to the OS after VACUUM; this is the
-            # heavy low-frequency step and only runs when the cap is crossed.
-            await self.db.vacuum_rag_db()
-            ev(f"rag limit: db_size={size} max={max_bytes} "
-               f"dropped_chunks={removed['chunks']} "
-               f"dropped_messages={removed['messages']}")
         size = self._db_file_size()
         if size > max_bytes:
-            ev(f"rag limit: db still above cap size={size} max={max_bytes} "
-               f"(non-RAG data or no chunks left)")
+            ev(f"rag limit: db above cap at startup size={size} "
+               f"max={max_bytes}; no owner context, no deletion")
+
+    async def _enforce_db_limit(self, owner_id: int) -> None:
+        await enforce_db_limit(self.db, self.cfg, owner_id,
+                               db_size_fn=self._db_file_size)
+
+    async def _run_sync_pass(self) -> dict:
+        return await rag_sync.run_sync_pass(
+            self.core, self.cfg, self.db, self.readers,
+            self.runner_state, self.embedder,
+            pause=self._wait_for_idle)
 
     async def _worker(self) -> None:
         cutoff = self._cutoff()
@@ -154,12 +234,10 @@ class RagIndexQueue:
             except Exception as exc:              # noqa: BLE001
                 ev(f"rag retention startup failed: {type(exc).__name__}")
         try:
-            await self._enforce_db_limit()
+            await self._check_db_limit_at_startup()
         except Exception as exc:                  # noqa: BLE001
             ev(f"rag db limit startup failed: {type(exc).__name__}")
         while not self._stopping:
-            await self._wake.wait()
-            self._wake.clear()
             while self._pending and not self._stopping:
                 key = self._pending.popleft()
                 self._pending_set.discard(key)
@@ -189,15 +267,9 @@ class RagIndexQueue:
                     elif not outcome.ok:
                         ev(f"rag queue: failed owner={owner} chat={chat} "
                            f"error={outcome.error[:120]}")
-                    if cutoff is not None:
-                        pruned = await self.db.prune_rag_chat(
-                            owner, chat, cutoff)
-                        if pruned["chunks"] or pruned["messages"]:
-                            ev(f"rag retention: chat owner={owner} "
-                               f"chat={chat} messages={pruned['messages']} "
-                               f"chunks={pruned['chunks']}")
-                    await self._enforce_chat_chunks(owner, chat)
-                    await self._enforce_db_limit()
+                    await enforce_chat_limits(
+                        self.db, self.cfg, owner, chat)
+                    await self._enforce_db_limit(owner)
                 except RagIndexBusy:
                     ev(f"rag queue: busy owner={owner} chat={chat}")
                 except asyncio.CancelledError:
@@ -207,3 +279,33 @@ class RagIndexQueue:
                        f"error={type(exc).__name__}")
                 finally:
                     self._current = None
+                    if not self._stopping and key in self._rerun:
+                        self._rerun.discard(key)
+                        self.enqueue(owner, chat)
+            if self._stopping:
+                break
+            await self._wait_for_idle()
+            if self._stopping:
+                break
+            try:
+                stats = await self._run_sync_pass()
+                if stats.get("checked") or stats.get("rebuilt") or stats.get("failed"):
+                    ev(f"rag sync pass checked={stats.get('checked', 0)} "
+                       f"rebuilt={stats.get('rebuilt', 0)} "
+                       f"failed={stats.get('failed', 0)} "
+                       f"busy={stats.get('busy', 0)}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:              # noqa: BLE001
+                ev(f"rag sync pass failed: {type(exc).__name__}")
+            timeout = (300.0
+                       if int(getattr(self.cfg, "rag_sync_interval_hours", 24)
+                              or 0) > 0 else None)
+            try:
+                if timeout is None:
+                    await self._wake.wait()
+                else:
+                    await asyncio.wait_for(self._wake.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+            self._wake.clear()

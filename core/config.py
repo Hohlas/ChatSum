@@ -54,14 +54,37 @@ PROVIDER_DISPLAY = {
 }
 
 
-def _int_env(name, env=None):
-    """int из переменной окружения; пусто/мусор → None (ошибку назовёт валидатор)."""
-    source = os.environ if env is None else env
-    raw = (source.get(name) or '').strip()
-    try:
-        return int(raw)
-    except ValueError:
-        return None
+from core.config_parse import lenient_int
+
+# Explicit registries of environment names owned by the core layer. Model
+# profile names live in core/generation.py::MODEL_CONFIG_KEYS (env is only a
+# fallback for them; the file wins).
+CORE_LLM_KEY_BASES = (
+    'GOOGLE_API_KEY', 'OPENROUTER_API_KEY', 'NVIDIA_API_KEY',
+    'OPENCODE_GO_API_KEY', 'TOKENHARBOR_API_KEY',
+)
+CORE_MODEL_ENV_KEYS = (
+    'GEMINI_MODEL', 'OPENROUTER_MODEL', 'NVIDIA_MODEL', 'OPENCODE_MODEL',
+    'TOKENHARBOR_MODEL', 'MODEL',
+)
+_PROVIDER_PREFIXES = ('GEMINI', 'OPENROUTER', 'NVIDIA', 'OPENCODE', 'TOKENHARBOR')
+_PROVIDER_PARAM_SUFFIXES = (
+    'MODEL', 'TEMPERATURE', 'REASONING_EFFORT', 'CHUNK_MAX_CHARS',
+)
+CORE_ENV_KEYS = frozenset({
+    'TELEGRAM_API_ID', 'TELEGRAM_API_HASH', 'TELEGRAM_PHONE',
+    'TELEGRAM_GROUP_ID',
+    'LLM_PROVIDER', 'ADMIN_LLM_PROVIDER', 'ADMIN_MODEL',
+    'GUEST_LLM_PROVIDER', 'GUEST_MODEL',
+    'LLM_RESERVE_PROVIDER', 'LLM_RESERVE_MODEL',
+    'RAG_EMBEDDING_MODEL', 'RAG_EMBEDDING_REVISION',
+    'RAG_EMBEDDING_ONNX_VARIANT', 'RAG_EMBEDDING_DIM',
+    'RAG_EMBEDDING_MAX_TOKENS', 'RAG_EMBEDDING_QUERY_PREFIX',
+    'RAG_EMBEDDING_PASSAGE_PREFIX', 'RAG_EMBEDDING_POOLING',
+    'RAG_EMBEDDING_NORMALIZE', 'RAG_CHUNKER_VERSION',
+} | set(CORE_LLM_KEY_BASES) | set(CORE_MODEL_ENV_KEYS)
+    | {f'{prefix}_{suffix}' for prefix in _PROVIDER_PREFIXES
+       for suffix in _PROVIDER_PARAM_SUFFIXES})
 
 
 @dataclass
@@ -155,7 +178,7 @@ def build_core_config(env=None):
         return (source.get(name, default) or '').strip()
 
     cfg = CoreConfig()
-    cfg.api_id = _int_env('TELEGRAM_API_ID', source)
+    cfg.api_id = lenient_int(source, 'TELEGRAM_API_ID')
     cfg.api_hash = source.get('TELEGRAM_API_HASH')
     cfg.phone = source.get('TELEGRAM_PHONE')
 
@@ -199,10 +222,10 @@ def build_core_config(env=None):
     cfg.rag_embedding_model = get('RAG_EMBEDDING_MODEL') or cfg.rag_embedding_model
     cfg.rag_embedding_revision = get('RAG_EMBEDDING_REVISION') or cfg.rag_embedding_revision
     cfg.rag_embedding_onnx_variant = get('RAG_EMBEDDING_ONNX_VARIANT') or cfg.rag_embedding_onnx_variant
-    _rag_dim = _int_env('RAG_EMBEDDING_DIM', source)
+    _rag_dim = lenient_int(source, 'RAG_EMBEDDING_DIM')
     if _rag_dim and _rag_dim > 0:
         cfg.rag_embedding_dim = _rag_dim
-    _rag_max = _int_env('RAG_EMBEDDING_MAX_TOKENS', source)
+    _rag_max = lenient_int(source, 'RAG_EMBEDDING_MAX_TOKENS')
     if _rag_max and _rag_max > 0:
         cfg.rag_embedding_max_tokens = _rag_max
     if 'RAG_EMBEDDING_QUERY_PREFIX' in source:

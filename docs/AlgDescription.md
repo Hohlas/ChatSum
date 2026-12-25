@@ -528,12 +528,32 @@ answerCallbackQuery for an old query).
 A question over previously indexed chat messages returns a short answer with
 links to the exact source messages. It is a deterministic retrieval pipeline
 (FTS5 + local ONNX vectors + RRF), not a framework, and it is isolated per
-owner. Default state: `BOT_RAG_ENABLED=0`, `BOT_RAG_ADMIN_ONLY=1`; only an
-admin gets the inline menu button until the evaluation gates and a separate
-guest query-limit decision are met. Archive questions never spend the
-message-summary quota and are never deducted from `usage`; an LLM answer does
-record provider tokens in `token_usage` with `runs=0` on the MSK day.
+owner. Defaults in code: `BOT_RAG_ENABLED=0`, `BOT_RAG_ADMIN_ONLY=1`; the
+tracked `BOT_CONFIG.txt` currently enables RAG for all users
+(`BOT_RAG_ENABLED=1`, `BOT_RAG_ADMIN_ONLY=0`). Access follows those settings.
+A successful archive answer spends the shared message balance
+(`users.msg_used`) for the unique evidence messages passed to the model;
+refusals/errors/no-evidence are not charged. Archive questions are not
+deducted from `usage`; an LLM answer does record provider tokens in
+`token_usage` with `runs=0` on the MSK day.
 
+- **Configuration layers.** `service/bootstrap.py::build_runtime` loads the
+  secrets file once, builds `Config` (`Config.from_env`) and `CoreConfig`
+  (`main.new_core(model_config_file=...)`), and reports both validations
+  through one path. The two views stay separate: `CoreConfig` (core tools/tests
+  need it without the service) owns `core.config.CORE_ENV_KEYS` and
+  `core.generation.MODEL_CONFIG_KEYS` (the single owner registry for
+  `MODEL_CONFIG.txt`), while `Config` owns `service.config.SERVICE_ENV_KEYS`
+  (secrets + env fallback) and `SERVICE_SETTING_KEYS` (`BOT_CONFIG.txt`, which
+  wins over env). Shared pure parsers live in `core/config_parse.py` with
+  strict helpers (raise `ValueError`, service layer) and lenient helpers
+  (return `None`, core/validation path); no defaults or precedence changed.
+- **SQLite concurrency.** All connections to `bot_service.db` (the async
+  `Database`, backup export/restore, and the CLI ops writers) use one explicit
+  `busy_timeout` policy: `SQLITE_BUSY_TIMEOUT_MS = 10000` in
+  `service/db_common.py`, set right after connect because the background RAG
+  queue and UI writers share the same SQLite file. WAL and
+  `synchronous=NORMAL` stay as before.
 - **Config and model.** `MODEL_CONFIG.txt` carries the model profile
   (`RAG_EMBEDDING_MODEL`, revision, ONNX variant, dimension, max tokens,
   query/passage prefixes, pooling/normalization, `RAG_CHUNKER_VERSION`);
@@ -563,11 +583,26 @@ record provider tokens in `token_usage` with `runs=0` on the MSK day.
   `service/db_rag.py::RagQueries`. FTS5 is probed on `Database.connect` and
   backup restore; a build without FTS5 still starts and lexical retrieval
   degrades to empty. Every SQL read/write carries the authenticated owner id.
+- **Freshness reconciliation (edits/deletes).** `service/rag_sync.py` runs as a
+  low-priority pass from the RAG queue worker after pending incremental work
+  and while summaries are idle. It checks due enabled/non-campaign archives
+  (interval `BOT_RAG_SYNC_INTERVAL_HOURS`, 0 disables; bounded
+  `BOT_RAG_SYNC_CHATS_PER_PASS`; stale embedding profiles and `indexing` rows
+  skipped), fetches the stored message ids in `BOT_RAG_SYNC_BATCH_MESSAGES`
+  batches via `get_messages(ids=...)`, and compares hashes using the same
+  `archive_message_text` + `message_content_hash` path as indexing. A missing
+  or changed message triggers one full paged rebuild; failure applies bounded
+  backoff (`sync_failures`, `last_sync_error`, `last_sync_at`) and `RagIndexBusy`
+  retries next pass without counting a permanent failure. Message text is
+  never logged or stored in sync state; before the next check the snapshot can
+  be stale and the admin rebuild button gives an immediate fresh snapshot.
 - **Collection and filtering.** `core.collect.collect_archive_messages` is a
   separate collector (not `collect_messages`): structured sender id/name,
-  permalink, `reply_to`, topic id, `min_id` cursor and period/limit, reusing
-  the reader/`_iter_source` seam and the 500-message forum-topic cap; it never
-  auto-loads reply parents. `service/rag_index.py` applies the per-chat
+  permalink, `reply_to`, topic id, `min_id` cursor, `max_id` upper bound and
+  period/limit, reusing the reader/`_iter_source` seam and the 500-message
+  forum-topic cap; it never auto-loads reply parents.
+  `core.collect.archive_message_text` is the single public text-extraction
+  helper reused by indexing and sync. `service/rag_index.py` applies the per-chat
   `filters` excluded list (with global fallback), stores only usable text,
   drops excluded senders (their reply id alone remains), and deliberately does
   **not** apply the summary `is_noise_message` filter — short raw facts matter.
@@ -581,16 +616,31 @@ record provider tokens in `token_usage` with `runs=0` on the MSK day.
   + chunks + FTS + cursor atomically per batch. Incremental runs advance
   `last_message_id` only on committed batches; a failed batch keeps the old
   index and `status='failed'`, retry resumes from the committed cursor. A full
-  reindex builds a new generation while the old one stays readable, swaps
-  `active_generation`/profile/cursor atomically at the end, prunes messages
-  outside the new snapshot, deletes old generations, and on failure discards
-  the incomplete generation. One job per `(owner_id, chat_id)` and per reader
-  account; progress callbacks are throttled; shutdown drains
-  `index_in_flight` without blocking/releasing summary slots.
+  reindex pages newest-first through the available history within
+  `BOT_RAG_RETENTION_DAYS` and `BOT_RAG_REBUILD_MAX_MESSAGES` (0 = no total
+  cap; `BOT_RAG_MAX_INDEX_MESSAGES` is the page/batch ceiling), stages each
+  page in `rag_rebuild_messages` so the whole snapshot is never in memory, and
+  chunks/embeds staged rows in batches into a new generation while the old one
+  stays readable. It swaps `active_generation`/profile/cursor atomically at the
+  end, moves staged messages into `rag_messages`, prunes old generations, and
+  on failure discards the incomplete generation (chunks, FTS and staging).
+  Forum topics remain a single bounded newest-500 read. One job per
+  `(owner_id, chat_id)` and per reader account; progress callbacks are
+  throttled; shutdown drains `index_in_flight` without blocking/releasing
+  summary slots. The queue coalesces waiting duplicates and remembers a key
+  enqueued while its job is `_current` in `_rerun` for exactly one follow-up
+  run; `stop()` logs pending/current/rerun keys (ids/counts only) and honestly
+  drops in-memory work (Task 2 recovers only `indexing` rows).
 - **Retrieval and answer.** `core/rag/retrieval.py` builds FTS queries only from
-  quoted user terms (raw operators never pass through), ranks vectors by exact
-  cosine over active-generation rows matching the configured model/fingerprint/
-  chunker, fuses lexical+vector lists with RRF (k=60), dedupes overlapping
+  quoted user terms (raw operators never pass through), applies a documented
+  bounded Russian prefix heuristic for long Cyrillic terms and emits FTS5
+  prefix queries (`"prefix"*`; DDL has `prefix='2 3 4 5 6 7 8'`, old tables are
+  migrated idempotently; `tools/rag_eval_build.py` keeps its deliberately
+  different AND/stopword query untouched). Vector scoring selects only
+  `id/chat_id/embedding` rows and uses a vectorized exact cosine ranker with the
+  old malformed-row skip semantics; full chunk rows for top vector candidates
+  are loaded owner-scoped before dedupe/diversify/context expansion. It fuses
+  lexical+vector lists with RRF (k=60), dedupes overlapping
   chunks, diversifies by chat, caps context expansion from neighbouring
   `rag_messages`, and caps total context characters. A stale model/chunker
   skips only the vector branch; lexical search still works. No candidates means
@@ -599,7 +649,17 @@ record provider tokens in `token_usage` with `runs=0` on the MSK day.
   as untrusted data, and validates deterministically: the exact localized
   refusal is accepted without a citation, every other non-empty answer needs a
   valid `[S#]` marker, unknown markers are removed, and an uncited answer falls
-  back to refusal plus offered sources. Answers call the existing role model/
+  back to refusal plus offered sources. `service/rag_dialog.py::RagDialogStore`
+  keeps a bounded in-memory conversation history (turns/TTL config
+  `BOT_RAG_DIALOG_TURNS`/`BOT_RAG_DIALOG_TTL_MIN`, no disk table), keyed by
+  `(owner_id, chat_id, rag_chat_state.archive_uid)`; `archive_uid` changes on
+  full rebuild/topic change/recreation, so stale history is ignored even if
+  not expired. Prior turns are context only: citation markers are stripped
+  from old answers before prompting, only current sources are numbered S1..Sn,
+  and the merged `search_query` (current + recent user questions, capped) is
+  used for retrieval while the displayed question stays unchanged. Incremental
+  refresh keeps the same UID/history; restart clears the in-memory store.
+  Answers call the existing role model/
   provider path (`main.resolve_model_with_reserve`, key rotation, deadline,
   retries); if the provider omits usage, `service/rag_query.py` records a
   documented character-based estimate and logs that it was estimated. Model
@@ -607,25 +667,33 @@ record provider tokens in `token_usage` with `runs=0` on the MSK day.
   are built in code from stored permalink/message id, never from model output;
   `core.render.split_telegram_html` is the public Telegram-safe splitter.
 - **Cleanup and backup.** Disabling/deleting an archive deletes state,
-  messages, chunks and FTS rows in one transaction. DB triggers
+  messages, chunks, staging and FTS rows in one transaction. DB triggers
   `rag_chats_delete` and `rag_chats_topic_update` clear a chat's RAG rows on
   every chat-removal path and on topic set/change/clear. RAG tables are not in
   `service/backup.py::TABLE_COLUMNS`; `backup.restore(force=True)` explicitly
-  clears all of them (including FTS) before importing a snapshot
-  (`docs/backup.md`).
+  clears all of them (including FTS and staging) before importing a snapshot
+  (`docs/backup.md`). Startup recovery resets interrupted `status='indexing'`
+  rows to `failed` and discards staged generations, preserving the active
+  generation. `BOT_RAG_DB_MAX_MB` pruning is owner-scoped (one owner's indexing
+  never deletes another owner's archive); the retention sweep stays date-based
+  and global by policy. `VACUUM` rewrites the SQLite file, so tests assert
+  logical rows/content, not file bytes.
 - **UI.** `service/ui_rag.py::register_rag_handlers` is called from
   `service/ui.py::build_router` (no separate router wire in `bot_service.py`).
-  It adds the admin-only inline menu button «🔎 Спросить по архиву» when
-  enabled, the question → chat/period filter → searching → answer flow with
-  source links and coverage, and the chat-settings action «Индексировать для
-  поиска» with status/messages/chunks/date coverage/last error, «Переиндексировать»
-  and «Удалить индекс» with confirmation. The screen shows «нужна
-  переиндексация» whenever the model/fingerprint/chunker differs from the
-  configured profile, and discloses before indexing that embeddings are local
-  while raw texts are stored locally and questions/fragments go to the chat
-  model provider. `/ask` is deliberately not added to the global
-  `MENU_COMMANDS`. Help has an «🔎 Поиск по архиву» / «🔎 Archive search»
-  section (`help.section.rag`, `help.rag.text`).
+  It adds the per-chat menu button «🔎 Спросить по архиву» when enabled (no
+  global menu button and no separate chat/period filter screen), the
+  question → searching → answer flow with source links and coverage (plus
+  bounded per-chat dialog memory from `UiState.rag_dialog`), and the
+  chat-settings action «Индексировать для поиска» with
+  status/messages/chunks/date coverage/last error, «Переиндексировать» and
+  «Удалить индекс» with confirmation. The screen shows «нужна переиндексация»
+  whenever the model/fingerprint/chunker differs from the configured profile,
+  and discloses before indexing that embeddings are local while raw texts are
+  stored locally and questions/fragments go to the chat model provider. One
+  archive question in flight per user is enforced (`UiState.rag_in_flight`);
+  `/ask` is deliberately not added to the global `MENU_COMMANDS`. Help has an
+  «🔎 Поиск по архиву» / «🔎 Archive search» section (`help.section.rag`,
+  `help.rag.text`).
 - **Evaluation.** `tools/rag_eval.py` reads an evaluation set stored outside
   the repo (questions with gold message ids), runs lexical/vector/hybrid
   retrieval modes and reports recall@10, MRR, citation/refusal rates and

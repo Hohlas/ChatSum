@@ -6,6 +6,7 @@ upserts. Day keys are MSK strings (see service.quota.day_key).
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -15,9 +16,11 @@ from service.log import ev
 
 from service.db_common import (DELIVERY_FORMATS, DEFAULT_DELIVERY,  # noqa: F401
                                USER_ORDERS, DEFAULT_USER_ORDER, USER_FILTERS,
+                               SQLITE_BUSY_TIMEOUT_MS, SQLITE_BUSY_TIMEOUT_SEC,
                                _user_filter_sql, _utcnow_iso, _msknow_iso,
                                EVENT_DETAIL_MAX)
-from service.db_schema import (SCHEMA, RAG_FTS_SCHEMA, RAG_CLEANUP_SCHEMA)  # noqa: F401  (re-export facade)
+from service.db_schema import (SCHEMA, RAG_FTS_SCHEMA, RAG_CLEANUP_SCHEMA,  # noqa: F401  (re-export facade)
+                               RAG_FTS_TABLE_SQL)
 from service.db_users import UsersQueries
 from service.db_payments import PaymentsQueries
 from service.db_invites import InvitesQueries
@@ -42,8 +45,11 @@ class Database(UsersQueries, PaymentsQueries, InvitesQueries, ChatQueries, Summa
 
     # ── lifecycle ──────────────────────────────────────────────────────────
     async def connect(self) -> "Database":
-        self._db = await aiosqlite.connect(self.path)
+        self._db = await aiosqlite.connect(
+            self.path, timeout=SQLITE_BUSY_TIMEOUT_SEC)
         self._db.row_factory = aiosqlite.Row
+        await self._db.execute(
+            f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_MS)}")
         await self._migrate_legacy_schema()
         await self._db.executescript(SCHEMA)
         # FTS5 is optional at the SQLite build level: the base schema never
@@ -59,8 +65,30 @@ class Database(UsersQueries, PaymentsQueries, InvitesQueries, ChatQueries, Summa
             "DROP TRIGGER IF EXISTS rag_chats_topic_update;")
         await self._db.executescript(
             RAG_FTS_SCHEMA if self.rag_fts_enabled else RAG_CLEANUP_SCHEMA)
+        if self.rag_fts_enabled:
+            await self._migrate_rag_fts_prefix()
         await self._db.commit()
         return self
+
+    async def _migrate_rag_fts_prefix(self) -> None:
+        """Rebuild an old FTS table without prefix indexes, idempotently."""
+        cur = await self._db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='rag_chunks_fts'")
+        row = await cur.fetchone()
+        if row is None or "prefix=" in (row[0] or ""):
+            return
+        await self._db.execute("BEGIN")
+        try:
+            await self._db.execute("DROP TABLE rag_chunks_fts")
+            await self._db.execute(RAG_FTS_TABLE_SQL)
+            await self._db.execute(
+                "INSERT INTO rag_chunks_fts(rowid, text) "
+                "SELECT id, text FROM rag_chunks")
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
 
     async def _probe_fts5(self) -> bool:
         try:
@@ -371,6 +399,40 @@ class Database(UsersQueries, PaymentsQueries, InvitesQueries, ChatQueries, Summa
             print("⚠️  users: добавляю колонку display_name")
             await self._db.execute(
                 "ALTER TABLE users ADD COLUMN display_name TEXT")
+        if ucols is not None and "has_summary" not in ucols:
+            print("⚠️  users: добавляю колонку has_summary")
+            await self._db.execute(
+                "ALTER TABLE users ADD COLUMN has_summary INTEGER NOT NULL DEFAULT 0")
+            if await self._table_columns("summaries") is not None:
+                await self._db.execute(
+                    "UPDATE users SET has_summary = 1 WHERE tg_user_id IN "
+                    "(SELECT DISTINCT owner_id FROM summaries)")
+        # RAG freshness reconciliation state (Task 6A): idempotent migration.
+        rcols = await self._table_columns("rag_chat_state")
+        if rcols is not None:
+            for column, ddl in (
+                    ("last_sync_at", "ALTER TABLE rag_chat_state ADD COLUMN last_sync_at TEXT"),
+                    ("sync_failures", "ALTER TABLE rag_chat_state ADD COLUMN sync_failures INTEGER NOT NULL DEFAULT 0"),
+                    ("last_sync_error", "ALTER TABLE rag_chat_state ADD COLUMN last_sync_error TEXT")):
+                if column not in rcols:
+                    print(f"⚠️  rag_chat_state: добавляю колонку {column}")
+                    await self._db.execute(ddl)
+            await self._db.execute(
+                "UPDATE rag_chat_state SET last_sync_at = last_indexed_at "
+                "WHERE last_sync_at IS NULL AND last_indexed_at IS NOT NULL")
+            if "archive_uid" not in rcols:
+                print("⚠️  rag_chat_state: добавляю колонку archive_uid")
+                await self._db.execute(
+                    "ALTER TABLE rag_chat_state ADD COLUMN archive_uid TEXT")
+            cur = await self._db.execute(
+                "SELECT owner_id, chat_id FROM rag_chat_state "
+                "WHERE archive_uid IS NULL OR archive_uid = ''")
+            for row in await cur.fetchall():
+                await self._db.execute(
+                    "UPDATE rag_chat_state SET archive_uid = ? "
+                    "WHERE owner_id = ? AND chat_id = ?",
+                    (uuid.uuid4().hex, int(row["owner_id"]),
+                     int(row["chat_id"])))
         # `memberships` gained the re-check schedule for pending join requests
         # (the chat's admins approve inside Telegram, so the service looks again
         # with a growing delay). Existing rows start as «due right away».

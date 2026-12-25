@@ -34,6 +34,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from service import ops  # noqa: E402
 from service.config import load_settings  # noqa: E402
+from service.db_common import (SQLITE_BUSY_TIMEOUT_MS,  # noqa: E402
+                               SQLITE_BUSY_TIMEOUT_SEC)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_ENV = "/etc/chatsum/chatsum.env"
@@ -45,9 +47,9 @@ def topic_from_db(db_path: str, slug: str):
     """The stored thread id of a topic, or None (no DB is not an error)."""
     if not os.path.exists(db_path):
         return None
-    con = sqlite3.connect(db_path, timeout=5.0)
+    con = sqlite3.connect(db_path, timeout=SQLITE_BUSY_TIMEOUT_SEC)
     try:
-        con.execute("PRAGMA busy_timeout=5000")
+        con.execute(f"PRAGMA busy_timeout={int(SQLITE_BUSY_TIMEOUT_MS)}")
         row = con.execute("SELECT value FROM settings WHERE key = ?",
                           (ops.topic_key(slug),)).fetchone()
     finally:
@@ -60,9 +62,9 @@ def topic_from_db(db_path: str, slug: str):
 
 def store_topic(db_path: str, slug: str, thread: int) -> None:
     stamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    con = sqlite3.connect(db_path, timeout=5.0)
+    con = sqlite3.connect(db_path, timeout=SQLITE_BUSY_TIMEOUT_SEC)
     try:
-        con.execute("PRAGMA busy_timeout=5000")
+        con.execute(f"PRAGMA busy_timeout={int(SQLITE_BUSY_TIMEOUT_MS)}")
         con.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES (?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "

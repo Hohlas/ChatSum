@@ -5,6 +5,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 
+# One explicit busy-timeout policy for every writer sharing bot_service.db
+# (background RAG queue + UI handlers + backup/CLI tools). SQLite's implicit
+# default is 5000 ms; 10000 ms gives the low-priority queue more headroom.
+SQLITE_BUSY_TIMEOUT_MS = 10000
+SQLITE_BUSY_TIMEOUT_SEC = SQLITE_BUSY_TIMEOUT_MS / 1000.0
+
+
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
