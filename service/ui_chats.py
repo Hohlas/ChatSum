@@ -247,7 +247,8 @@ async def _resend_rich(bot, chat_id: int, parts: list, reply_markup=None) -> int
 async def _send_history_item(message, bot, owner_id: int, chat_row,
                              summary, back_cb: str = "menu:recent",
                              share: str = None, admin: bool = False,
-                             refund_percent: int = 0) -> None:
+                             refund_percent: int = 0,
+                             rag: bool = False) -> None:
     """Sends one stored summary: its rich copy, else its links and report file.
 
     Саммари в формате rich живёт в чате сообщением, и история хранит именно
@@ -285,6 +286,10 @@ async def _send_history_item(message, bot, owner_id: int, chat_row,
     # or shares itself, not the chat's newest one. They need a stored payload;
     # an old row without one has nothing to send and keeps only the exits.
     rows = []
+    if rag:
+        rows.append([InlineKeyboardButton(
+            text=t("menu.rag"),
+            callback_data=f"rag:askchat:{int(chat_row['id'])}")])
     if payload and (admin or max(0, min(100, int(refund_percent or 0))) > 0) \
             and share is not None:
         rows.append([InlineKeyboardButton(

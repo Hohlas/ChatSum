@@ -825,12 +825,14 @@ async def _run_for_owner(core, ops_channel, alert_service, runner_state, cfg, db
     # 02.12.2026).
     cap = message_cap(message_cap(access.messages_left, max_messages), first_cap)
     minimum = int(getattr(cfg, "min_summary_messages", 0) or 0)
+    from service.ui_rag import rag_allowed
     reply_markup = await summary_nav_kb(
         db, owner_id, chat_id,
         share=chat_name if cfg.inline_enabled else None,
         admin=bool(cfg.is_admin(owner_id)),
         refund_percent=cfg.share_bonus_percent,
-        first=first_summary and not is_admin)
+        first=first_summary and not is_admin,
+        rag=rag_allowed(cfg, owner_id))
 
     # Публикация решается здесь, а не после прогона: у планового саммари решает
     # галка чата. С аккаунта СЕРВИСА публикует только админ: у гостя саммари

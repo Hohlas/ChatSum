@@ -718,7 +718,7 @@ deducted from `usage`; an LLM answer does record provider tokens in
   logical rows/content, not file bytes.
 - **UI.** `service/ui_rag.py::register_rag_handlers` is called from
   `service/ui.py::build_router` (no separate router wire in `bot_service.py`).
-  It adds the per-chat menu button «🔎 Спросить по архиву» when enabled (no
+  It adds the per-chat menu and ready-summary button «🔎 Спросить по чату» when enabled (no
   global menu button and no separate chat/period filter screen), the
   question → searching → answer flow with source links and coverage (plus
   bounded per-chat dialog memory from `UiState.rag_dialog`), and the

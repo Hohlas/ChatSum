@@ -226,7 +226,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "🔎 <b>Поиск по архиву</b>\n\n"
             "Функция доступна, когда она включена в настройках сервиса; "
             "доступ раздаётся по фактическим настройкам (для всех или только "
-            "администратору). Кнопка «🔎 Спросить по архиву» находится в меню "
+            "администратору). Кнопка «🔎 Спросить по чату» находится в меню "
             "конкретного чата, отдельного экрана выбора чатов и периода нет: "
             "вопрос всегда относится к выбранному чату и всему его "
             "проиндексированному архиву.\n\n"
@@ -239,7 +239,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "пересборка покрывает доступную историю чата в пределах срока "
             "хранения и настроенных лимитов (для форумной темы по-прежнему не "
             "больше 500 последних сообщений).\n\n"
-            "<b>Как спросить.</b> Нажмите «🔎 Спросить по архиву» в меню чата "
+            "<b>Как спросить.</b> Нажмите «🔎 Спросить по чату» в меню чата "
             "и отправьте вопрос одним сообщением. Бот найдёт подходящие "
             "фрагменты и ответит на языке интерфейса. Под ответом — список "
             "источников со ссылками на точные сообщения и строка покрытия: с "
@@ -2180,7 +2180,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert.diag_header": "🧾 Диагностика",
         "alert.file_caption": "🧾 Диагностика: {title}",
         # ── RAG over the chat archive (admin-only first) ───────────────────
-        "menu.rag": "🔎 Спросить по архиву",
+        "menu.rag": "🔎 Спросить по чату",
         "rag.ask_title": "🔎 Вопрос по архиву чатов",
         "rag.ask_prompt": (
             "Напишите вопрос одним сообщением. Ответ будет основан только на "
@@ -2342,7 +2342,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "🔎 <b>Archive search</b>\n\n"
             "The feature is available when enabled in the service settings; "
             "access follows the actual settings (all users or administrator "
-            "only). The «🔎 Ask the archive» button lives in a chat's own "
+            "only). The «🔎 Ask the chat» button lives in a chat's own "
             "menu; there is no separate chat/period filter screen: a question "
             "always applies to the selected chat and its whole indexed "
             "archive.\n\n"
@@ -2354,7 +2354,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "the index and stored messages of that chat. A full rebuild covers "
             "the chat's available history within retention and configured caps "
             "(a forum topic is still capped at the newest 500 messages).\n\n"
-            "<b>How to ask.</b> Tap «🔎 Ask the archive» in the chat menu and "
+            "<b>How to ask.</b> Tap «🔎 Ask the chat» in the chat menu and "
             "send one question in a single message. The bot finds relevant "
             "fragments and answers in the interface language. Under the answer "
             "is a compact source list with links to exact messages and a "
@@ -4201,7 +4201,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert.diag_header": "🧾 Diagnostics",
         "alert.file_caption": "🧾 Diagnostics: {title}",
         # ── RAG over the chat archive (admin-only first) ───────────────────
-        "menu.rag": "🔎 Ask the archive",
+        "menu.rag": "🔎 Ask the chat",
         "rag.ask_title": "🔎 Ask the chat archive",
         "rag.ask_prompt": (
             "Send one question in a single message. The answer will use only "

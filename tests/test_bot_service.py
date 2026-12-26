@@ -10287,6 +10287,17 @@ async def _history_pane():
         check('history: a guest gets only share, still pinned to the record',
               codes == [f'shareask:-700:{rich_id}', 'menu:main',
                         'menu:recent'], codes)
+        message, bot = _FakePaneMessage(), _FakePaneBot()
+        await _send_history_item(message, bot, 21, chat, rich_row,
+                                 back_cb='menu:recent', share='Chan',
+                                 admin=True, refund_percent=50, rag=True)
+        codes = [b.callback_data
+                 for row in bot.rich[-1][2].inline_keyboard for b in row]
+        check('history: the chat-question button sits above share and publish',
+              codes == ['rag:askchat:5',
+                        f'shareask:-700:{rich_id}',
+                        f'pubask:-700:{rich_id}',
+                        'menu:main', 'menu:recent'], codes)
         text, kb = await _history_view(db, user, chat)
         labels = [b.text for row in kb.inline_keyboard for b in row]
         check('history: a rich entry is marked as a message, and the legend says so',
@@ -16057,6 +16068,17 @@ async def _summary_nav_and_unread():
               and admin_shared.inline_keyboard[1][0].callback_data
               == 'pubask:-500',
               [[b.text for b in row] for row in admin_shared.inline_keyboard])
+        rag_kb = await runner_mod.summary_nav_kb(
+            db, 77, -500, share='News', admin=True, rag=True)
+        check('nav kb: «Спросить по чату» sits above share and publish',
+              rag_kb.inline_keyboard[0][0].text == i18n.text('ru', 'menu.rag')
+              == '🔎 Спросить по чату'
+              and rag_kb.inline_keyboard[0][0].callback_data
+              == f'rag:askchat:{row_id}'
+              and rag_kb.inline_keyboard[1][0].callback_data == 'shareask:-500'
+              and rag_kb.inline_keyboard[2][0].callback_data == 'pubask:-500',
+              [[(b.text, b.callback_data) for b in row]
+               for row in rag_kb.inline_keyboard])
         fallback = await runner_mod.summary_nav_kb(db, 77, -999,
                                                    refund_percent=50)
         check('nav kb: a chat outside the list falls back to the chats list',
@@ -24722,7 +24744,7 @@ def test_no_mutable_module_state():
 
 # ── RAG: config, chunking, embeddings, DB, retrieval, indexing, answers ───
 def test_rag_config():
-    from service import ui_rag
+    from service import i18n, ui_rag
     from service.config import Config, SERVICE_SETTING_KEYS
     from core.config import MODEL_CONFIG_FILE
     from core.generation import load_model_config, save_model_config
@@ -24789,6 +24811,9 @@ def test_rag_config():
           'RAG_EMBEDDING_MODEL=' in open(MODEL_CONFIG_FILE, encoding='utf-8').read()
           and 'RAG_EMBEDDING_QUERY_PREFIX=query:' in open(
               MODEL_CONFIG_FILE, encoding='utf-8').read())
+    check('rag ui: the chat button is named «Спросить по чату»',
+          i18n.text('ru', 'menu.rag') == '🔎 Спросить по чату'
+          and i18n.text('en', 'menu.rag') == '🔎 Ask the chat')
     check('rag ui: global menu has no archive button; per-chat menu does',
           'rag:ask' not in [b.callback_data for row in main_menu_kb(
               True, rag=True).inline_keyboard for b in row]

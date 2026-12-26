@@ -14,6 +14,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup)
 
+from service import ui_rag
 from service.htmlsafe import escape_html
 from service.i18n import t
 from service.log import ev
@@ -107,7 +108,8 @@ def register_history_handlers(router, *, cfg, db, scheduler, alert_service,
             back_cb="menu:recent",
             share=_chat_title(chat_row) if cfg.inline_enabled else None,
             admin=bool(cfg.is_admin(cb.from_user.id)),
-            refund_percent=cfg.share_bonus_percent)
+            refund_percent=cfg.share_bonus_percent,
+            rag=ui_rag.rag_allowed(cfg, cb.from_user.id))
 
     @router.callback_query(F.data == "menu:summary")
     async def cb_summary(cb: CallbackQuery, state: FSMContext):
@@ -253,4 +255,5 @@ def register_history_handlers(router, *, cfg, db, scheduler, alert_service,
             back_cb=f"hist:{chat_row['id']}:{page}",
             share=_chat_title(chat_row) if cfg.inline_enabled else None,
             admin=bool(cfg.is_admin(cb.from_user.id)),
-            refund_percent=cfg.share_bonus_percent)
+            refund_percent=cfg.share_bonus_percent,
+            rag=ui_rag.rag_allowed(cfg, cb.from_user.id))

@@ -19,7 +19,8 @@ async def summary_nav_kb(db, owner_id: int, chat_id: int,
                          share: Optional[str] = None,
                          admin: bool = False,
                          refund_percent: int = 0,
-                         first: bool = False) -> InlineKeyboardMarkup:
+                         first: bool = False,
+                         rag: bool = False) -> InlineKeyboardMarkup:
     """Кнопки под готовым саммари: отправить, вернуть или опубликовать.
 
     «Назад» ведёт в карточку того же чата (её открывает штатный callback
@@ -60,6 +61,9 @@ async def summary_nav_kb(db, owner_id: int, chat_id: int,
     back = f"chat:{row_id}" if row_id is not None else "menu:chats"
     percent = max(0, min(100, int(refund_percent or 0)))
     rows = []
+    if rag and row_id is not None:
+        rows.append([InlineKeyboardButton(
+            text=t("menu.rag"), callback_data=f"rag:askchat:{int(row_id)}")])
     if first and row_id is not None:
         rows.append([InlineKeyboardButton(
             text=t("run.schedule"), callback_data=f"sch:chat:{int(row_id)}")])
