@@ -252,3 +252,18 @@ outreach/topics_rescan*.csv
 
 # Local RAG embedding models (downloaded at deployment, never committed)
 models/
+
+# Private deployment state: ignored in the public code checkout, where these
+# paths are symlinks into the private ChatPrivate repository.
+/backup
+/outreach
+/READERS.txt
+/PRIORITY_USERS.txt
+/EXCLUDED_USERS.txt
+/ops/outbox/sent
+/ops/outbox/dead
+/models
+/venv
+/bot_service.db
+/html_reports
+/state.json

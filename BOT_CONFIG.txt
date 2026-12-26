@@ -42,6 +42,9 @@ BOT_EVENTS_RETENTION_DAYS=90
 BOT_BACKUP_DIR=backup
 BOT_BACKUP_INTERVAL_MIN=10
 BOT_BACKUP_GIT_PUSH=1
+# Checkout of the private state repo that owns backup/ when the code runs
+# from the public checkout (empty = the current repository).
+BOT_BACKUP_GIT_REPO=
 BOT_BACKUP_GIT_BRANCH=main
 BOT_BACKUP_GIT_INTERVAL_MIN=1440
 BOT_ALERTS_ENABLED=1

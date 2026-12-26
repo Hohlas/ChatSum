@@ -60,10 +60,16 @@ from service.config import Config  # noqa: E402
 PROBE_REF = "refs/heads/chatsum-token-check"
 
 
+def _backup_repo(cfg: Config) -> str:
+    """The checkout that owns BOT_BACKUP_DIR (normally the private state repo)."""
+    return os.path.abspath(os.path.expanduser(
+        cfg.backup_git_repo or ROOT))
+
+
 def _git(cfg: Config, args: list):
     """One git call with the service's credentials (full output for the user)."""
     env = backup._git_env(cfg.backup_git_token)
-    return backup._git(ROOT, args, env=env, timeout=60)
+    return backup._git(_backup_repo(cfg), args, env=env, timeout=60)
 
 
 def _check(cfg: Config) -> int:
@@ -122,7 +128,7 @@ def main(argv=None) -> int:
         return _probe(cfg)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     result = backup.git_commit_push(
-        ROOT, cfg.backup_dir,
+        _backup_repo(cfg), cfg.backup_dir,
         message=f"backup: {stamp} CSV snapshot · manual run",
         branch=cfg.backup_git_branch, token=cfg.backup_git_token)
     print(f"каталог: {cfg.backup_dir} · ветка: {cfg.backup_git_branch} · "

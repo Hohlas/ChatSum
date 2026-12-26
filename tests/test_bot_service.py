@@ -2289,15 +2289,20 @@ def test_config():
     check('config: backup git push defaults to off',
           cfg.backup_git_push is False and cfg.backup_git_token == ''
           and cfg.backup_git_branch == 'main'
-          and cfg.backup_git_interval_min == 60, cfg)
+          and cfg.backup_git_interval_min == 60
+          and cfg.backup_git_repo == '', cfg)
     git_cfg = Config.from_env({'BOT_BACKUP_GIT_PUSH': '1',
                                'BOT_BACKUP_GIT_BRANCH': 'data',
                                'BOT_BACKUP_GIT_INTERVAL_MIN': '15',
+                               'BOT_BACKUP_GIT_REPO': '/srv/private-state',
                                'BOT_BACKUP_GIT_TOKEN': 'secret-git-token'})
     check('config: backup git is read from the environment',
           git_cfg.backup_git_push is True and git_cfg.backup_git_branch == 'data'
           and git_cfg.backup_git_interval_min == 15
+          and git_cfg.backup_git_repo == '/srv/private-state'
           and git_cfg.backup_git_token == 'secret-git-token', git_cfg)
+    check('config: the backup repo setting is a tracked non-secret',
+          'BOT_BACKUP_GIT_REPO' in SERVICE_SETTING_KEYS)
     check('config: the backup token is not a tracked setting',
           'BOT_BACKUP_GIT_TOKEN' not in SERVICE_SETTING_KEYS)
     check('config: repr hides the backup token',
@@ -2417,6 +2422,28 @@ def test_payments():
     check('payments: the price label fits 32',
           len(payments.price_label(1000)) <= 32)
     check('payments: terms are available', len(payments.terms_text()) > 50)
+    # A public code checkout may point at the private deployment copy of
+    # TERMS.txt without replacing the tracked sanitized example.
+    fd, terms_path = tempfile.mkstemp(prefix='chatsum-terms-', suffix='.txt')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write('PRIVATE TERMS 40 % / 2')
+        old_terms = os.environ.get('CHATSUM_TERMS_FILE')
+        os.environ['CHATSUM_TERMS_FILE'] = terms_path
+        try:
+            check('payments: CHATSUM_TERMS_FILE overrides the tracked terms',
+                  payments.terms_text(40, 2) == 'PRIVATE TERMS 40 % / 2',
+                  payments.terms_text(40, 2))
+            os.environ.pop('CHATSUM_TERMS_FILE', None)
+            check('payments: removing the override restores the tracked terms',
+                  'ChatSum' in payments.terms_text())
+        finally:
+            if old_terms is None:
+                os.environ.pop('CHATSUM_TERMS_FILE', None)
+            else:
+                os.environ['CHATSUM_TERMS_FILE'] = old_terms
+    finally:
+        os.unlink(terms_path)
     # The refund share is a setting (BOT_SHARE_BONUS_PERCENT/_PER_DAY), so the
     # screens must show the configured numbers — never a raw placeholder. These
     # are the exact render calls the handlers make (ui.cb_limit,
@@ -19849,6 +19876,18 @@ def test_backup_git():
                                           message='backup: test')
         check('backup git: a non-repo directory is reported, not raised',
               'not a git checkout' in not_repo['error'], not_repo)
+        # A public code checkout can keep backup/ as a symlink into the
+        # private state repository; the commit still runs inside that repo.
+        git('checkout', '-q', 'main')
+        code = os.path.join(work, 'public-code')
+        os.makedirs(code)
+        os.symlink(os.path.join(repo, 'backup'), os.path.join(code, 'backup'))
+        show(state, '4\n')
+        linked = backup.git_commit_push(repo, os.path.join(code, 'backup'),
+                                        message='backup: linked', branch='main')
+        check('backup git: a symlinked backup dir commits in the state repo',
+              linked['committed'] and linked['pushed']
+              and linked['error'] is None, linked)
         # The token must travel through the environment, never through argv.
         filled = subprocess.run(
             ['git', *backup._auth_args('sekret-token'), 'credential', 'fill'],

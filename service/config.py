@@ -119,6 +119,7 @@ SERVICE_SETTING_KEYS = (
     "BOT_BACKUP_GIT_PUSH",
     "BOT_BACKUP_GIT_BRANCH",
     "BOT_BACKUP_GIT_INTERVAL_MIN",
+    "BOT_BACKUP_GIT_REPO",
     "BOT_ALERTS_ENABLED",
     "BOT_ALERT_MIN_INTERVAL",
     "BOT_ALERT_KINDS",
@@ -670,6 +671,10 @@ class Config:
     # would bloat the repository. The service never pulls: a diverged branch is
     # a reason to alert the admin, not to merge code on a live server.
     backup_git_push: bool = False
+    # Directory of the git checkout that owns `backup_dir` (for a
+    # public code checkout whose backup/ is symlinked into a private
+    # state repository). Empty -> the service's own repository root.
+    backup_git_repo: str = ""
     backup_git_token: str = ""
     backup_git_branch: str = "main"
     backup_git_interval_min: int = 60
@@ -874,6 +879,7 @@ class Config:
                         else "backup").strip(),
             backup_interval_min=_int_env(values, "BOT_BACKUP_INTERVAL_MIN", 10),
             backup_git_push=_bool_env(values, "BOT_BACKUP_GIT_PUSH", False),
+            backup_git_repo=(values.get("BOT_BACKUP_GIT_REPO") or "").strip(),
             backup_git_token=(values.get("BOT_BACKUP_GIT_TOKEN") or "").strip(),
             backup_git_branch=(values.get("BOT_BACKUP_GIT_BRANCH") or "main"
                                ).strip() or "main",

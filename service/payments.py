@@ -52,6 +52,12 @@ STARS_SHOP_URL = "https://t.me/PremiumBot"
 TERMS_FILE = os.path.join(_REPO_DIR, "TERMS.txt")
 
 
+def terms_file_path() -> str:
+    """Tracked TERMS.txt, or `CHATSUM_TERMS_FILE` for a public code
+    checkout reading the private deployment copy."""
+    return os.environ.get("CHATSUM_TERMS_FILE") or TERMS_FILE
+
+
 class Package(NamedTuple):
     """One purchasable top-up: `messages` granted for `stars` Telegram Stars."""
     messages: int
@@ -179,7 +185,7 @@ def terms_text(share_percent: int = None, share_per_day: int = None) -> str:
     `str.replace` and not `format`: the owner's wording may contain braces.
     """
     try:
-        with open(TERMS_FILE, encoding="utf-8") as handle:
+        with open(terms_file_path(), encoding="utf-8") as handle:
             text = handle.read().strip()
     except OSError:
         return t("pay.terms_fallback")

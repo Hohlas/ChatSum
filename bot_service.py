@@ -648,8 +648,10 @@ async def _run() -> None:
             server is worth knowing about, and a diverged branch needs a human.
             """
             stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+            backup_repo = os.path.abspath(os.path.expanduser(
+                cfg.backup_git_repo or os.getcwd()))
             result = await asyncio.to_thread(
-                backup.git_commit_push, os.getcwd(), cfg.backup_dir,
+                backup.git_commit_push, backup_repo, cfg.backup_dir,
                 message=f"backup: {stamp} CSV snapshot · {reason}",
                 branch=cfg.backup_git_branch, token=cfg.backup_git_token)
             if result["error"]:
