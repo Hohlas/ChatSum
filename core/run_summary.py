@@ -1555,15 +1555,12 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
             prompt_tokens = None
             completion_tokens = None
             total_tokens = None
-            total_cost = None
 
             if usage_info:
                 prompt_tokens = usage_info['prompt_tokens']
                 completion_tokens = usage_info['completion_tokens']
                 total_tokens = usage_info['total_tokens']
 
-                # Стоимость не рассчитываем без явных тарифов
-                total_cost = None
 
             # Статистика чата (язык чата: цифры уходят и в личку заказчику, и
             # в исходный чат при публикации). Строки собираются один раз:

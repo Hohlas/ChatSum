@@ -52,7 +52,7 @@ from collections import defaultdict
 from service.db import SCHEMA
 from service.db_common import (SQLITE_BUSY_TIMEOUT_MS,
                                SQLITE_BUSY_TIMEOUT_SEC)
-from service.db_schema import (RAG_FTS_SCHEMA, RAG_FTS_TRIGGERS_SCHEMA,
+from service.db_schema import (RAG_FTS_TRIGGERS_SCHEMA,
                                RAG_CLEANUP_SCHEMA, RAG_FTS_TABLE_SQL,
                                fts5_available,
                                fts_ddl_needs_prefix_migration)

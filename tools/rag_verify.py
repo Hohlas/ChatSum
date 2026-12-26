@@ -17,7 +17,6 @@ import shutil
 import sqlite3
 import stat
 import sys
-import time
 import urllib.parse
 from pathlib import Path
 
@@ -26,15 +25,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import main  # noqa: E402
-from core.embeddings import (EmbeddingProfile, LocalEmbedder,  # noqa: E402
-                             profile_from_core, validate_model_dir)
+from core.embeddings import (EmbeddingProfile, profile_from_core, validate_model_dir)
 from service.config import Config  # noqa: E402
 from service.db import Database  # noqa: E402
-from service import engine, i18n  # noqa: E402
+from service import engine  # noqa: E402
 from tools import rag_eval, rag_eval_build, rag_eval_judge  # noqa: E402
 from tools.rag_eval_common import (  # noqa: E402
     REPO_ROOT as COMMON_ROOT, candidate_models, call_provider,
-    missing_key_names, pair_id, parse_model_spec, provider_has_key,
+    missing_key_names, parse_model_spec, provider_has_key,
     sha256_file, sha256_json, write_private_json, write_private_text)
 
 MARKER_FILE = ".rag_verify_run"
@@ -514,7 +512,7 @@ async def _run(args) -> int:
     copies = [retrieval_db, answer_db]
     try:
         try:
-            copy_info = copy_database(source_db, retrieval_db)
+            copy_database(source_db, retrieval_db)
             copy_database(source_db, answer_db)
         except Exception as exc:
             verdict_base["verdict"] = "BLOCKED"

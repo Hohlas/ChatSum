@@ -8,7 +8,6 @@ configuration errors through one path. `Config.from_env`, `main.new_core()` and
 
 from __future__ import annotations
 
-import os
 
 from service.config import Config
 

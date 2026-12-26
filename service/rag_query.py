@@ -9,7 +9,6 @@ code from stored ids. Every read carries the authenticated owner id.
 
 from __future__ import annotations
 
-import asyncio
 import math
 import time
 from dataclasses import dataclass, field

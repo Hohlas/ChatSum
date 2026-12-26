@@ -45,7 +45,7 @@ from typing import Optional
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from service import alerts, engine, guest_talk, i18n, ops
+from service import engine, guest_talk, i18n
 from service.htmlsafe import escape_html
 from service.i18n import t
 from service.log import ev

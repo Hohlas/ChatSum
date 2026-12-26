@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 
-from service import i18n, ops
+from service import i18n
 from service.htmlsafe import escape_html
 from service.log import ev
 

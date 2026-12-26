@@ -270,7 +270,6 @@ def sanitize_html_for_telegraph(html_content):
     tag_pattern = re.compile(r'<(/?)(\w+)[^>]*>')
     
     def replace_tag(match):
-        closing = match.group(1)  # '/' или ''
         tag = match.group(2).lower()  # имя тега
         
         if tag in TELEGRAPH_ALLOWED_TAGS:

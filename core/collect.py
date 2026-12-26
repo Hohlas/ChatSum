@@ -432,7 +432,7 @@ async def collect_messages(core, chat_id, hours=None, days=None, limit=None, ran
     # не должно переписывать модульный глобал — это гонка при конкурентности).
     reader = client if client is not None else core.telegram_client
     # Получаем информацию о чате для формирования ссылок
-    chat = await reader.get_entity(chat_id)
+    await reader.get_entity(chat_id)
     # Преобразуем chat_id в формат для ссылок (убираем -100 префикс)
     chat_id_str = str(chat_id).replace('-100', '')
     
@@ -589,7 +589,6 @@ async def collect_messages(core, chat_id, hours=None, days=None, limit=None, ran
     
     # Сохраняем дату первого сообщения исходного периода (ДО догрузки родительских)
     period_start_date = messages_data[0].get('date', '')
-    initial_messages_count = len(messages_data)
     
     print(f"✅ Загружено {len(messages_data)} сообщений")
     

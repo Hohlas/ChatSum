@@ -24,7 +24,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
-from service import ops, pool
+from service import pool
 from service.log import ev
 
 # The topic the campaign's own messages live in (`service/ops.py`).

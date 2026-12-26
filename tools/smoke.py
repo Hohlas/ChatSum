@@ -269,7 +269,7 @@ def smoke_backup(s: Smoke) -> None:
 async def smoke_e2e(s: Smoke) -> None:
     _build_in_process_env()
     import main as bot
-    from service import (alerts, bootstrap, engine, inline_publish, ops,
+    from service import (alerts, bootstrap, inline_publish, ops,
                          publish, runner, ui_summary)
     from service.db import Database
     from service.scheduler import ScheduleRunner
@@ -520,7 +520,7 @@ async def smoke_live(s: Smoke, service_name: str = "", since: str = "10 minutes 
 
     if cfg.rag_enabled:
         try:
-            from core.embeddings import (EmbeddingError, LocalEmbedder,
+            from core.embeddings import (LocalEmbedder,
                                          profile_from_core)
             from tools.rag_model import ensure_model
             profile = profile_from_core(core)

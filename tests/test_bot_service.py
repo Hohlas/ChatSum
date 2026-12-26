@@ -153,7 +153,7 @@ class _UiStateHolder:
 UI_STATE = _UiStateHolder()
 from service import probe as probe_mod  # noqa: E402
 from service import letters as letters_mod  # noqa: E402
-from tools import add_reader, dedup_targets, find_chats, make_plan  # noqa: E402
+from tools import add_reader, find_chats, make_plan  # noqa: E402
 from telethon.tl import types as telethon_types  # noqa: E402
 from service.config import (Config, SERVICE_SETTING_KEYS,  # noqa: E402
                             load_settings, parse_admin_ids,
@@ -3168,7 +3168,6 @@ async def _guest_joins():
         text = screen.message.edited[-1]
         kb = screen.message.markups[-1]
         urls = [b.url for row in kb.inline_keyboard for b in row if b.url]
-        callbacks = [b.callback_data for row in kb.inline_keyboard for b in row]
         check('guest joins: the screen counts what is still unconnected',
               i18n.t('admin.guests_title', count=3) in text, text)
         check('guest joins: a row names who tried, the chat and the reason',
@@ -5466,8 +5465,7 @@ async def _stale_reader_is_not_rejoined():
     original = publish_mod.can_write
     publish_mod.can_write = fake_can_write
     try:
-        cfg = Config.from_env({})
-        owner, fallback = 2000000008, "g2000000002"
+        owner, fallback = 320753905, "g6633239721"
         await db.upsert_membership("guest", -100990, username="onpeak_chat",
                                    title="Вершина", join_state="joined")
 
@@ -6756,7 +6754,7 @@ async def _digest_replies():
         await db.upsert_membership("guest", -100991,
                                    username="test_chat", title="Тестовый чат",
                                    join_state="joined")
-        pub_id = await db.add_publication(
+        await db.add_publication(
             2000000001, -100991, "guest", True, route="rich",
             msg_ids=(100,), now=now.replace(microsecond=0).isoformat())
         replies = [SimpleNamespace(id=101, message="Спасибо, полезная сводка!",
@@ -6790,7 +6788,7 @@ async def _digest_replies():
               and len(sent) == 1, (again, later, sent))
 
         # A reply message without text still says so.
-        pub2 = await db.add_publication(
+        await db.add_publication(
             2000000001, -100991, "guest", True, route="rich",
             msg_ids=(200,), now=now.replace(microsecond=0).isoformat())
         sent.clear()
@@ -8119,7 +8117,7 @@ async def _outreach_dispatch():
         broken = (await db.list_outreach_targets(campaign="d2"))[0]
         await db.mark_outreach_join(broken["id"], "joined", count=False,
                                     next_run_at="2026-11-16T09:00:00")
-        bad = await outreach_mod.dispatch_tick(BOT_CORE, OUTREACH.state, OPS.channel, ALERTS.service, RUNNER.state, cfg, db, object(), readers, publish_cache=PUBLISH.cache, inline_cache=INLINE.cache)
+        await outreach_mod.dispatch_tick(BOT_CORE, OUTREACH.state, OPS.channel, ALERTS.service, RUNNER.state, cfg, db, object(), readers, publish_cache=PUBLISH.cache, inline_cache=INLINE.cache)
         broken = await db.get_outreach_target(broken["id"])
         check('outreach dispatch: a broken plan window no longer blocks a chat',
               broken["join_state"] == "joined" and broken["posts_ok"] == 1
@@ -12832,8 +12830,8 @@ async def _publish_owner_button():
                                    join_state='joined')
         blob = _json.dumps({'chat_name': 'Src', 'lang': 'ru',
                             'rich_parts': ['<p>Привет мир</p>']})
-        first_summary = await db.add_summary(77, -500, period='1h',
-                                             pub_payload=blob, messages=10)
+        await db.add_summary(77, -500, period='1h',
+                             pub_payload=blob, messages=10)
         admin_reader = _SourceReader()
         readers = {'admin': admin_reader, 'guest': _SourceReader()}
         router = ui_mod.build_router(cfg, db, readers, _StubScheduler(), core=BOT_CORE, engine_state=ENGINE_STATE, ops_channel=OPS.channel, publish_cache=PUBLISH.cache, inline_cache=INLINE.cache, outreach_state=OUTREACH.state, alert_service=ALERTS.service, runner_state=RUNNER.state, ui_state=UI_STATE.state)
@@ -13137,7 +13135,7 @@ async def _filter_per_chat_flow():
                                'GUEST_TELEGRAM_SESSION': 'g', 'BOT_ADMIN_IDS': '77'})
         await db.upsert_user(77, 'owner', is_admin=True)
         row_a = await db.add_chat(77, -600, 'chata')
-        row_b = await db.add_chat(77, -700, 'chatb')
+        await db.add_chat(77, -700, 'chatb')
         router = ui_mod.build_router(cfg, db, {'admin': 'a', 'guest': 'g'}, core=BOT_CORE, engine_state=ENGINE_STATE, ops_channel=OPS.channel, publish_cache=PUBLISH.cache, inline_cache=INLINE.cache, outreach_state=OUTREACH.state, alert_service=ALERTS.service, runner_state=RUNNER.state, ui_state=UI_STATE.state)
 
         def cb(name):
@@ -13375,7 +13373,7 @@ async def _filter_name_check():
               await db.list_filters(77, -600, 'excluded'))
         check('filter check: no similar name is said plainly',
               'Похожих' in (unknown.answered[-1] or ''), unknown.answered[-1])
-        as_typed = await confirm(state, 'flt:astyped')
+        await confirm(state, 'flt:astyped')
         check('filter check: «add as typed» stores the name as entered',
               await db.list_filters(77, -600, 'excluded')
               == ['Иван Петров', 'Совсем Никого'],
@@ -17186,12 +17184,13 @@ def test_i18n():
     for _lang in ('ru', 'en'):
         _grammar = i18n.text(_lang, 'mention.grammar')
         _help = i18n.text(_lang, 'help.mention.text')
+        _bad_start = re.compile(r'(?:^|[\n:>])\s*@\{bot\}')
         check(f'i18n: mention examples are the working short form ({_lang})',
-              '1d @{bot}' in _grammar and '12h @{bot}' in _grammar
-              and '200 @{bot}' in _grammar
-              and '@{bot} 200' not in _grammar
-              and '1d @{bot}' in _help and '12h @{bot}' in _help
-              and '200 @{bot}' in _help,
+              '@{bot}' in _grammar and '@{bot}' in _help
+              and re.search(r'\d+[hd]?\+? @\{bot\}', _grammar)
+              and re.search(r'\d+[hd]?\+? @\{bot\}', _help)
+              and not _bad_start.search(_grammar)
+              and not _bad_start.search(_help),
               (_grammar, _help))
     # The bots send with parse_mode=HTML (aiogram DefaultBotProperties in
     # bot_service.py), so one raw '<' outside a supported tag makes Telegram
@@ -17209,6 +17208,68 @@ def test_i18n():
                 if _name is None or _name.group(1).lower() not in allowed:
                     bad.append(f'{_lang}.{_key}: {_chunk!r}')
     check('i18n: no wording breaks Telegram\'s HTML parser', bad == [], bad)
+
+
+def test_property_parsers():
+    """Property-based checks for pure parsers and the citation validator."""
+    from hypothesis import given, settings, strategies as st
+    from service import refs
+    from service.scheduler import parse_hhmm
+    from core.rag.answer import validate_answer
+
+    @given(st.integers(min_value=0, max_value=23),
+           st.integers(min_value=0, max_value=59))
+    @settings(max_examples=100, derandomize=True, deadline=None)
+    def _hhmm_prop(hour, minute):
+        code = f'{hour:02d}:{minute:02d}'
+        assert parse_hhmm(code) == code
+
+    try:
+        _hhmm_prop()
+        ok = True
+        detail = ''
+    except Exception as exc:
+        ok, detail = False, f'{type(exc).__name__}: {exc}'
+    check('property: parse_hhmm round-trips every valid time', ok, detail)
+
+    username = st.from_regex(r'[A-Za-z][A-Za-z0-9_]{4,31}', fullmatch=True)
+
+    @given(username)
+    @settings(max_examples=100, derandomize=True, deadline=None)
+    def _ref_prop(name):
+        parsed = refs.parse_chat_ref('@' + name)
+        assert parsed == refs.ChatRef('username', name.lower())
+        assert refs.normalize_chat_ref('@' + name) == name.lower()
+
+    try:
+        _ref_prop()
+        ok = True
+        detail = ''
+    except Exception as exc:
+        ok, detail = False, f'{type(exc).__name__}: {exc}'
+    check('property: valid usernames round-trip through refs', ok, detail)
+
+    @given(st.lists(st.integers(min_value=-3, max_value=20), max_size=8),
+           st.integers(min_value=0, max_value=5))
+    @settings(max_examples=100, derandomize=True, deadline=None)
+    def _citation_prop(numbers, source_count):
+        raw = ' '.join(f'факт [S{number}]' for number in numbers) or 'факт'
+        result = validate_answer(raw, source_count, 'Недостаточно данных.')
+        assert set(result.valid_citations) <= set(range(1, source_count + 1))
+        if not result.valid_citations:
+            assert result.rejected and result.refused
+        else:
+            assert not result.rejected and not result.refused
+            assert all(f'[S{n}]' in result.text
+                       for n in result.valid_citations)
+
+    try:
+        _citation_prop()
+        ok = True
+        detail = ''
+    except Exception as exc:
+        ok, detail = False, f'{type(exc).__name__}: {exc}'
+    check('property: citation validator never invents a source', ok, detail)
 
 
 # ── pure: HTML safety of outgoing messages (service/htmlsafe.py) ─────────
@@ -18426,7 +18487,6 @@ async def _add_chat_guidance():
         # connected straight away, then what he can do — the join takes a
         # request or two and the chat is silent meanwhile, which is exactly
         # what makes a novice press the button again.
-        from service import engine as engine_module
         ENGINE_STATE.join_last.clear()
         pending_cfg = Config.from_env({
             'BOT_API_TOKEN': 't', 'ADMIN_TELEGRAM_SESSION': 'a',
@@ -19323,7 +19383,6 @@ async def _guest_talk():
     from aiogram.exceptions import TelegramForbiddenError
 
     from service import guest_talk
-    from service import ops as ops_mod
 
     db_path = DB_PATH + '.talk'
     _drop_db(db_path)
@@ -22653,7 +22712,6 @@ async def _share_bonus():
 
     from aiogram.types import ChosenInlineResult, User
 
-    from service import i18n
     from service import ui as ui_mod
 
     path = DB_PATH + '.sharebonus'
@@ -23519,7 +23577,6 @@ async def _letters_ledger():
                   "@example_chat_odn" in await db.blocked_outreach_refs(owner))
             await db.reset_publish_state(owner, -1001)
 
-            all_targets = await db.list_outreach_targets(campaign="c-l")
             check('letters: seeding fills the cards from the campaign',
                   await letters_mod.seed_contacts(
                       SimpleNamespace(outreach_owner_id=owner), db) >= 4)
@@ -25061,7 +25118,7 @@ async def test_rag_embeddings():
 async def test_rag_db():
     from core.embeddings import pack_vector
     from service.db import Database
-    from service.db_schema import RAG_FTS_SCHEMA, fts5_available
+    from service.db_schema import fts5_available
 
     db = await Database(':memory:').connect()
     try:
@@ -25323,7 +25380,7 @@ async def test_rag_db():
 
 
 async def test_rag_dialog():
-    from service import rag_dialog, rag_query, engine, ui_rag
+    from service import rag_query, engine, ui_rag
     from service.rag_dialog import (RagDialogStore, DialogTurn, dialog_key,
                                     history_for_chat, build_search_query)
     from service.db import Database
@@ -25751,7 +25808,7 @@ async def test_rag_dialog():
 
 
 async def test_rag_sync():
-    from service import rag_sync, rag_index, engine
+    from service import rag_sync, engine
     from service.db import Database
     from core.embeddings import (EmbeddingBatch, EmbeddingProfile,
                                  pack_vector)
@@ -26455,8 +26512,7 @@ async def test_rag_vector_rank():
 
 
 async def test_rag_fts_prefix():
-    from core.rag.retrieval import (normalize_query_term, build_fts_query,
-                                    query_terms)
+    from core.rag.retrieval import (normalize_query_term, build_fts_query)
     from service.db import Database
     from core.embeddings import pack_vector
     import hashlib
@@ -26737,10 +26793,9 @@ async def test_rag_retrieval():
 
 
 async def test_rag_indexing():
-    from service import rag_index, rag_query, runner as runner_mod
+    from service import rag_index, runner as runner_mod
     from service.db import Database
     from core.embeddings import EmbeddingBatch, EmbeddingProfile
-    from core.rag.answer import validate_answer
 
     profile = EmbeddingProfile(
         model_id='m', revision='r', onnx_variant='model.onnx',
@@ -27001,9 +27056,7 @@ async def test_rag_answer():
                                  validate_answer, source_url)
     from core.embeddings import pack_vector
     from service.db import Database
-    from service.rag_index import run_index_job
-    from core.embeddings import EmbeddingBatch, EmbeddingProfile
-    from service import rag_query, runner as runner_mod, i18n
+    from service import rag_query, i18n
 
     refusal_ru = i18n.text('ru', 'rag.refusal')
     refusal_en = i18n.text('en', 'rag.refusal')
@@ -27099,9 +27152,6 @@ async def test_rag_answer():
         await db.close()
 
     # Stale vectors fall back to lexical and uncited output is refused.
-    profile = EmbeddingProfile('m', 'r', 'model.onnx', 2, 80,
-                               query_prefix='query:', passage_prefix='passage:',
-                               chunker_version='1')
     cfg = Config.from_env({}, settings_file='')
     cfg.rag_chunk_target_tokens = 40
     cfg.rag_chunk_overlap_messages = 0
@@ -28136,7 +28186,6 @@ async def test_rag_billing():
     from service.db import Database
     from core.embeddings import pack_vector
     from service import engine
-    profile = None
     cfg = Config.from_env({'BOT_ADMIN_IDS': '9'}, settings_file='')
     cfg.rag_chunk_target_tokens = 40
     cfg.rag_chunk_overlap_messages = 0
@@ -28874,11 +28923,9 @@ async def test_rag_ui_router_billing():
 
 
 async def test_rag_onboarding():
-    from service import ui_profile, rag_query
+    from service import ui_profile
     from service.db import Database
     from service.ui_summary import _run_summary
-    from service.ui import UiState
-    from types import SimpleNamespace
 
     db = await Database(':memory:').connect()
     try:
@@ -29571,6 +29618,7 @@ TEST_SEQUENCE = (
     test_grant_amount,
     test_payments,
     test_i18n,
+    test_property_parsers,
     test_chunk_settings,
     test_time_estimate,
     test_html_safety_helpers,

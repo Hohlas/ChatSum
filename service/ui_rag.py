@@ -150,7 +150,6 @@ def register_rag_handlers(router, *, cfg, db, readers, core, engine_state,
             return
         data = await state.get_data()
         chat_id = data.get("rag_chat_id")
-        row_id = data.get("rag_row_id")
         if chat_id is None:
             await state.clear()
             await message.answer(t("rag.no_index"), reply_markup=_back_menu_kb())

@@ -63,9 +63,28 @@ jobs:
           python -m pip install --upgrade pip
           # The lock is the exact set the service runs (Python 3.14, generated
           # from the VPS venv); requirements.txt stays the source of ranges.
-          pip install -r requirements.lock
+          pip install -r requirements.lock -r requirements-dev.txt
       - name: Run tests
         run: python -m pytest -q tests/test_bot_service.py
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock -r requirements-dev.txt
+      - name: Measure coverage
+        run: |
+          coverage run -m pytest -q tests/test_bot_service.py
+          coverage report -m --include='core/*,service/*,main.py,bot_service.py'
 
   security:
     runs-on: ubuntu-latest

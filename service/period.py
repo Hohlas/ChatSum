@@ -7,9 +7,7 @@ Re-imported by `service.runner`, so callers are unchanged.
 
 from __future__ import annotations
 
-from datetime import timedelta
 
-import main
 
 
 def _request_shape(parsed: dict):

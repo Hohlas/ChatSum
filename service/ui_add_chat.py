@@ -12,7 +12,7 @@ from typing import Optional
 
 from aiogram.types import Message
 
-from service import alerts, engine, guest_talk, i18n, ops, refs, runner
+from service import engine, guest_talk, i18n, refs, runner
 from service.htmlsafe import escape_html
 from service.i18n import t
 from service.log import ev

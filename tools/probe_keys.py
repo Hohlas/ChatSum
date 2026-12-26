@@ -10,7 +10,6 @@
 Расход: 1 крошечный запрос на ключ (свой проект, своя квота).
 """
 import asyncio
-import json
 import os
 import sys
 import time

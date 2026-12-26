@@ -230,7 +230,6 @@ def main() -> None:
     for number, (label, html) in enumerate(steps, 1):
         sent_chars = plain_chars(html)
         sent_bytes = len(html.encode("utf-8"))
-        sent_blocks = len(BLOCK_RE.findall(html))
         head = (f"[{number}/{len(steps)}] {label:<22} "
                 f"{sent_chars:>6} зн / {sent_bytes:>6} б")
         if args.dry_run:

@@ -269,7 +269,6 @@ async def run_index_job(core, cfg, db, readers, runner_state, owner_id: int,
             # Outreach/campaign chats are service targets, not the user's own
             # archive: no messages, chunks or vectors are kept for them.
             return IndexOutcome(False, error="campaign chats are not archived")
-        username = chat_row["username"] if chat_row["username"] else None
         topic_id, _ = await db.get_chat_topic(owner, chat)
         reader_key = await engine.reader_for_chat(cfg, db, owner, chat)
         if locks is not None:

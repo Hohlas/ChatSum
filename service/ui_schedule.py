@@ -11,7 +11,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from service.i18n import t
 from service.scheduler import parse_days
 from service.uiformat import (_row_field, _chat_title, _chat_title_html,
-                              _short_label, period_label, question_button)
+                              period_label, question_button)
 
 
 def days_label(raw) -> str:

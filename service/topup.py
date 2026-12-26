@@ -38,10 +38,9 @@ import asyncio
 import json
 import os
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from typing import Callable, Optional
 
-from service import ops
 from service.log import ev
 
 # The `settings` key holding the DAY the pool last came up empty (MSK): the one

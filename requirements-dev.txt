@@ -2,3 +2,5 @@
 pytest>=8.0
 ruff==0.17.8
 pip-audit==2.10.1
+coverage==7.18.0
+hypothesis==6.179.0

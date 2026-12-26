@@ -24,7 +24,7 @@ from service.records import _rec
 from service.ui_chats import (_chat_settings_kb, _short_topic)
 from service.ui_connect import _chat_topics, _topics_kb, _topics_text
 from service.ui_flow import (_ack, register_and_check, _show_screen)
-from service.ui_keyboards import (delivery_kb, language_kb, main_menu_kb,
+from service.ui_keyboards import (delivery_kb, main_menu_kb,
                                   _menu_keyboard, priority_kb, settings_kb)
 from service.ui_middleware import check_access
 from service.ui_profile import menu_minimal
@@ -556,7 +556,6 @@ def register_filters_settings_handlers(router, *, cfg, db, readers,
             return
         kind = data.get("filter_kind")
         chat_id = data.get("filter_chat_id")
-        chat_row = data.get("filter_chat_row")
         if kind not in _FILTER_DESCRIPTION_KEYS or chat_id is None:
             await state.clear()
             return

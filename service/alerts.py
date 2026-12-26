@@ -38,7 +38,7 @@ import time
 
 from aiogram.types import FSInputFile
 
-from service import i18n, ops
+from service import i18n
 from service.log import ev
 
 # Telegram's hard limit is 4096 characters; keep a margin for the header.

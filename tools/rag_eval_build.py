@@ -38,15 +38,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import main  # noqa: E402
-from core.embeddings import (EmbeddingError, LocalEmbedder,  # noqa: E402
+from core.embeddings import (LocalEmbedder,  # noqa: E402
                              profile_from_core)
 from service import i18n  # noqa: E402
 from service.config import Config  # noqa: E402
 from service.db import Database  # noqa: E402
 from service.rag_index import rag_state_needs_reindex  # noqa: E402
 from tools.rag_eval_common import (  # noqa: E402
-    candidate_models, call_provider, parse_json_object, sha256_file,
-    sha256_json, write_private_json)
+    candidate_models, call_provider, parse_json_object, sha256_json, write_private_json)
 
 SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
@@ -1166,7 +1165,6 @@ async def build_dataset(
     owned_db = None
     owned_embedder = None
     db_obj = db
-    commit_message = None
 
     def _safe_error_type(exc: BaseException) -> str:
         return type(exc).__name__

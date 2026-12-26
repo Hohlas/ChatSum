@@ -194,7 +194,7 @@ async def publish_to_telegraph(title, content, author_name="Chat Summary", teleg
                 print(f"❌ Ошибка при публикации в Telegraph: {response}")
                 return None
         
-        except RetryAfterError as e:
+        except RetryAfterError:
             retry_count += 1
             if retry_count > max_retries:
                 print(f"❌ Превышено количество попыток ({max_retries}) при публикации в Telegraph")

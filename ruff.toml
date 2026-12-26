@@ -13,4 +13,20 @@ extend-exclude = [
 
 [lint]
 # Broken code and clear hazards; widen gradually as the legacy tail is cleaned.
-select = ["E7", "E9", "F541", "F63", "F7", "F811", "F82"]
+select = ["E7", "E9", "F401", "F541", "F63", "F7", "F811", "F82", "F841"]
+
+[lint.per-file-ignores]
+# Explicit facade / star-reexport modules keep their imported names on purpose.
+"main.py" = ["F401"]
+"core/commands.py" = ["F401"]
+"core/llm.py" = ["F401"]
+"core/render.py" = ["F401"]
+"core/report.py" = ["F401"]
+"core/resume.py" = ["F401"]
+"service/db.py" = ["F401"]
+"service/outreach.py" = ["F401"]
+"service/ui.py" = ["F401"]
+"service/ui_chats.py" = ["F401"]
+"service/ui_flow.py" = ["F401"]
+"service/ui_inline.py" = ["F401"]
+"service/ui_keyboards.py" = ["F401"]

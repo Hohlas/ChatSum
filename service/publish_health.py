@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from service import alerts, engine, publish
+from service import engine, publish
 from service.log import ev
 from service.publish_status import PUBLISH_BLOCKED, PUBLISH_PAUSED
 

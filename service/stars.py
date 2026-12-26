@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from service import alerts, i18n, payments
+from service import i18n, payments
 from service.log import ev
 
 # Page size of `getStarTransactions` (Bot API maximum) and a safety cap: the

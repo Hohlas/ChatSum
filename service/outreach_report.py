@@ -7,8 +7,6 @@ imports these names back, so callers are unchanged.
 
 from __future__ import annotations
 
-import re
-import sqlite3
 from typing import Optional
 
 from service import probe

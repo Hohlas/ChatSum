@@ -4,23 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import csv
-import hashlib
 import json
 import os
-import random
-import re
 import time
-from collections import namedtuple
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
 import main
 from telethon import functions
 from telethon.tl import types as tl_types
-from service import (alerts, engine, ops, plan as plan_mod, probe, publish,
-                     quota, refs, restriction)
-from service import runner
-from service.scheduler import parse_limit
+from service import (engine, ops, probe, publish,
+                     quota, restriction)
 from service.htmlsafe import escape_html
 from service.outreach_report import (message_link, reply_line,  # noqa: F401
                                     _report_note_parts, joined_block, _row_value,

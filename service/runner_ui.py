@@ -10,7 +10,6 @@ from typing import Optional
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from service import i18n
 from service.htmlsafe import escape_html
 from service.i18n import t
 from service.log import ev

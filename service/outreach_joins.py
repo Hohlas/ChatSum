@@ -2,32 +2,24 @@
 
 from __future__ import annotations
 
-import asyncio
-import csv
 import hashlib
 import json
-import os
 import random
-import re
 import time
-from collections import namedtuple
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
 import main
 from telethon import functions
 from telethon.tl import types as tl_types
-from service import (alerts, engine, ops, plan as plan_mod, probe, publish,
-                     quota, refs, restriction)
-from service import runner
-from service.scheduler import parse_limit
-from service.htmlsafe import escape_html
+from service import (engine, ops, publish,
+                     quota, refs)
 from service.outreach_report import (message_link, reply_line,  # noqa: F401
                                     _report_note_parts, joined_block, _row_value,
                                     _chat_name, _probe_snapshot, report_plan,
                                     _gone_line, joined_report_messages)
 from service.outreach_common import (ev, due_stamp, flood_seconds,
-                                     hours_since, now_stamp, paused, _seconds,
+                                     hours_since, now_stamp, _seconds,
                                      JOIN_MAX_KEY, JOIN_MIN_KEY)
 from service.outreach_probe import (GATE, GATE_LOOK_HOURS, LEFT,
                                     PERMANENT_RESOLVE_CODES, TOPIC_NONE,

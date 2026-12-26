@@ -10,16 +10,12 @@ counters only.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
-import random
 import time
 import traceback
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from typing import Optional
 
 from service.runner_ui import (summary_nav_kb, _quota_topup_kb,  # noqa: F401
@@ -49,8 +45,7 @@ import main
 from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup)
 
-from service import (alerts, engine, guest_talk, i18n, ops,
-                     publish, quota)
+from service import (engine, guest_talk, i18n, publish, quota)
 # `publish` is shadowed by the boolean parameter of `_run_for_owner` (does
 # this run post into the source chat), so the failure classifier comes
 # under its own name.

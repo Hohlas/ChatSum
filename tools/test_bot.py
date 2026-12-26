@@ -3,7 +3,6 @@ import asyncio
 import random
 from telethon import TelegramClient, events
 from dotenv import load_dotenv
-from datetime import datetime, timedelta
 
 # Загрузка переменных окружения
 load_dotenv(os.environ.get('CHATSUM_ENV_FILE', '/etc/chatsum/chatsum.env'))

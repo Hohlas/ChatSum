@@ -9,10 +9,7 @@ flight. It never starts a full rebuild: that stays an explicit admin action.
 from __future__ import annotations
 
 import asyncio
-import math
-import os
 from collections import deque
-from datetime import datetime, timedelta, timezone
 
 from service.log import ev
 from service import rag_sync

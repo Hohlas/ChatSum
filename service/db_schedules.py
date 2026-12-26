@@ -7,16 +7,11 @@ are unchanged and the facade inherits them.
 
 from __future__ import annotations
 
-import re
-from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import aiosqlite
 
-from service.db_common import (DELIVERY_FORMATS, DEFAULT_DELIVERY, USER_ORDERS,
-                               DEFAULT_USER_ORDER, USER_FILTERS, _user_filter_sql,
-                               _utcnow_iso, _msknow_iso, EVENT_DETAIL_MAX)
-from service.log import ev
+from service.db_common import (_utcnow_iso)
 
 
 class ScheduleQueries:

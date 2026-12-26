@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-from service import i18n
 from aiogram.types import InlineKeyboardButton
 
 from service.htmlsafe import escape_html
