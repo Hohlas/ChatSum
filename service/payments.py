@@ -53,9 +53,16 @@ TERMS_FILE = os.path.join(_REPO_DIR, "TERMS.txt")
 
 
 def terms_file_path() -> str:
-    """Tracked TERMS.txt, or `CHATSUM_TERMS_FILE` for a public code
-    checkout reading the private deployment copy."""
-    return os.environ.get("CHATSUM_TERMS_FILE") or TERMS_FILE
+    """Live TERMS.txt, its tracked example, or a `CHATSUM_TERMS_FILE` override."""
+    override = os.environ.get("CHATSUM_TERMS_FILE")
+    if override:
+        return override
+    if os.path.isfile(TERMS_FILE):
+        return TERMS_FILE
+    example = TERMS_FILE + ".example"
+    if os.path.isfile(example):
+        return example
+    return TERMS_FILE
 
 
 class Package(NamedTuple):

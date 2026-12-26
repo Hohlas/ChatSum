@@ -36,7 +36,15 @@ _DEFAULT_CONFIG_FILE = os.path.join(_REPO_DIR, "BOT_CONFIG.txt")
 
 
 def config_file_path() -> str:
-    return os.environ.get("CHATSUM_BOT_CONFIG") or _DEFAULT_CONFIG_FILE
+    override = os.environ.get("CHATSUM_BOT_CONFIG")
+    if override:
+        return override
+    if os.path.exists(_DEFAULT_CONFIG_FILE):
+        return _DEFAULT_CONFIG_FILE
+    example = _DEFAULT_CONFIG_FILE + ".example"
+    if os.path.exists(example):
+        return example
+    return _DEFAULT_CONFIG_FILE
 
 
 def __getattr__(name):

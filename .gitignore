@@ -255,6 +255,8 @@ models/
 
 # Private deployment state: ignored in the public code checkout, where these
 # paths are symlinks into the private ChatPrivate repository.
+/BOT_CONFIG.txt
+/TERMS.txt
 /backup
 /outreach
 /READERS.txt

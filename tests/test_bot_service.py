@@ -168,6 +168,15 @@ from service.scheduler import parse_hhmm, parse_limit  # noqa: E402
 FAILURES = []
 DB_PATH = "/tmp/opencode/test_bot_service.db"
 
+
+def _repo_text(name):
+    """Read a deployment file, falling back to its tracked example."""
+    for candidate in (name, name + '.example'):
+        if os.path.isfile(candidate):
+            with open(candidate, encoding='utf-8') as handle:
+                return handle.read()
+    return ''
+
 # Тесты пишут временные файлы в этот жёстко заданный каталог; на чистом
 # раннере (CI) его нет — создаём заранее.
 os.makedirs('/tmp/opencode', exist_ok=True)
@@ -1936,7 +1945,7 @@ def test_config_bootstrap():
           and service_config._bool_env({'X': 'off'}, 'X', True) is False)
 
     tracked = set()
-    for raw in open('BOT_CONFIG.txt', encoding='utf-8'):
+    for raw in _repo_text('BOT_CONFIG.txt').splitlines():
         line = raw.strip()
         if line.startswith('BOT_') and '=' in line:
             tracked.add(line.split('=', 1)[0].strip())
@@ -2242,11 +2251,10 @@ def test_config():
     # stayed weekly and the captcha window stayed 48 h because BOT_OUTREACH_
     # TOPUP_* and BOT_VERIFY_GIVE_UP_HOURS were never read.
     tracked = set()
-    with open('BOT_CONFIG.txt', encoding='utf-8') as fh:
-        for raw in fh:
-            line = raw.strip()
-            if line.startswith('BOT_') and '=' in line:
-                tracked.add(line.split('=', 1)[0].strip())
+    for raw in _repo_text('BOT_CONFIG.txt').splitlines():
+        line = raw.strip()
+        if line.startswith('BOT_') and '=' in line:
+            tracked.add(line.split('=', 1)[0].strip())
     ignored = sorted(tracked - set(SERVICE_SETTING_KEYS))
     check('config: every BOT_CONFIG key is read, none silently ignored',
           not ignored, ignored)
@@ -28109,8 +28117,7 @@ async def test_rag_rebuild():
           'BOT_RAG_REBUILD_MAX_MESSAGES' in SERVICE_SETTING_KEYS
           and Config.from_env({'BOT_RAG_REBUILD_MAX_MESSAGES': '42'},
                               settings_file='').rag_rebuild_max_messages == 42
-          and 'BOT_RAG_REBUILD_MAX_MESSAGES' in open(
-              'BOT_CONFIG.txt', encoding='utf-8').read())
+          and 'BOT_RAG_REBUILD_MAX_MESSAGES' in _repo_text('BOT_CONFIG.txt'))
 
 
 async def test_rag_recovery():
@@ -29111,7 +29118,7 @@ async def test_rag_onboarding():
           runner.first_run_cap(cfg, False, True) == cfg.first_summary_messages
           and runner.first_run_cap(cfg, False, False) is None)
     from service import i18n
-    terms = open('TERMS.txt', encoding='utf-8').read()
+    terms = _repo_text('TERMS.txt')
     help_ru = i18n.text('ru', 'help.rag.text')
     help_en = i18n.text('en', 'help.rag.text')
     check('rag help: both languages explain billing and per-chat UI',
@@ -29353,7 +29360,7 @@ async def test_rag_queue_coalescing():
 
 def test_rag_docs_consistency():
     from service import i18n
-    terms = open('TERMS.txt', encoding='utf-8').read()
+    terms = _repo_text('TERMS.txt')
     check('rag docs: TERMS names local RAG tables and recent turns transfer',
           'отдельной локальной базе' not in terms
           and 'отдельных RAG-таблицах' in terms
