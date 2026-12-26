@@ -1,0 +1,9 @@
+{
+  "config": {
+    "MD013": false,
+    "MD024": { "siblings_only": true },
+    "MD041": false,
+    "MD060": false
+  },
+  "globs": ["README.md", "docs/*.md"]
+}

@@ -568,7 +568,7 @@ deducted from `usage`; an LLM answer does record provider tokens in
   `tokenizers` and `numpy` (no `torch`/`transformers`, no network at
   inference). One session is loaded lazily per process, on a dedicated
   single-worker executor guarded by a semaphore; `threads` is capped at 2.
-  E5 applies `query: `/`passage: ` from the profile; mean-pool with the
+  E5 applies `query:`/`passage:` prefixes from the profile; mean-pool with the
   attention mask, L2-normalize, validate output shape/dimension/finiteness.
   Indexing logs batch count, token count and duration only — never message text
   or vectors. `bot_service.py` warms it up at startup when RAG is enabled; if
@@ -619,8 +619,8 @@ deducted from `usage`; an LLM answer does record provider tokens in
   pieces, and hashes chunker version + message ids + message content hashes +
   rendered text. `service/rag_index.py::run_index_job` resolves chat/pinned
   reader/membership through `service/engine.py`, reads the topic with
-  `db.get_chat_topic`, embeds outside the DB transaction, then commits messages
-  + chunks + FTS + cursor atomically per batch. Incremental runs advance
+  `db.get_chat_topic`, embeds outside the DB transaction, then commits messages,
+  chunks, FTS and cursor atomically per batch. Incremental runs advance
   `last_message_id` only on committed batches; a failed batch keeps the old
   index and `status='failed'`, retry resumes from the committed cursor. A full
   reindex pages newest-first through the available history within

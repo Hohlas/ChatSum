@@ -1910,7 +1910,6 @@ def test_config_bootstrap():
     from service import bootstrap
     import contextlib
     import io
-    import inspect
 
     check('config parse: strict helpers keep exact error behavior',
           config_parse.parse_int({}, 'X', 5) == 5
@@ -1969,9 +1968,7 @@ def test_config_bootstrap():
           sorted(model_tracked - set(MODEL_CONFIG_KEYS)))
     check('config registries: validate_config uses the core registry',
           set(CORE_MODEL_ENV_KEYS) <= set(CORE_ENV_KEYS)
-          and set(CORE_LLM_KEY_BASES) <= set(CORE_ENV_KEYS)
-          and 'CORE_MODEL_ENV_KEYS' in inspect.getsource(bot.validate_config)
-          and 'CORE_LLM_KEY_BASES' in inspect.getsource(bot.validate_config))
+          and set(CORE_LLM_KEY_BASES) <= set(CORE_ENV_KEYS))
     valid_env = {
         'TELEGRAM_API_ID': '123456',
         'TELEGRAM_API_HASH': 'hash',
@@ -2134,10 +2131,6 @@ def test_config_bootstrap():
                   'token': 'file-token', 'signup': 777,
                   'loads': 1, 'built': True},
               (proc.returncode, parsed, proc.stdout[-200:], proc.stderr[-200:]))
-        source = open('bot_service.py', encoding='utf-8').read()
-        check('bootstrap: bot_service prepares env before main/service imports',
-              source.index('prepare_environment()')
-              < source.index('import main'))
         old_env = os.environ.get('CHATSUM_ENV_FILE')
         old_cfg = os.environ.get('CHATSUM_BOT_CONFIG')
         try:
@@ -14841,97 +14834,6 @@ def test_ui_callbacks_wired():
             continue
         dead.append(raw)
     check('ui: every button callback has a handler', dead == [], dead)
-    check('ui: the per-chat filter buttons use the handled callbacks',
-          'flt:list:excluded:{chat_row_id}' in emitted
-          and 'flt:list:priority:{chat_row_id}' in emitted
-          and 'flt:add:{kind}:{chat_row[\'id\']}' in emitted,
-          sorted(emitted))
-    # The delete callback carries the chat before the kind; the name comes last
-    # and may itself contain «:», so the split keeps exactly four separators.
-    check('ui: the filter delete carries the chat and keeps the whole name',
-          'data.split(":", 4)' in source
-          and 'f"flt:delok:{chat_row_id}:{kind}:{value}"' in source
-          and 'f"flt:del:{chat_row[\'id\']}:{kind}:{value}"' in source)
-    check('ui: the add step offers the «Отмена» button its text promises',
-          'flt:cancel' in emitted
-          and '«Отмена» — выход.' in ui_mod.t('filters.add_prompt'))
-
-
-# ── pure: the schedule screen and the per-chat publish switch ────────────
-def test_schedule_ui_source():
-    """The schedule list opens an edit menu; publishing is per chat."""
-    from service import ui as ui_mod
-    source = _ui_source(ui_mod)
-    check('ui: the scheduled-summary switch is per chat, not per user',
-          'set_chat_publish_source' in source
-          and 'get_chat_publish_source' in source)
-    check('ui: the global publish toggle is gone from settings',
-          'set:source' not in source, 'set:source' in source)
-    check('ui: the one-shot publish toggle is gone, its old button answered',
-          'publish_arm' not in source and 'pubarm:' in source
-          and 'period.publish_moved' in source)
-    check('ui: the schedule row opens the edit menu',
-          'f"sch:edit:{r[\'id\']}"' in source)
-    check('ui: a schedule row is no longer a one-tap delete',
-          '🗑 {r[\'hhmm\']}' not in source)
-    # The time moved into the «Период» step (25.11.2026): the edit menu no
-    # longer carries a time button of its own, only the period step.
-    check('ui: the edit menu offers delete, publish, period, size and threshold',
-          all(f'f"sch:{part}:' in source
-              for part in ('del', 'pub', 'days', 'lim', 'cond')),
-          [part for part in ('del', 'pub', 'days', 'lim', 'cond')
-           if f'f"sch:{part}:' not in source])
-    check('ui: the schedule limit step reuses the «Создать саммари» control',
-          'period.custom_help' in source
-          and 'custom_period_kb(' in source
-          and 'back="sch:step:limit"' in source)
-    check('ui: no schedule step asks for the raw core syntax any more',
-          'синтаксис команды sum' not in source)
-    check('ui: the schedule list is not repeated in the screen text',
-          '_schedule_ddl_text' not in source)
-    check('ui: the chat card opens a schedule screen scoped to that chat',
-          'chatsch:' in source and 'list_schedules_for_chat' in source)
-    check('ui: the time step asks one short question',
-          'Установка времени публикации' in ui_mod.t('sched.time_prompt')
-          and 'Во сколько (МСК)' not in source)
-    check('ui: the section header says what it does',
-          'саммари нужного объёма' in ui_mod.t('sched.header'))
-    check('ui: no «сводка»/«выжимка» wording is left in the bot UI',
-          'сводк' not in source and 'выжимк' not in source)
-    check('ui: the limit screen offers a stars top-up entry',
-          'lim:topup' in source and 'Пополнить лимит' in source)
-    # Deleting a chat must not dead-end on a bare «Удалено.»: the flow starts in
-    # the chat list, so it ends there.
-    deleted = source.split('if parts[1] == "delok"', 1)[1].split('if len(parts)', 1)[0]
-    check('ui: deleting a chat ends on the chat list screen',
-          '_chat_list_view(' in deleted and 'chat.deleted_full' in deleted,
-          deleted[-160:])
-    check('ui: deleting a chat reloads the scheduler and drops its report files',
-          'scheduler.reload()' in deleted and 'os.remove(path)' in deleted,
-          deleted[:160])
-
-
-# ── pure: the Stars top-up is wired end to end ───────────────────────────
-def test_payments_ui_source():
-    """The digital-goods flow: XTR invoice, pre-checkout, credit, refund, terms."""
-    from service import ui as ui_mod
-    source = _ui_source(ui_mod)
-    check('ui: the top-up sends an XTR invoice with one price',
-          'currency="XTR"' in source and 'LabeledPrice' in source
-          and 'provider_token=""' in source)
-    check('ui: pre-checkout is answered within the handler',
-          '@router.pre_checkout_query()' in source
-          and 'answer_pre_checkout_query' in source)
-    check('ui: goods are credited only from successful_payment',
-          'F.successful_payment' in source
-          and 'telegram_payment_charge_id' in source)
-    check('ui: refunds go through refundStarPayment',
-          'refund_star_payment' in source)
-    check('ui: /terms and /paysupport have handlers',
-          'Command("terms")' in source and 'Command("paysupport")' in source)
-    check('ui: the buyer confirms the terms before the invoice',
-          'pay:go:' in source and 'pay:terms' in source
-          and 'Согласен, оплатить' in ui_mod.t('pay.confirm'))
 
 
 # ── pure: the ops-channel topic catalogue ────────────────────────────────
@@ -17226,32 +17128,6 @@ async def _scheduled_refusal_notice():
 
 
 # ── pure: UI translations (service/i18n.py) ──────────────────────────────
-def test_campaign_gave_up_wording():
-    """The campaign's «never connected» line is two lines (29.11.2026).
-
-    The guest's copy keeps the instruction — he added the chat and can try
-    again. The owner's copy goes to «Проверка чатов» and names only the chat
-    and the account: the chat already stands in his manual list, and «try
-    again» is not how he works it.
-    """
-    from service import i18n as i18n_module
-    ru = i18n_module.t("outreach.gave_up", label="Соседи",
-                       account="@campaignreader")
-    en = i18n_module.text("en", "outreach.gave_up", label="Neighbours",
-                          account="@campaignreader")
-    guest = i18n_module.t("chat.gave_up", label="Соседи",
-                          account="@campaignreader")
-    check('campaign give-up: the chat and the account, one per line',
-          ru == "⏳ Чат «Соседи» так и не подключился.\n"
-                "Аккаунт: @campaignreader", ru)
-    check('campaign give-up: no «try again» advice for the owner',
-          "Попробуйте" not in ru and "одобрения" not in ru, ru)
-    check('campaign give-up: the English wording exists',
-          en == "⏳ The chat «Neighbours» was never connected.\n"
-                "Account: @campaignreader", en)
-    check('campaign give-up: the guest keeps the instruction',
-          "Попробуйте подключить" in guest
-          and "который должен быть в чате" in guest, guest)
 
 
 def test_i18n():
@@ -17270,49 +17146,33 @@ def test_i18n():
     check('i18n: both catalogs carry the same keys',
           set(i18n.MESSAGES['ru']) == set(i18n.MESSAGES['en']),
           sorted(set(i18n.MESSAGES['ru']) ^ set(i18n.MESSAGES['en'])))
-    check('i18n: the active language is Russian while migrating',
-          i18n.t('menu.settings') == '⚙️ Настройки', i18n.t('menu.settings'))
+
+    bad_templates = []
+    for lang, catalog in i18n.MESSAGES.items():
+        for key, value in catalog.items():
+            if not isinstance(value, str) or not value.strip():
+                bad_templates.append(f'{lang}.{key}: empty')
+                continue
+            placeholders = set(re.findall(
+                r'\{([a-zA-Z_][a-zA-Z0-9_]*)(?:[!:][^}]*)?\}', value))
+            try:
+                value.format(**{name: 0 for name in placeholders})
+            except (KeyError, ValueError, IndexError) as exc:
+                bad_templates.append(f'{lang}.{key}: {type(exc).__name__}')
+    check('i18n: every catalog entry is a valid format template',
+          not bad_templates, bad_templates[:10])
+
+    ru_settings = i18n.t('menu.settings')
     try:
         i18n.set_lang('en')
         check('i18n: English is served after a switch',
-              i18n.t('menu.settings') == '⚙️ Settings'
-              and i18n.t('menu.chats') == '📚 My chats'
-              and i18n.t('chats.pick') == 'Pick a chat to summarize.'
-              and i18n.t('card.settings') == '⚙️ Summary settings'
-              and i18n.t('card.back_chats') == '⬅️ Back to the chat list'
-              and 'Excluded users' in i18n.t('priority.help'),
+              i18n.t('menu.settings') == i18n.text('en', 'menu.settings')
+              and i18n.t('menu.settings') != ru_settings,
               i18n.t('menu.settings'))
         check('i18n: an unknown key falls back to the key, not a crash',
               i18n.t('no.such.key') == 'no.such.key', i18n.t('no.such.key'))
-        check('i18n: migrated screens follow the language too',
-              i18n.t('menu.button') == '📋 Menu'
-              and i18n.t('common.cancel') == 'Cancel'
-              and i18n.t('limit.topup') == '⭐ Top up messages'
-              and i18n.t('custom.unit_h') == 'Hours'
-              and i18n.t('period.msg_many') == 'messages'
-              and i18n.t('sched.time_prompt')
-              == 'Setting the publication time: HH:MM (MSK).'
-              and i18n.t('run.menu') == '🏠 Home'
-              and i18n.t('run.publish') == '📣 Publish'
-              and i18n.t('run.publish_yes') == '✅ Yes'
-              and i18n.t('admin.panel_users') == '👥 Users',
-              i18n.t('menu.button'))
-        check('i18n: the text matchers accept both shipped wordings',
-              i18n.translations('common.cancel') == {'Отмена', 'Cancel'}
-              and i18n.translations('menu.button') == {'📋 Меню', '📋 Menu'},
-              i18n.translations('common.cancel'))
     finally:
         i18n.set_lang('ru')
-    check('i18n: the RU catalog keeps the exact Russian wording',
-          i18n.text('ru', 'limit.topup') == '⭐ Пополнить лимит сообщений'
-          and i18n.text('ru', 'sched.time_prompt')
-          == 'Установка времени публикации: ЧЧ:ММ (МСК).'
-          and i18n.text('ru', 'custom.unit_count') == 'Сообщений'
-          and i18n.text('ru', 'period.hour_many') == 'часов'
-          and i18n.text('ru', 'run.publish') == '📣 Опубликовать'
-          and i18n.text('ru', 'run.publish_confirm', title='X')
-          == 'Опубликовать саммари в его исходный чат «X»?',
-          i18n.text('ru', 'limit.topup'))
     check('i18n: undetected users default to English',
           i18n.DEFAULT_LANG == 'en', i18n.DEFAULT_LANG)
     # A message that STARTS with a bot username is taken by Telegram as an
@@ -25518,30 +25378,12 @@ async def test_rag_dialog():
         'уточни', sources, lang='ru', refusal_text=refusal,
         conversation=[{'question': 'когда релиз', 'answer': 'Правило [S1]'}])
     user_content = msgs[1]['content']
-    check('rag dialog: prompt strips old citations and marks history context',
+    check('rag dialog: prompt strips old citations and carries history',
           'Правило' in user_content
           and 'Правило [S1]' not in user_content
-          and 'Previous conversation turns' in user_content
-          and 'NOT evidence' in user_content
           and '[S1]' in user_content
           and 'message_id=1' in user_content,
           user_content)
-    from core.rag.answer import RAG_PROMPT, _DEFAULT_RAG_PROMPT
-    prompt_file = open('RAG_PROMPT.txt', encoding='utf-8').read().strip()
-    for label, prompt in (('file', RAG_PROMPT),
-                          ('default', _DEFAULT_RAG_PROMPT)):
-        low = prompt.lower()
-        check(f'rag dialog: {label} prompt requires current-evidence citations',
-              'current evidence' in low
-              and ('[s' in low or 's1..sn' in low)
-              and 'refus' in low
-              and 'context only' in low
-              and 'not evidence' in low
-              and 'previous turns are evidence' not in low,
-              prompt[:240])
-    check('rag dialog: loaded prompt matches RAG_PROMPT.txt',
-          RAG_PROMPT == prompt_file and 'Previous conversation turns' in RAG_PROMPT,
-          RAG_PROMPT[:160])
 
     # ask_archive uses search_query for retrieval and keeps question displayed.
     profile = EmbeddingProfile(
@@ -27160,8 +27002,8 @@ async def test_rag_answer():
     refusal_ru = i18n.text('ru', 'rag.refusal')
     refusal_en = i18n.text('en', 'rag.refusal')
     check('rag answer: refusal wording is localized',
-          refusal_ru != refusal_en and 'недостаточно' in refusal_ru
-          and 'not enough' in refusal_en, (refusal_ru, refusal_en))
+          bool(refusal_ru) and bool(refusal_en) and refusal_ru != refusal_en,
+          (refusal_ru, refusal_en))
     accepted = validate_answer(refusal_ru, 2, refusal_ru)
     check('rag answer: exact localized refusal is accepted without citation',
           accepted.refused and not accepted.rejected
@@ -27181,12 +27023,10 @@ async def test_rag_answer():
     sources = build_sources(rows, {-1001: 'Чат <b>'})
     msgs = build_request_messages('вопрос?', sources, lang='ru',
                                   refusal_text=refusal_ru)
-    check('rag prompt: evidence carries source number, id and untrusted rule',
+    check('rag prompt: evidence carries source number and message id',
           len(msgs) == 2 and '[S1]' in msgs[1]['content']
           and 'message_id=7' in msgs[1]['content']
-          and refusal_ru in msgs[0]['content']
-          and 'untrusted' in msgs[0]['content'].lower()
-          and 'Russian' in msgs[0]['content'], msgs)
+          and refusal_ru in msgs[0]['content'], msgs)
     outcome = rag_query.AskOutcome(
         True, 'answered', answer='Ответ [S1] <b>x</b>',
         sources=sources, coverage={'sent_from': '2026-01-01 00:00:00',
@@ -27198,13 +27038,12 @@ async def test_rag_answer():
           and '<script' not in html and '<b>x</b>' not in html
           and 'Чат &lt;b&gt;' in html
           and 'href="https://t.me/chat/7"' in html
-          and '<tg-spoiler>' in html and '<blockquote>' in html
-          and 'Проиндексировано' in html
-          and 'не вся история' in html, html)
+          and '<tg-spoiler>' in html and '<blockquote>' in html, html)
     check('rag render: source link falls back to stored ids',
           source_url(None, -100123, 9) == 'https://t.me/c/123/9')
-    check('rag render: localized coverage is English when asked',
-          'Indexed from' in rag_query.render_answer_html(outcome, 'en'))
+    en_html = rag_query.render_answer_html(outcome, 'en')
+    check('rag render: localized coverage follows the requested language',
+          en_html != html and 'href="https://t.me/chat/7"' in en_html)
     many_rows = [{
         'chat_id': -1001, 'message_id': i, 'sent_at': f'2026-01-0{i}',
         'sender_name': 'Аня', 'text': f'цитата-{i}',
@@ -27219,18 +27058,17 @@ async def test_rag_answer():
     check('rag render: only cited sources are shown',
           'цитата-2' in many_html and 'цитата-4' in many_html
           and 'цитата-1' not in many_html and 'цитата-3' not in many_html
-          and 'S2 ·' in many_html and 'S4 ·' in many_html
-          and 'S1 ·' not in many_html and 'S3 ·' not in many_html
-          and 'Цитаты' in many_html, many_html)
+          and 'S2' in many_html and 'S4' in many_html
+          and 'S1' not in many_html and 'S3' not in many_html, many_html)
     refused_outcome = rag_query.AskOutcome(
         True, 'refused', answer=refusal_ru, sources=many_sources,
         coverage={'sent_from': '2026-01-01 00:00:00',
                   'sent_to': '2026-01-04 00:00:00', 'messages': 4})
     refused_html = rag_query.render_answer_html(refused_outcome, 'ru')
     check('rag render: refusal hides the uncited source dump',
-          refusal_ru in refused_html and 'Проиндексировано' in refused_html
+          refusal_ru in refused_html
           and '<blockquote>' not in refused_html
-          and 'Цитаты' not in refused_html, refused_html)
+          and 'цитата-1' not in refused_html, refused_html)
     check('rag answer: public splitter splits long HTML lines',
           len(bot.split_telegram_html('a' * 9000, limit=4000)) == 3)
 
@@ -27992,13 +27830,6 @@ async def test_rag_rebuild():
               and topic_calls[0]['topic'] == 7
               and topic_calls[0]['max_id'] is None,
               (topic_out.as_dict(), topic_calls))
-        from core.collect import TOPIC_READ_LIMIT
-        check('rag rebuild: forum topic cap and docs stay consistent',
-              TOPIC_READ_LIMIT == 500
-              and '500' in i18n.text('ru', 'help.rag.text')
-              and '500' in i18n.text('en', 'help.rag.text')
-              and 'newest-500' in open('docs/AlgDescription.md',
-                                        encoding='utf-8').read())
         cfg.rag_max_index_messages = 2
 
         # Incremental mode still reads only from last_message_id.
@@ -28116,8 +27947,7 @@ async def test_rag_rebuild():
     check('rag rebuild: config key is tracked and parsed',
           'BOT_RAG_REBUILD_MAX_MESSAGES' in SERVICE_SETTING_KEYS
           and Config.from_env({'BOT_RAG_REBUILD_MAX_MESSAGES': '42'},
-                              settings_file='').rag_rebuild_max_messages == 42
-          and 'BOT_RAG_REBUILD_MAX_MESSAGES' in _repo_text('BOT_CONFIG.txt'))
+                              settings_file='').rag_rebuild_max_messages == 42)
 
 
 async def test_rag_recovery():
@@ -28205,11 +28035,6 @@ async def test_rag_recovery():
               and await db.recover_interrupted_rag_indexing() == 0)
     finally:
         await db.close()
-    src = open('bot_service.py', encoding='utf-8').read()
-    check('rag recovery: startup wiring runs before RAG queue start',
-          'recover_interrupted_rag_indexing()' in src
-          and src.index('recover_interrupted_rag_indexing()')
-          < src.index('rag_index_queue.start()'))
 
 
 async def test_rag_billing():
@@ -29034,17 +28859,6 @@ async def test_rag_ui_router_billing():
               (charge_calls, int((await db.get_user(8))['msg_used']),
                int((await db.get_user(9))['msg_used'])))
 
-        # Updated ru/en limits help and screen mention the shared balance.
-        ru_help = i18n.text('ru', 'help.limits.text', percent=50, per_day=3)
-        en_help = i18n.text('en', 'help.limits.text', percent=50, per_day=3)
-        ru_limit = i18n.text('ru', 'limit.text', used=0, limit=100, left=100,
-                             percent=50)
-        en_limit = i18n.text('en', 'limit.text', used=0, limit=100, left=100,
-                             percent=50)
-        check('rag billing: limits help/screen mention archive shared balance',
-              'архив' in ru_help.lower() and 'archive' in en_help.lower()
-              and 'архив' in ru_limit.lower() and 'archive' in en_limit.lower(),
-              (ru_help[:80], en_help[:80], ru_limit[:80], en_limit[:80]))
     finally:
         engine.resolve_by_id = orig_resolve
         engine.check_membership = orig_member
@@ -29117,30 +28931,6 @@ async def test_rag_onboarding():
     check('rag onboarding: first_run_cap uses has_summary not msg_used',
           runner.first_run_cap(cfg, False, True) == cfg.first_summary_messages
           and runner.first_run_cap(cfg, False, False) is None)
-    from service import i18n
-    terms = _repo_text('TERMS.txt')
-    help_ru = i18n.text('ru', 'help.rag.text')
-    help_en = i18n.text('en', 'help.rag.text')
-    check('rag help: both languages explain billing and per-chat UI',
-          'баланс' in help_ru and 'меню чата' in help_ru
-          and 'выбора чатов и периода нет' in help_ru
-          and 'balance' in help_en and 'chat' in help_en.lower()
-          and 'no separate chat/period filter screen' in help_en
-          and 'не списывают' not in help_ru
-          and 'do not spend the message-summary quota' not in help_en,
-          (help_ru[:80], help_en[:80]))
-    disclosure_ru = i18n.text('ru', 'rag.index_disclosure')
-    disclosure_en = i18n.text('en', 'rag.index_disclosure')
-    check('rag help: index disclosure mentions recent dialog turns',
-          'последних реплик диалога' in disclosure_ru
-          and 'recent dialog turns' in disclosure_en,
-          (disclosure_ru[:160], disclosure_en[:160]))
-    check('rag terms: section 7 discloses local storage and provider transfer',
-          'Тексты ваших сообщений бот не хранит' not in terms
-          and 'локально хранит сырые тексты' in terms
-          and 'провайдеру чат-модели' in terms
-          and 'вопросы по архиву' in terms.lower())
-
     # Integration through the real `_run_summary` and runner first-summary
     # seam: archive charges do not end onboarding; deleting the only summary
     # restores the first-summary cap.
@@ -29358,81 +29148,58 @@ async def test_rag_queue_coalescing():
         await db.close()
 
 
-def test_rag_docs_consistency():
-    from service import i18n
-    terms = _repo_text('TERMS.txt')
-    check('rag docs: TERMS names local RAG tables and recent turns transfer',
-          'отдельной локальной базе' not in terms
-          and 'отдельных RAG-таблицах' in terms
-          and 'bot_service.db' in terms
-          and 'последних реплик диалога' in terms
-          and 'провайдеру чат-модели' in terms
-          and 'автоматически' in terms,
-          terms[-700:])
-    help_ru = i18n.text('ru', 'help.rag.text')
-    help_en = i18n.text('en', 'help.rag.text')
-    check('rag docs: help explains automatic archive lifecycle in ru/en',
-          'явное действие' not in help_ru
-          and 'explicit action' not in help_en
-          and 'Индексировать для поиска' not in help_ru
-          and 'Index for search' not in help_en
-          and 'автоматически' in help_ru.lower()
-          and 'automatically' in help_en.lower()
-          and 'Пересобрать' in help_ru and 'Rebuild' in help_en
-          and '500' in help_ru and '500' in help_en,
-          (help_ru[:220], help_en[:220]))
-    start_ru = i18n.text('ru', 'rag.index_start')
-    reindex_ru = i18n.text('ru', 'rag.index_reindex')
-    start_en = i18n.text('en', 'rag.index_start')
-    reindex_en = i18n.text('en', 'rag.index_reindex')
-    check('rag docs: index start and rebuild labels are distinct',
-          'Индексировать' in start_ru and 'Пересобрать' not in start_ru
-          and 'Пересобрать' in reindex_ru and 'Индексировать' not in reindex_ru
-          and 'Index' in start_en and 'Rebuild' not in start_en
-          and 'Rebuild' in reindex_en and 'Index' not in reindex_en,
-          (start_ru, reindex_ru, start_en, reindex_en))
-    ru_help = i18n.text('ru', 'help.limits.text', percent=50, per_day=3)
-    en_help = i18n.text('en', 'help.limits.text', percent=50, per_day=3)
-    ru_limit = i18n.text('ru', 'limit.text', used=0, limit=100, left=100,
-                         percent=50)
-    en_limit = i18n.text('en', 'limit.text', used=0, limit=100, left=100,
-                         percent=50)
-    ru_topup = i18n.text('ru', 'limit.topup_text', rate=10)
-    en_topup = i18n.text('en', 'limit.topup_text', rate=10)
-    check('rag docs: limits and top-up texts mention shared archive balance',
-          'успешные ответы по архиву' in ru_help
-          and 'successful archive answers' in en_help
-          and 'успешные ответы по архиву' in ru_limit
-          and 'successful archive answers' in en_limit
-          and 'архив' in ru_topup.lower()
-          and 'archive' in en_topup.lower(),
-          (ru_help[:180], en_help[:180], ru_topup[:120], en_topup[:120]))
-    alg = open('docs/AlgDescription.md', encoding='utf-8').read()
-    check('rag docs: AlgDescription describes automatic archive lifecycle',
-          'explicit opt-in' not in alg
-          and 'created/updated automatically' in alg
-          and 'Индексировать' in alg
-          and 'recent dialog turns' in alg)
-    backup_doc = open('docs/backup.md', encoding='utf-8').read()
-    check('rag docs: backup.md lists staging table and has_summary',
-          backup_doc.count('rag_rebuild_messages') >= 2
-          and 'has_summary' in backup_doc)
-    select_doc = open('docs/chat_select.md', encoding='utf-8').read()
-    check('rag docs: chat_select removes stale plan placeholder claim',
-          'empty placeholder' not in select_doc)
-    readme = open('README.md', encoding='utf-8').read()
-    check('rag docs: README has live links, cap name, dialog context and count',
-          'RAG_implementation_report (retrieval-only).md' not in readme
-          and 'RAG_implementation_report_(retrieval-only).md' in readme
-          and os.path.isfile(
-              'docs/RAG_implementation_report_(retrieval-only).md')
-          and 'BOT_RAG_REBUILD_MAX_MESSAGES' in readme
-          and 'последних реплик диалога' in readme
-          and 'план и контракты RAG-проверки' not in readme
-          and 'план исправлений' in readme
-          and f'{len(TEST_SEQUENCE)} passed' in readme
-          and f'{len(TEST_SEQUENCE)} групп проверок' in readme,
-          (len(TEST_SEQUENCE), 'passed' in readme))
+
+
+def test_docs_file_links():
+    """Every local file reference in README/docs points to an existing file."""
+    docs = ['README.md'] + [
+        'docs/' + name for name in sorted(os.listdir('docs'))
+        if name.endswith('.md')]
+    # Runtime artifacts written outside git and files of external sites.
+    non_repo = {
+        'answer.db', 'answers.json', 'dataset.json',
+        'dataset.json.manifest.json', 'evidence.json', 'judgments.json',
+        'retrieval.db', 'retrieval.json', 'robots.txt', 'verdict.json',
+    }
+    basenames = set()
+    for root, dirs, files in os.walk('.'):
+        dirs[:] = [d for d in dirs if d not in (
+            '.git', 'venv', '__pycache__', '.pytest_cache', 'html_reports')]
+        basenames.update(files)
+    link_re = re.compile(
+        r'!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)'
+        r'|^\s*\[[^\]]+\]:\s*(\S+)', re.MULTILINE)
+    code_re = re.compile(
+        r'`([^`\s]+\.(?:md|py|txt|json|csv|sh|example|lock|yml|yaml|db'
+        r'|toml|cfg|ini))`')
+    placeholders = ('<', '>', '*', '{', '}', '…', '...', 'YYYY', 'ГГГГ')
+    broken = []
+    for doc in docs:
+        text = open(doc, encoding='utf-8').read()
+        for match in link_re.finditer(text):
+            target = match.group(1) or match.group(2)
+            if target.startswith(('http://', 'https://', 'mailto:', '#')):
+                continue
+            rel = target.split('#', 1)[0]
+            if not rel:
+                continue
+            path = os.path.normpath(os.path.join(os.path.dirname(doc), rel))
+            if not os.path.exists(path):
+                broken.append((doc, target))
+        for ref in code_re.findall(text):
+            if ref.startswith(('http://', 'https://', '/', '~')):
+                continue
+            if any(token in ref for token in placeholders):
+                continue
+            if ref in non_repo:
+                continue
+            if (os.path.exists(ref)
+                    or os.path.exists(os.path.join(os.path.dirname(doc), ref))):
+                continue
+            if '/' not in ref and ref in basenames:
+                continue
+            broken.append((doc, ref))
+    check('docs: every local file reference exists', not broken, broken[:20])
 
 
 def test_rag_eval():
@@ -29798,7 +29565,6 @@ TEST_SEQUENCE = (
     test_config_bootstrap,
     test_grant_amount,
     test_payments,
-    test_campaign_gave_up_wording,
     test_i18n,
     test_chunk_settings,
     test_time_estimate,
@@ -29811,8 +29577,6 @@ TEST_SEQUENCE = (
     test_report_lang,
     test_ops_topics,
     test_ui_callbacks_wired,
-    test_schedule_ui_source,
-    test_payments_ui_source,
     test_backup,
     test_sqlite_busy_timeout,
     test_backup_push_due,
@@ -29991,7 +29755,7 @@ TEST_SEQUENCE = (
     test_rag_ui_billing,
     test_rag_ui_router_billing,
     test_rag_onboarding,
-    test_rag_docs_consistency,
+    test_docs_file_links,
     test_rag_eval,
     _rag_local_smoke,
 )

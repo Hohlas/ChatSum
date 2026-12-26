@@ -67,7 +67,7 @@ sudo -u chatsum ./venv/bin/python tools/gen_reserve_session.py +79001234567
 # 5. Запуск сервиса
 ./venv/bin/python bot_service.py
 
-# 6. Полный прогон тестов (222 групп проверок, каждая — отдельный pytest-тест)
+# 6. Полный прогон тестов (все группы проверок, каждая — отдельный pytest-тест)
 ./venv/bin/python -m pytest -q tests/test_bot_service.py
 
 # Адресный прогон группы
@@ -92,7 +92,7 @@ RAG-проверка на копии БД:
 
 Полная методика, внутренние критерии приёмки проекта, доверительные интервалы, хэши и ограничения — в `docs/RAG_verification_report.md`; ранний retrieval-only baseline на 40 вопросах — в `docs/RAG_implementation_report_(retrieval-only).md`.
 
-Тесты: `./venv/bin/python -m pytest -q tests/test_bot_service.py` — 222 passed; CI запускает их на Python 3.14 с `requirements.lock`; адресно — `BOT_TESTS_ONLY=test_rag ./venv/bin/python -m pytest -q tests/test_bot_service.py`.
+Тесты: `./venv/bin/python -m pytest -q tests/test_bot_service.py`; CI запускает их на Python 3.14 с `requirements.lock`; адресно — `BOT_TESTS_ONLY=test_rag ./venv/bin/python -m pytest -q tests/test_bot_service.py`.
 
 ### Документация
 

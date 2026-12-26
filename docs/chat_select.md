@@ -77,18 +77,20 @@ scan joins nothing, but `-m join-sample` burns the joins of one account, and
 every MTProto method needs a **separate** account (`SCAN_TELEGRAM_SESSION`, see
 `tools/gen_reserve_session.py`) — never a reader the live service holds.
 
-    ./venv/bin/python tools/find_chats.py -m combot --combot-lang ru
-    ./venv/bin/python tools/find_chats.py -m report --out chats_found.csv \
-        --min-online 5 --min-participants 1000 --max-participants 50000 \
-        --export chats_shortlist.csv
+```bash
+./venv/bin/python tools/find_chats.py -m combot --combot-lang ru
+./venv/bin/python tools/find_chats.py -m report --out chats_found.csv \
+    --min-online 5 --min-participants 1000 --max-participants 50000 \
+    --export chats_shortlist.csv
+```
 
 ## Where the lists come from
 
 Four ways to find chats, ranked by how much of the work a human already did —
 and all four are free, needing no Telegram account:
 
-| | Where | What it gives |
-|---|---|---|
+| | Where and what it gives |
+|---|---|
 | **а** | **A hub chat's own description.** Diaspora and city chats keep their catalogue in `about`: `@fz_belgrad` → «Детские мероприятия @events4child», `@belgrad_chat` → «Чаты по 140 странам МИРА: @example_360chat». Compiled by a human for people like our audience, so the material is pre-screened: **6 of 11 groups** in one such list were suitable. |
 | **б** | **Directory channels.** The same trick one level up: a channel that announces groups is a list of links, and `t.me/s/<name>` is its public feed — no account, page by page (`?before=<id>`). Measured on 2026-11-16, one page each: **189** unique links from `@example_360chat`, **524** from `@example_forum_slav`. Read by `-m directory` (seed channels: `example_360chat`, `example_forum_slav`). |
 | **в** | **The descriptions of chats already collected.** One hop outward — `--expand` does exactly this, and it is how the two channels above were found in the first place. |
@@ -105,7 +107,7 @@ sources for this job, for reasons a re-check would repeat:
 - **tgdb.org** is the opposite case: it does index groups (478M+ chats claimed)
   and its keyword search is free — but on the **web** it needs an account
   (Google or e-mail plus an ALTCHA captcha), its `robots.txt` closes `/bot`
-  (https://www.tgdb.org/bot) and `/api/` to crawlers, and the free «Lite»
+  (<https://www.tgdb.org/bot>) and `/api/` to crawlers, and the free «Lite»
   product is a **Telegram bot** (`@TgDBOrgBot`), which means a live MTProto
   session — a third account, never a reader the service holds. Usable only by
   hand (the owner in his own client) or with a third account, and it is a
@@ -131,9 +133,11 @@ the eye there.
 
 The counterpart of the finder: a shortlist CSV in, a campaign plan file out.
 
-    ./venv/bin/python tools/make_plan.py --input chats_shortlist_buyers.csv \
-        --campaign pilot-ru --limit 30 --per-cluster 4 --interval 20 --jitter 2 \
-        --period 20h --first-period 7d --max-messages 200 --out outreach/plan.json
+```bash
+./venv/bin/python tools/make_plan.py --input chats_shortlist_buyers.csv \
+    --campaign pilot-ru --limit 30 --per-cluster 4 --interval 20 --jitter 2 \
+    --period 20h --first-period 7d --max-messages 200 --out outreach/plan.json
+```
 
 The lesson that cost a live campaign, and why a plan written BY HAND is still
 reviewed by the owner by name before it is written:
@@ -608,11 +612,11 @@ because the owner works these chats when he has time.
 26.11.2026 — a check before every publication would multiply by every guest's
 schedule):
 
-* **once a day** — `outreach.chats_presence_tick` asks «are we still inside?»
+- **once a day** — `outreach.chats_presence_tick` asks «are we still inside?»
   about every chat he publishes into. Each chat is asked once a day;
   `BOT_CHATS_PRESENCE_SEC` is only how often the loop wakes to take the next
   five, so a hundred requests never leave the account in one burst;
-* **the run itself costs nothing when we are out** — the core reads the chat
+- **the run itself costs nothing when we are out** — the core reads the chat
   FIRST, so a chat the account is no longer in returns no history, no model is
   called and no token is spent. Such a run is refused in the owner's words
   («нет доступа к чату»), the chat is marked (`chats.left_at`) and its
@@ -761,7 +765,7 @@ back to `joined`, so a chat the daily look revives is really usable again.
 
 **Every change of a target's state is written to the file log** as
 
-```
+```text
 outreach state id=29 joined->checking why=dispatch:lookup
 ```
 
@@ -877,7 +881,6 @@ rewrites `probe_verdict`/`probe_note`, and sets a board `rejected`, which is wha
 when it ends. The tool imports the service, which reads the secrets file, so it
 is run as the service user:
 `sudo -u chatsum ./venv/bin/python tools/reprobe.py --start`.
-
 
 ### Forums (a supergroup split into topics)
 
