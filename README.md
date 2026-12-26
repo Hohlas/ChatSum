@@ -67,7 +67,7 @@ sudo -u chatsum ./venv/bin/python tools/gen_reserve_session.py +79001234567
 # 5. Запуск сервиса
 ./venv/bin/python bot_service.py
 
-# 6. Полный прогон тестов (221 группа проверок, каждая — отдельный pytest-тест)
+# 6. Полный прогон тестов (221 групп проверок, каждая — отдельный pytest-тест)
 ./venv/bin/python -m pytest -q tests/test_bot_service.py
 
 # Адресный прогон группы
@@ -99,5 +99,6 @@ RAG-проверка на копии БД:
 - `docs/AlgDescription.md` — устройство сервиса и инварианты.
 - `docs/chat_select.md` — выбор и добавление чатов, рассылка.
 - `docs/backup.md` — форматы резервных копий и восстановление.
+- `docs/plan.md` — план исправлений по итогам проверки RAG.
 - `docs/RAG_verification_report.md` — результаты проверки RAG и вердикт.
 - `docs/RAG_implementation_report_(retrieval-only).md` — ранний retrieval-only baseline RAG.
