@@ -138,7 +138,7 @@ def _check_llm_key_chars(core):
 
 def _check_google_key_chars(core):
     """Проверяет, что все Google API ключи содержат только ASCII (иначе exit)."""
-    print(f"🔑 Проверка ключей Google AI Studio:")
+    print("🔑 Проверка ключей Google AI Studio:")
     for idx, api_key in enumerate(core.google_api_keys, 1):
         print(f"   • Ключ {idx}: {mask_api_key(api_key)} (длина {len(api_key)} символов)")
         try:

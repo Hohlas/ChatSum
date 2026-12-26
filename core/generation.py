@@ -529,7 +529,7 @@ def _write_active_section(lines, provider, model):
     файл не читает.
     """
     legacy = ('LLM_PROVIDER', 'PROVIDER', 'ACTIVE_PROVIDER')
-    lines[:] = [l for l in lines if _live_key(l) not in legacy]
+    lines[:] = [line for line in lines if _live_key(line) not in legacy]
     start = None
     for i, line in enumerate(lines):
         s = line.strip()
@@ -544,13 +544,13 @@ def _write_active_section(lines, provider, model):
         lines.append(ACTIVE_SECTION_TITLE)
         start = len(lines) - 1
     tail = lines[start + 1:]
-    if any(l.strip().startswith('#') and '═══' in l for l in tail):
+    if any(line.strip().startswith('#') and '═══' in line for line in tail):
         # Внутри раздела оказался чужой блок (правка руками). Не рискуем его
         # потерей: пару пишем в самый конец файла, раздел не трогаем.
         while lines and lines[-1].strip() == '':
             lines.pop()
     else:
-        kept_tail = [l for l in tail if _live_key(l) is None]
+        kept_tail = [line for line in tail if _live_key(line) is None]
         while kept_tail and kept_tail[-1].strip() == '':
             kept_tail.pop()
         lines[start + 1:] = kept_tail

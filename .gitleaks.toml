@@ -1,0 +1,21 @@
+title = "ChatSum"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Generated/ignored data, local environments and exported chat lists"
+paths = [
+  '''^venv/''',
+  '''^backup/''',
+  '''^doc/''',
+  '''^models/''',
+  '''^html_reports/''',
+  '''^outreach/''',
+  '''^ops/outbox/''',
+  '''^bot_service\.db''',
+  '''^\.git/''',
+  '''__pycache__/''',
+  '''^chats_found\.csv$''',
+  '''^chats_shortlist.*\.csv$''',
+]

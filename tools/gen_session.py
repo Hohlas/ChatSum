@@ -42,7 +42,7 @@ async def main():
     except OSError:
         pass
     print(f"✅ Строка также сохранена в {SESSION_FILE} (gitignored).")
-    print(f"   push_github_secrets.sh использует её автоматически.")
+    print("   push_github_secrets.sh использует её автоматически.")
     await client.disconnect()
 
 

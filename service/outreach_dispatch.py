@@ -137,12 +137,12 @@ async def count_new(client, chat_id: int, limit: int, since: Optional[str],
         return None
     recent = 0
     for message in messages or []:
-        date = getattr(message, "date", None)
-        if date is None:
+        sent_at = getattr(message, "date", None)
+        if sent_at is None:
             continue
-        if date.tzinfo is None:
-            date = date.replace(tzinfo=timezone.utc)
-        if date > moment:
+        if sent_at.tzinfo is None:
+            sent_at = sent_at.replace(tzinfo=timezone.utc)
+        if sent_at > moment:
             recent += 1
     return recent
 

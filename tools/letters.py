@@ -223,7 +223,7 @@ async def cmd_consent(db, cfg, args) -> int:
             await db.set_outreach_consent(target["id"], args.set,
                                           invite_link=args.invite or None)
             print(f"✅ {target['ref']}: согласие «{args.set}»"
-                  + (f", ссылка сохранена" if args.invite else ""))
+                  + (", ссылка сохранена" if args.invite else ""))
             return 0
     print(f"❌ чата {args.chat} нет в плане кампании")
     return 1

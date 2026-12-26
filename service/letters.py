@@ -397,7 +397,7 @@ async def send_one(ops_channel, cfg, db, readers) -> Optional[dict]:
                        cfg, account,
                        f"📤 Письмо ушло: {html.escape(username)}"
                        + (f" — {html.escape(chat)}" if chat else "")
-                       + f". Ждём ответа."))
+                       + ". Ждём ответа."))
     ev(f"letters: sent to={username} chat={chat or '-'} id={message_id}")
     return {"sent": 1, "to": username, "chat": chat}
 

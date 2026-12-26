@@ -236,7 +236,7 @@ async def _analyze_chunk(chunk_idx, num_chunks, chunk_messages, start_idx, end_i
 
         # Проверяем, что ответ содержит саммари, а не JSON
         if not is_valid_summary(chunk_summary):
-            print(f"   ⚠️  Ответ содержит JSON вместо текста, повторяем с усиленным промптом...")
+            print("   ⚠️  Ответ содержит JSON вместо текста, повторяем с усиленным промптом...")
             # Диагностика (шаг 1 лечения JSON-ответов): сохраняем сырой первый
             # ответ, чтобы видеть реальную форму ответа модели. Только непустой
             # текст: для пустоты есть своя ветка ниже, файл со строкой 'None'
@@ -287,9 +287,9 @@ async def _analyze_chunk(chunk_idx, num_chunks, chunk_messages, start_idx, end_i
 
             # Если валидация так и не прошла - применяем очистку
             if not validation_passed:
-                print(f"   ⚠️  Все retry исчерпаны, применяем очистку ответа...")
+                print("   ⚠️  Все retry исчерпаны, применяем очистку ответа...")
                 chunk_summary = clean_summary_response(chunk_summary)
-                print(f"   ✅ Ответ очищен и сконвертирован в текст")
+                print("   ✅ Ответ очищен и сконвертирован в текст")
 
         # Пустой ответ (content=None: модель вернула только служебные токены
         # или пустой choice) — это ошибка чанка, а не успех: иначе None упадёт
@@ -500,7 +500,7 @@ async def create_summary(chunks, chat_id_str, model=None, use_reasoning=False,
             print(f"   👥 Приоритетные пользователи: нет в текущем чате (из {len(active_priority_users)} заданных)")
         else:
             prompt_with_priority = prompt_with_priority.replace('{PRIORITY_USERS}', 'priority users (none set)')
-            print(f"   👥 Приоритетные пользователи: не заданы")
+            print("   👥 Приоритетные пользователи: не заданы")
     system_content = safe_str(prompt_with_priority)
 
     # Проверяем, нужно ли разбивать на чанки
@@ -809,7 +809,7 @@ async def create_summary(chunks, chat_id_str, model=None, use_reasoning=False,
 
         print(f"   📌 Решение: Берем последние {limit} сообщений (самые актуальные)")
         print(f"   ⚠️  ПОТЕРЯ ДАННЫХ: {total_messages - limit} старых сообщений не попадут в анализ")
-        print(f"   💡 Рекомендация: уменьшите период анализа (например /analyze 12h вместо 24h)")
+        print("   💡 Рекомендация: уменьшите период анализа (например /analyze 12h вместо 24h)")
 
         chunk_messages_limited = chunk_messages[-limit:]
         optimized_structure = build_optimized_json_structure(chunk_messages_limited, chat_id_str)
@@ -840,7 +840,7 @@ async def create_summary(chunks, chat_id_str, model=None, use_reasoning=False,
         estimated_time = max(30, total_chars // 500)
         if estimated_time > 60:
             print(f"   ⏱️  Ожидаемое время обработки: ~{estimated_time} сек")
-            print(f"   ⏳ Пожалуйста, подождите...")
+            print("   ⏳ Пожалуйста, подождите...")
 
         # Отправляем запрос
         response = await _seam('execute_gemini_request', execute_gemini_request)(core, request_params, notify=notify,
@@ -879,7 +879,7 @@ async def create_summary(chunks, chat_id_str, model=None, use_reasoning=False,
                 'thinking_tokens': max(0, total_tokens - prompt_tokens - completion_tokens),
                 'total_tokens': total_tokens
             }
-            print(f"   📊 Использовано токенов:")
+            print("   📊 Использовано токенов:")
             print(f"      Промпт: {usage_info['prompt_tokens']}")
             print(f"      Ответ: {usage_info['completion_tokens']}")
             print(f"      Мышление: {usage_info['thinking_tokens']}")
@@ -1719,7 +1719,7 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
                         sub_topics = [p.strip() for p in part.split('\n\n') if p.strip()]
                         for sp in _split_content(sub_topics, '\n\n', bot_footer, payload_limit):
                             if telegraph_payload_size(convert_markdown_to_html(sp + bot_footer)) > payload_limit:
-                                lines = [l for l in sp.split('\n') if l.strip()]
+                                lines = [line for line in sp.split('\n') if line.strip()]
                                 result.extend(_split_content(lines, '\n', bot_footer, payload_limit))
                             else:
                                 result.append(sp)
@@ -1750,7 +1750,7 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
                                 html_file,
                                 reply_to=topic_id
                             )
-                            print(f"✅ HTML отчет отправлен в Telegram")
+                            print("✅ HTML отчет отправлен в Telegram")
                 else:
                     # ═══════════════════════════════════════════════════════════════
                     # РЕЖИМ НЕСКОЛЬКИХ ЧАСТЕЙ: публикуем каждую часть отдельно в Telegraph
@@ -1815,7 +1815,7 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
 
                             # Пауза между публикациями (кроме последней части)
                             if part_idx < len(parts_to_publish):
-                                print(f"   ⏳ Пауза 4 секунды перед следующей публикацией...")
+                                print("   ⏳ Пауза 4 секунды перед следующей публикацией...")
                                 await asyncio.sleep(4)
                         return urls, pages, False
 
@@ -1901,7 +1901,7 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
                                     html_file,
                                     reply_to=topic_id
                                 )
-                                print(f"✅ Общий HTML отчет отправлен в Telegram")
+                                print("✅ Общий HTML отчет отправлен в Telegram")
                             else:
                                 await _emit(core,
                                     publisher, core.results_destination,
@@ -1910,7 +1910,7 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
                                 )
                     else:
                         # Все публикации провалились - сохраняем в файл
-                        stats_message += f"\n⚠️ Не удалось опубликовать в Telegraph. Сохраняю в файл..."
+                        stats_message += "\n⚠️ Не удалось опубликовать в Telegraph. Сохраняю в файл..."
                         filename = report_path(f"analysis {chat_name}", 'md',
                                                directory='.')
                         with open(filename, 'w', encoding='utf-8') as f:
@@ -1950,7 +1950,7 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
                                 html_file,
                                 reply_to=topic_id
                             )
-                            print(f"✅ HTML отчет отправлен в Telegram")
+                            print("✅ HTML отчет отправлен в Telegram")
                 else:
                     # ═══════════════════════════════════════════════════════════════
                     # ОБЫЧНЫЙ РЕЖИМ: одна публикация в Telegraph
@@ -1986,7 +1986,7 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
                                     html_file,
                                     reply_to=topic_id
                                 )
-                                print(f"✅ HTML отчет отправлен в Telegram")
+                                print("✅ HTML отчет отправлен в Telegram")
                             else:
                                 # Если не удалось создать HTML, отправляем просто статистику
                                 await _emit(core,
@@ -1998,7 +1998,7 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
 
                     else:
                         # Если не удалось опубликовать в Telegraph, сохраняем в файл как запасной вариант
-                        stats_message += f"\n⚠️ Не удалось опубликовать в Telegraph. Сохраняю в файл..."
+                        stats_message += "\n⚠️ Не удалось опубликовать в Telegraph. Сохраняю в файл..."
                         filename = report_path(f"analysis {chat_name}", 'md',
                                                directory='.')
                         with open(filename, 'w', encoding='utf-8') as f:
@@ -2067,12 +2067,12 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
                 period_text = format_period_text(period_hours)
 
             # Формируем caption в компактном формате
-            caption = f"📋 Экспорт завершен\n\n"
+            caption = "📋 Экспорт завершен\n\n"
             caption += f"• Обработано: {processed_label}\n"
             if period_text and period_start_time and period_end_time:
                 caption += f"• За {period_text} (с {period_start_time} по {period_end_time})\n"
-            caption += f"\n💡 Готово для копирования в Google AI Studio!\n"
-            caption += f"📊 Формат: JSON v2.0 (s/t/r)"
+            caption += "\n💡 Готово для копирования в Google AI Studio!\n"
+            caption += "📊 Формат: JSON v2.0 (s/t/r)"
 
             # Отправляем файл
             await _emit_file(core,
@@ -2110,6 +2110,6 @@ async def run_analysis(chat_id, chat_name, username=None, hours=None, days=None,
         try:
             topic_id = await _seam('get_or_create_topic', get_or_create_topic)(chat_name, core=core)
             await core.telegram_client.send_message(core.results_destination, error_msg, reply_to=topic_id)
-        except:
+        except Exception:
             await core.telegram_client.send_message(core.results_destination, error_msg)
         return False

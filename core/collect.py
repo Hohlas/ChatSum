@@ -138,7 +138,7 @@ def optimize_messages(core, messages_data, chat_id_str, excluded_users=None,
         
         optimized.append(msg)
     
-    print(f"✅ Оптимизация завершена:")
+    print("✅ Оптимизация завершена:")
     print(f"   • Исходно: {len(messages_data)} сообщений")
     print(f"   • Исключено пользователей: {excluded_count}")
     print(f"   • Удалено шума/флуда: {noise_count}")
@@ -148,7 +148,7 @@ def optimize_messages(core, messages_data, chat_id_str, excluded_users=None,
     # Диагностика приоритетных пользователей
     active_priority = core.priority_users if priority_users is None else priority_users
     if active_priority:
-        print(f"\n🔍 Проверка приоритетных пользователей:")
+        print("\n🔍 Проверка приоритетных пользователей:")
         # Оптимизация: используем Counter для O(n) вместо O(n*m)
         sender_counts = Counter(msg['sender'] for msg in optimized)
         for priority_user in active_priority:

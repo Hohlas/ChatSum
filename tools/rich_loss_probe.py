@@ -135,7 +135,8 @@ def last_part(path: str) -> tuple:
 
 def variants(html: str) -> list:
     wrapper, body, tail = split_wrapper(html)
-    rebuild = lambda part: "\n".join(x for x in (wrapper, part, "</details>", tail) if x)
+    def rebuild(part):
+        return "\n".join(x for x in (wrapper, part, "</details>", tail) if x)
     return [
         ('как отправлялось', html, True),
         ('строки через <br>', BR_TEST, False),

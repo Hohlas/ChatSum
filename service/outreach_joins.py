@@ -755,9 +755,9 @@ async def join_tick(outreach_state, alert_service, cfg, db, readers, max_joins: 
         # the pass which account an UNPINNED target belongs to.
         await promote_pending(db, key, owner_key)
         seed_join_pace(outreach_state, cfg, key, await db.last_join_stamp(key))
-        paused = await joins_paused(db, key)
-        if paused:
-            problems.append((key, f"account restricted until {paused['until']}",
+        pause_row = await joins_paused(db, key)
+        if pause_row:
+            problems.append((key, f"account restricted until {pause_row['until']}",
                              f"account {key} restricted", 0.0))
             continue
         wait = outreach_state.next_join.get(key, 0.0) - time.monotonic()

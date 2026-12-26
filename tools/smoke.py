@@ -57,7 +57,7 @@ class Smoke:
 def _offline_env(db_path: str = "", *, seed_os: bool = True) -> dict:
     env = {
         "TELEGRAM_API_ID": "123456",
-        "TELEGRAM_API_HASH": "0123456789abcdef0123456789abcdef",
+        "TELEGRAM_API_HASH": "smoke-api-hash",
         "GOOGLE_API_KEY": "dummy-key-for-smoke",
         "GEMINI_MODEL": "smoke-model",
         "TOKENHARBOR_API_KEY": "dummy-key-for-smoke",
@@ -435,7 +435,7 @@ async def smoke_e2e(s: Smoke) -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
-async def smoke_live(s: Smoke, service_name: str = "") -> None:
+async def smoke_live(s: Smoke, service_name: str = "", since: str = "10 minutes ago") -> None:
     from env_bootstrap import load_env_file_once
     load_env_file_once()
     from service import bootstrap
@@ -563,8 +563,8 @@ async def smoke_live(s: Smoke, service_name: str = "") -> None:
             s.check("live: systemd service is active",
                     active.returncode == 0, f"returncode={active.returncode}")
             log = subprocess.run(
-                ["journalctl", "-u", service_name, "-n", "200",
-                 "--no-pager"],
+                ["journalctl", "-u", service_name, "--since", since,
+                 "-n", "200", "--no-pager"],
                 capture_output=True, text=True, timeout=10, check=False)
             recent = log.stdout or ""
             s.check("live: recent service log has no traceback",
@@ -590,6 +590,9 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--service", default="",
         help="systemd unit name for the live log/service check")
+    parser.add_argument(
+        "--since", default="10 minutes ago",
+        help="journalctl --since window for the live log check")
     args = parser.parse_args(argv)
 
     s = Smoke()
@@ -602,7 +605,7 @@ def main(argv=None) -> int:
     elif args.mode == "e2e":
         asyncio.run(smoke_e2e(s))
     elif args.mode == "live":
-        asyncio.run(smoke_live(s, service_name=args.service))
+        asyncio.run(smoke_live(s, service_name=args.service, since=args.since))
 
     print()
     if s.failed:
