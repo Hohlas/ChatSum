@@ -11,19 +11,20 @@ Locations are symbol names, never line numbers.
 
 | Thing | Value |
 |---|---|
-| Code | `/home/chatsum/git/ChatSum` (remote `Ownerreader/ChatSum`) |
+| Code | `/home/chatsum/git/ChatSum` (public code repo, remote `Ownerreader/ChatSum`) |
+| Private state | `/home/chatsum/git/ChatPrivate` (private repo: backup snapshots and private deployment files) |
 | Service user | `chatsum` (system, nologin); owns the code; repo group = `chatsum` |
 | Repo perms | owner `chatsum`, group `chatsum`, setgid dirs, `g+rwX`; unit has `UMask=0002` |
 | Home traverse | `setfacl -m u:chatsum:--x /home/chatsum` + `chmod o-x /home/chatsum` |
-| Unit | `/etc/systemd/system/chatsum-bot-service.service` (generic starting point: `scripts/telegram-bot-service.service.example`; its paths/logs are adapted per host) |
-| Unit hardening | as installed: `ProtectSystem=strict`, `ReadWritePaths=/home/chatsum/git/ChatSum`; `ProtectHome` intentionally unset |
+| Unit | `/etc/systemd/system/chatsum-bot-service.service` (generic starting point: `scripts/telegram-bot-service.service.example`; `WorkingDirectory` and `ExecStart` point to the public `ChatSum` checkout) |
+| Unit hardening | as installed: `ProtectSystem=strict`, `ReadWritePaths=/home/chatsum/git/ChatSum /home/chatsum/git/ChatPrivate`; `ProtectHome` intentionally unset |
 | Stop timeout | `TimeoutStopSec=960` (drop-in) — must exceed `BOT_SHUTDOWN_GRACE_SEC=900` (tracked config; code default 300), or systemd kills the process mid-drain |
 | Secrets | `/etc/chatsum/chatsum.env` (`chatsum:chatsum 600`); `EnvironmentFile=` + `python-dotenv` fallback |
-| Settings | `BOT_CONFIG.txt` (tracked); non-secret knobs, wins over the environment (`service/config.py::load_settings`) |
+| Settings | `BOT_CONFIG.txt` (symlink into `ChatPrivate`; public example `BOT_CONFIG.txt.example`); non-secret knobs, wins over the environment (`service/config.py::load_settings`) |
 | Model profile | `MODEL_CONFIG.txt` (tracked): LLM providers/slots/reserve plus the RAG embedding profile (`RAG_EMBEDDING_*`, `RAG_CHUNKER_VERSION`); `/model` rewrites preserve those keys |
-| RAG model | `models/<profile>/` (gitignored): ONNX files downloaded once by `tools/rag_model.py` with `model_manifest.json` (sizes/sha256); never committed and never in `backup/`; directory from `BOT_RAG_MODEL_DIR` |
-| DB | `bot_service.db` (repo cwd), SQLite WAL |
-| Backup | `backup/` in the repo (tracked): full state CSV every `BOT_BACKUP_INTERVAL_MIN`; committed and pushed by the service when `BOT_BACKUP_GIT_PUSH=1` (on in the tracked config); disabled when `BOT_BACKUP_DIR` is empty |
+| RAG model | `models/<profile>/` (gitignored, symlinked from `ChatPrivate`): ONNX files downloaded once by `tools/rag_model.py` with `model_manifest.json` (sizes/sha256); never committed and never in `backup/`; directory from `BOT_RAG_MODEL_DIR` |
+| DB | `bot_service.db` (repo cwd, symlinked to `ChatPrivate`), SQLite WAL |
+| Backup | `backup/` (symlinked to `ChatPrivate`, tracked there): full state CSV every `BOT_BACKUP_INTERVAL_MIN`; committed and pushed by the service when `BOT_BACKUP_GIT_PUSH=1` (on in the tracked config); disabled when `BOT_BACKUP_DIR` is empty |
 
 Control: `sudo systemctl restart|status chatsum-bot-service`.
 
@@ -51,6 +52,36 @@ the work, then die». The unit needs `TimeoutStopSec` above the grace value
 `kill -9`, crashes and OOM. The skip of aiogram's own session close
 (`close_bot_session=False`) matters: it would drop the session before the last
 report is delivered.
+
+
+## Two repositories: public code and private state
+
+- **`ChatSum` (public)** is the source of truth for code, tests, CI and public
+  docs. Development and the live service run from this checkout.
+- **`ChatPrivate` (private)** holds state and private deployment data: CSV
+  `backup/` snapshots, `outreach/plan.json` and reports, `READERS.txt`,
+  `EXCLUDED_USERS.txt`, `PRIORITY_USERS.txt`, `BOT_CONFIG.txt`, `TERMS.txt`,
+  local models, venv and database. The service's automatic backup commits and
+  pushes still go to this repository.
+- **Symlinks in the public checkout** (ignored by `.gitignore`) point to the
+  sibling private repo: `BOT_CONFIG.txt`, `TERMS.txt`, `backup`, `outreach`,
+  `READERS.txt`, `EXCLUDED_USERS.txt`, `PRIORITY_USERS.txt`,
+  `ops/outbox/sent`, `ops/outbox/dead`, `models`, `venv`, `bot_service.db`,
+  `html_reports`, `state.json`, `chats_found.csv` and `chats_shortlist*.csv`.
+  A clean public checkout falls back to the tracked examples
+  `BOT_CONFIG.txt.example` and `TERMS.txt.example`; private runtime files never
+  enter the public Git history.
+- **Backup push target:** `BOT_BACKUP_GIT_REPO` (environment/private config)
+  points to the `ChatPrivate` checkout, so `service/backup.py::git_commit_push`
+  and `tools/backup_push.py` commit and push `backup/` in the private repo
+  (`BOT_BACKUP_GIT_TOKEN` stays only in `/etc/chatsum/chatsum.env`). The public
+  repo never receives `backup/` or `outreach/plan.json`.
+- **systemd:** `WorkingDirectory` and `ExecStart` use the public `ChatSum`
+  checkout; `ReadWritePaths` includes both checkouts because symlink targets
+  (DB, backups, outreach, reports) live in `ChatPrivate`. `scripts/deploy.sh`
+  runs offline smoke, restarts the unit and runs live smoke.
+- CI in the public repo runs lint, offline smoke, pytest, coverage, dependency
+  and secret checks, and documentation checks; a red check blocks a change.
 
 ## Non-negotiables
 

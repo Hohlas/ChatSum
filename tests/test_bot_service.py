@@ -29211,7 +29211,15 @@ def test_docs_file_links():
     non_repo = {
         'answer.db', 'answers.json', 'dataset.json',
         'dataset.json.manifest.json', 'evidence.json', 'judgments.json',
-        'retrieval.db', 'retrieval.json', 'robots.txt', 'verdict.json',
+        'model_manifest.json', 'retrieval.db', 'retrieval.json',
+        'robots.txt', 'verdict.json',
+        # Runtime/private deployment files (symlinks to ChatPrivate or
+        # written at runtime; absent in a clean public checkout).
+        'BOT_CONFIG.txt', 'TERMS.txt', 'READERS.txt',
+        'EXCLUDED_USERS.txt', 'PRIORITY_USERS.txt',
+        'bot_service.db', 'chats_found.csv', 'summaries_payload.csv',
+        'outreach/plan.json', 'outreach/report.csv', 'outreach/manual.csv',
+        'outreach/reprobe.csv', 'outreach/topics_rescan.csv',
     }
     basenames = set()
     for root, dirs, files in os.walk('.'):
