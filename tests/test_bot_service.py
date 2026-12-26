@@ -19820,6 +19820,12 @@ def test_backup_git():
         check('backup git: a symlinked backup dir commits in the state repo',
               linked['committed'] and linked['pushed']
               and linked['error'] is None, linked)
+        check('backup git: a push refusal names the real error',
+              backup._git_failure(
+                  'To https://github.com/x/y.git\n'
+                  '! [remote rejected] main -> main (workflow scope)\n'
+                  'error: failed to push some refs')
+              == '! [remote rejected] main -> main (workflow scope)')
         # The token must travel through the environment, never through argv.
         filled = subprocess.run(
             ['git', *backup._auth_args('sekret-token'), 'credential', 'fill'],

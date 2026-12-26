@@ -546,6 +546,19 @@ def _first_line(text: str, limit: int = 300) -> str:
     return "no output"
 
 
+def _git_failure(text: str, limit: int = 300) -> str:
+    """The useful part of a failed git push message.
+
+    Git prints `To https://...` first, hiding the actual rejection (token scope,
+    protected branch, non-fast-forward) on the next lines from `_first_line`.
+    """
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    for line in lines:
+        if line.startswith(("!", "remote:", "fatal:", "error:")):
+            return line[:limit]
+    return _first_line(text, limit)
+
+
 def _git(repo: str, args, *, env, timeout: int) -> subprocess.CompletedProcess:
     """Runs one git command; stdin is closed, so no prompt can block the run."""
     try:
@@ -688,7 +701,7 @@ def git_commit_push(repo_dir: str, out_dir: str, *, message: str,
                         timeout=timeout)
             if push.returncode != 0:
                 raise GitError("push failed: "
-                               + _first_line(push.stderr or push.stdout))
+                               + _git_failure(push.stderr or push.stdout))
             result["pushed"] = True
             result["ahead"] = 0
     except GitError as exc:

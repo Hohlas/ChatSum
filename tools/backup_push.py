@@ -99,7 +99,7 @@ def _probe(cfg: Config) -> int:
                       f"HEAD:{PROBE_REF}"])
     if push.returncode != 0:
         print("❌ право записи не подтверждено: "
-              + backup._first_line(push.stderr or push.stdout))
+              + backup._git_failure(push.stderr or push.stdout))
         return 2
     drop = _git(cfg, [*backup._auth_args(cfg.backup_git_token), "push", "origin",
                       "--delete", PROBE_REF])
