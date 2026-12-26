@@ -67,7 +67,7 @@ sudo -u chatsum ./venv/bin/python tools/gen_reserve_session.py +79001234567
 # 5. Запуск сервиса
 ./venv/bin/python bot_service.py
 
-# 6. Полный прогон тестов (221 групп проверок, каждая — отдельный pytest-тест)
+# 6. Полный прогон тестов (222 групп проверок, каждая — отдельный pytest-тест)
 ./venv/bin/python -m pytest -q tests/test_bot_service.py
 
 # Адресный прогон группы
@@ -84,21 +84,20 @@ BOT_TESTS_ONLY=test_rag ./venv/bin/python -m pytest -q tests/test_bot_service.py
 
 ## Результаты, тесты и ограничения
 
-RAG-проверка на копии БД: 
+RAG-проверка на копии БД:
+
 - retrieval: hybrid `recall@10 = 0.6108`, `context_recall = 0.6379`, `MRR = 0.5147`; vector `recall@10 = 0.6171`; lexical `0.5266`; paraphrase vector `recall@10 = 0.3624`;
 - ответы (hybrid): answer rate `0.7679` (86/112), valid-citation rate `0.7679`, отказ на unanswerable `1.0` (32/32), ошибок провайдера `0.0`;
 - диагностическое судейство одной моделью (не независимая оценка): `supported = 0.5714`, citation precision `0.8907`, `correct_refusal = 1.0`.
 
-Полная методика, внутренние критерии приёмки проекта, доверительные интервалы, хэши и ограничения — в `docs/RAG_verification_report.md` и `docs/plan.md`; ранний retrieval-only baseline на 40 вопросах — в `docs/RAG_implementation_report_(retrieval-only).md`.
+Полная методика, внутренние критерии приёмки проекта, доверительные интервалы, хэши и ограничения — в `docs/RAG_verification_report.md`; ранний retrieval-only baseline на 40 вопросах — в `docs/RAG_implementation_report_(retrieval-only).md`.
 
-Тесты: `./venv/bin/python -m pytest -q tests/test_bot_service.py` — 221 passed; CI запускает их на Python 3.14 с `requirements.lock`; адресно — `BOT_TESTS_ONLY=test_rag ./venv/bin/python -m pytest -q tests/test_bot_service.py`.
-
+Тесты: `./venv/bin/python -m pytest -q tests/test_bot_service.py` — 222 passed; CI запускает их на Python 3.14 с `requirements.lock`; адресно — `BOT_TESTS_ONLY=test_rag ./venv/bin/python -m pytest -q tests/test_bot_service.py`.
 
 ### Документация
 
 - `docs/AlgDescription.md` — устройство сервиса и инварианты.
 - `docs/chat_select.md` — выбор и добавление чатов, рассылка.
 - `docs/backup.md` — форматы резервных копий и восстановление.
-- `docs/plan.md` — план исправлений по итогам проверки RAG.
 - `docs/RAG_verification_report.md` — результаты проверки RAG и вердикт.
 - `docs/RAG_implementation_report_(retrieval-only).md` — ранний retrieval-only baseline RAG.
