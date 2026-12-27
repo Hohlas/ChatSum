@@ -5,7 +5,7 @@ httpx>=0.24.0
 telegraph>=1.5.0
 apscheduler>=3.10.0
 aiogram==3.31.0
-aiosqlite>=0.19
+aiosqlite>=0.22.1
 qrcode>=8.0
 # Local RAG embeddings (ONNX Runtime on CPU; no torch/transformers)
 onnxruntime>=1.20
