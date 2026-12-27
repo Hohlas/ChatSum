@@ -1,5 +1,5 @@
 telethon==1.45.0
-openai>=1.40.0
+openai>=3.76.1
 python-dotenv==1.2.2
 httpx>=0.24.0
 telegraph>=1.5.0
