@@ -53,7 +53,6 @@ the work, then die». The unit needs `TimeoutStopSec` above the grace value
 (`close_bot_session=False`) matters: it would drop the session before the last
 report is delivered.
 
-
 ## Two repositories: public code and private state
 
 - **`ChatSum` (public)** is the source of truth for code, tests, CI and public

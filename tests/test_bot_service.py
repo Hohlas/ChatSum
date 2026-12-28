@@ -29248,7 +29248,7 @@ def test_docs_file_links():
         # written at runtime; absent in a clean public checkout).
         'BOT_CONFIG.txt', 'TERMS.txt', 'READERS.txt',
         'EXCLUDED_USERS.txt', 'PRIORITY_USERS.txt',
-        'bot_service.db', 'chats_found.csv', 'summaries_payload.csv',
+        'bot_service.db', 'chats_found.csv', 'summaries_payload.csv', 'state.json',
         'outreach/plan.json', 'outreach/report.csv', 'outreach/manual.csv',
         'outreach/reprobe.csv', 'outreach/topics_rescan.csv',
     }
