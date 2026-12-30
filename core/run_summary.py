@@ -888,10 +888,10 @@ async def create_summary(chunks, chat_id_str, model=None, use_reasoning=False,
         return summary, usage_info
 
     except AuthenticationError as e:
-        # Дословный текст Google, если он есть; шаблон — только фолбэк.
+        # Дословный текст провайдера, если он есть; шаблон — только фолбэк.
         text = format_api_error_diagnostic(e)
         error_msg = (f"❌ {text}" if text
-                     else "❌ Ошибка доступа к Google AI Studio: "
+                     else f"❌ Ошибка доступа к {provider_label}: "
                           "ключ недействителен или доступ ограничен.")
         print(error_msg)
         print(f"   Модель: {actual_model}")
@@ -907,7 +907,8 @@ async def create_summary(chunks, chat_id_str, model=None, use_reasoning=False,
     except APIStatusError as e:
         status_code = getattr(e, 'status_code', None)
         if status_code == 401:
-            error_msg = "❌ Ошибка доступа к Google AI Studio: ключ недействителен или доступ ограничен."
+            error_msg = (f"❌ Ошибка доступа к {provider_label}: "
+                         "ключ недействителен или доступ ограничен.")
         elif status_code == 402:
             # OpenRouter: резерв под вход + потолок ответа больше баланса.
             # Шаблон «оплата Google» тут врал: провайдер может быть любой.
@@ -920,17 +921,26 @@ async def create_summary(chunks, chat_id_str, model=None, use_reasoning=False,
             code_text = status_code if status_code is not None else "неизвестен"
             if status_code == 429:
                 # Какая квота и когда сброс — прямо в текст для топика:
-                # иначе дневной и поминутный 429 неразличимы.
+                # иначе дневной и поминутный 429 неразличимы. У
+                # OpenAI-совместимых шлюзов (Token Harbor и т.п.) структура
+                # 429 другая: format_quota_diagnostic её не разбирает, поэтому
+                # показываем дословное сообщение провайдера, как в чанках.
                 diag = format_quota_diagnostic(e)
-                error_msg = (f"❌ Ошибка Google AI Studio ({diag})." if diag
-                             else f"❌ Ошибка Google AI Studio (HTTP {code_text}).")
+                if diag:
+                    error_msg = f"❌ Ошибка {provider_label} ({diag})."
+                else:
+                    api_message = extract_api_error_message(e)
+                    error_msg = (f"❌ Ошибка {provider_label} "
+                                 f"(HTTP {code_text}): {api_message}" if api_message
+                                 else f"❌ Ошибка {provider_label} "
+                                      f"(HTTP {code_text}).")
             else:
-                # Все прочие статусы: дословный текст ответа Google, если он
-                # есть; шаблон — только фолбэк (единый путь с 503).
+                # Все прочие статусы: дословный текст ответа провайдера, если
+                # он есть; шаблон — только фолбэк (единый путь с 503).
                 tag = '503' if is_server_overloaded(str(e)) else f'HTTP {code_text}'
                 text = format_api_error_diagnostic(e, tag)
                 error_msg = (f"❌ {text}" if text
-                             else f"❌ Ошибка Google AI Studio (HTTP {code_text}).")
+                             else f"❌ Ошибка {provider_label} (HTTP {code_text}).")
 
         print(error_msg)
         print(f"   Модель: {actual_model}")

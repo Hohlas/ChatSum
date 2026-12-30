@@ -20714,6 +20714,48 @@ async def _llm_deadlines():
         BOT_CORE.chunk_delay_seconds = saved_delay
 
 
+async def _provider_error_labels():
+    """An API error names the provider that actually answered, not Google.
+
+    Why: the single-request branch kept the old Google wording after other
+    providers were added. A Token Harbor 429 told the owner «Google AI Studio»
+    and hid the provider's own explanation (the weekly free allowance and its
+    reset moment). The chunk branch already showed the raw message; the single
+    branch must do the same, with the real provider's display name.
+    """
+    import httpx
+    from openai import APIStatusError
+
+    original_execute = bot.execute_gemini_request
+    try:
+        message = ("You've used this period's free allowance. Your next rolling "
+                   "7-day period starts on 11 Nov 2026 at 13:51 UTC.")
+        request = httpx.Request('POST',
+                                'https://tokenharbor.ai/v1/chat/completions')
+        response = httpx.Response(429, request=request,
+                                  json={'error': {'message': message}})
+        error = APIStatusError('429 quota', response=response,
+                               body={'error': {'message': message}})
+
+        async def quota_limited(core, request_params, notify=None, provider=None):
+            raise error
+
+        bot.execute_gemini_request = quota_limited
+        chunks = [([{'sender': 'Ann', 'text': 'hi', 'message_id': 1,
+                     'reply_to': None}], 1, 1)]
+        summary, _usage = await bot.create_summary(
+            chunks, '-100123', model='deepseek-v4.1-flash:free',
+            provider='tokenharbor', core=BOT_CORE)
+        check('provider errors: a Token Harbor 429 names Token Harbor',
+              'Token Harbor' in summary and 'Google AI Studio' not in summary,
+              summary[:300])
+        check('provider errors: the 429 keeps the provider explanation',
+              'free allowance' in summary and '11 Nov 2026' in summary,
+              summary[:300])
+    finally:
+        bot.execute_gemini_request = original_execute
+
+
 async def _run_deadline():
     """A run that drags on is cut by the core's own limit, with a message.
 
@@ -29814,6 +29856,7 @@ TEST_SEQUENCE = (
     _summary_key_spread,
     _reserve_model,
     _llm_deadlines,
+    _provider_error_labels,
     _run_deadline,
     _runner_backstop,
     _schedule_weekdays_and_conditions,
